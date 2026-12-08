@@ -603,8 +603,8 @@ impl ConfigPatch {
             changed.push("timeout_secs".to_string());
         }
         if let Some(retries) = self.retries {
-            if retries > 10 {
-                return Err(LinkError::config("retries 必须在 0..=10 之间"));
+            if retries > 5 {
+                return Err(LinkError::config("retries 必须在 0..=5 之间"));
             }
             edited = set_toml_value(&edited, "sync", "retries", &retries.to_string());
             changed.push("retries".to_string());
@@ -924,7 +924,6 @@ keep_remote = false
 manage = true
 ssid = ""
 psk = ""
-auto_off_minutes = 10
 # 联网总超时（秒）。
 timeout_secs = 30
 "#;

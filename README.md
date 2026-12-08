@@ -4,7 +4,9 @@ WebDAV 存档同步 CLI。把一个游戏的一组存档文件在**本地目录*
 
 它从 linkSlot 的云存档 CLI 中拆分而来，只保留云存档相关能力。
 
+- 快速接入：[docs/QUICKSTART.md](docs/QUICKSTART.md)
 - 机器接口：[docs/PROTOCOL.md](docs/PROTOCOL.md)
+- 配置说明：[docs/CONFIG.md](docs/CONFIG.md)
 
 ```bash
 cargo build --release
@@ -27,12 +29,17 @@ cargo build --release
 | 命令 | 说明 |
 |---|---|
 | `linksave version [--json]` | 版本与能力探测 |
-| `linksave resolve --platform … --game … [--rom FILE] [--json]` | 解析单元身份（不联网、不写盘） |
-| `linksave status … [--offline] [--json]` | 只读对比；`--offline` 只读缓存 |
+| `linksave resolve --platform … --emulator … --game … [--rom FILE] [--json]` | 解析单元身份（不联网、不写盘） |
+| `linksave status --platform … --emulator … --game … [--offline] [--json]` | 只读对比；`--offline` 只读缓存 |
 | `linksave sync … [--json]` | 智能双向同步 |
 | `linksave push` / `linksave pull … [--json]` | 单方向 |
 | `linksave net status\|test\|up [--json]` | 设备侧联网 |
-| `linksave config init [--force] [--json]` | 生成配置模板 |
+| `linksave config init\|show\|set …` | 生成/查看/修改配置 |
+| `linksave cache query [--json]` | 本地缓存列表（库视图） |
+| `linksave migrate [--dry-run] [--json]` | layout 1 → 2 云端迁移 |
+| `linksave remote batch` | 扩展用 NDJSON 远程读写 |
+
+高级参数：`--models-file`（自定义机种/核心表）、`--layout`（本地目录布局）；完整说明见 [docs/PROTOCOL.md](docs/PROTOCOL.md)。
 
 完整参数见 `linksave --help`。
 
@@ -114,7 +121,7 @@ linkSlot/Config/config.toml            ← 配置
 
 ## 配置
 
-`linkSlot/Config/config.toml`（`linksave config init` 生成）：
+`linkSlot/Config/config.toml`（`linksave config init` 生成；完整字段、默认值、校验与 `storages.toml` 见 [docs/CONFIG.md](docs/CONFIG.md)）：
 
 ```toml
 [webdav]

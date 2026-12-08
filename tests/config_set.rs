@@ -113,6 +113,23 @@ fn empty_stdin_is_rejected() {
 }
 
 #[test]
+fn rejects_retries_above_config_limit() {
+    let harness = Harness::new("config-set-retries");
+    init(&harness);
+    let before = config_text(&harness);
+    let (code, stdout, stderr) =
+        harness.cli(&["config", "set", "--retries", "6", "--json"]);
+    assert_eq!(code, 3, "{stdout} {stderr}");
+    let events = json_events(&stdout);
+    assert_eq!(last_result(&events)["error"], "config");
+    assert_eq!(
+        config_text(&harness),
+        before,
+        "invalid retries must not be written"
+    );
+}
+
+#[test]
 fn a_patch_needs_the_config_file() {
     let harness = Harness::new("config-set-missing");
     std::fs::remove_file(harness.root.join("linkSlot/Config/config.toml")).unwrap();

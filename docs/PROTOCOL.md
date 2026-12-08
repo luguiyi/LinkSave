@@ -1,6 +1,6 @@
 # LinkSave 机器接口契约（protocol 1）
 
-本文档是 LinkSave CLI 的对外契约。**第三方前端可以只读本文档接入，不需要阅读源码。**
+本文档是 LinkSave CLI 的机器接口契约；配置字段见 [CONFIG.md](CONFIG.md)，从零接入流程见 [QUICKSTART.md](QUICKSTART.md)。第三方前端不需要阅读源码。
 
 - 二进制名：`linksave`
 - 契约版本：`protocol: 1`（字段增删会在这里和 `output::PROTOCOL` 同步变更）
@@ -16,7 +16,7 @@
 - 根目录：`--root <DIR>`，否则环境变量 `SLOT_ROOT`，否则 `/mnt/sdcard`。
 - 配置文件：`--config <FILE>`，默认 `<root>/linkSlot/Config/config.toml`。
 - WebDAV 密码可用环境变量 `LINKSLOT_WEBDAV_PASSWORD` 覆盖，避免写进明文配置。
-- 不读 stdin。
+- 除 `remote batch`（读 NDJSON 操作）与 `config set --password-stdin`（读密码）外，不读 stdin。
 
 ### 退出码
 
@@ -26,7 +26,7 @@
 | 1 | 网络 / WebDAV 错误 |
 | 2 | 冲突（`sync` 未带 `--resolve`） |
 | 3 | 配置错误 |
-| 4 | 本地文件 / 校验错误 |
+| 4 | 本地文件 / 校验错误，或同步锁被占用（`busy`） |
 
 ---
 
@@ -98,7 +98,7 @@
 
 | 字段 | 出现条件 | 说明 |
 |---|---|---|
-| `action` | 总是 | `sync` `push` `pull` `status` `resolve` `net` `config` `version` |
+| `action` | 总是 | `sync` `push` `pull` `status` `resolve` `cache` `migrate` `net` `config` `version`；`remote batch` 不套信封，见 §5 |
 | `ok` | 总是 | `result` 为 `ok`/`noop` 时为 true |
 | `result` | 总是 | `ok` `noop` `partial` `conflict` `error` |
 | `error` | 总是 | 错误分类，见 §4 |
@@ -112,6 +112,8 @@
 | `data` | 部分命令 | 命令专属负载，见 §5 |
 
 **未知字段必须被忽略**：新增字段不算破坏性变更。
+
+`partial` 只出现在 `sync`：至少一个单元成功、至少一个失败；成功单元的数据已经提交，顶层 `error` 是失败单元的类别，退出码按该类别计算。
 
 ### 3.4 单元结果对象
 
@@ -149,7 +151,7 @@
 
 ```json
 {"action":"version","ok":true,"result":"ok","error":"none",
- "version":"0.0.1",
+ "version":"0.0.2",
  "features":["sync","status","resolve","state","sav","conflict-resolve","remote-batch","custom-models","custom-layout"]}
 ```
 
@@ -173,7 +175,7 @@
 
 `rom_sha256` 是云端身份；改名的 ROM 仍指向同一云端单元。省略 `--rom` 时在 `<root>/Games/<platform>/` 下按游戏名自动查找唯一 ROM。`device_id` 供扩展（如游戏时长按设备合并）复用，和同步使用的标识一致。
 
-### `linksave status --platform … --game … [--offline] [--json]`
+### `linksave status --platform <P> --emulator <E> --game <G> [--offline] [--json]`
 
 只读对比。行协议输出 `LINKSLOT_STATE_*` / `LINKSLOT_SAV_*`；JSON 下 `units` 携带每侧信息。
 
@@ -188,7 +190,9 @@
 
 `cached_version` 是**上次成功同步时**的云端版本，不是实时云端版本。
 
-### `linksave sync|push|pull … [--json]`
+`--offline` 不访问网络，但仍会加载配置文件（用于判断缓存属于哪个云端目标）；配置缺失同样退出 3。
+
+### `linksave sync|push|pull --platform <P> --emulator <E> --game <G> … [--json]`
 
 | 参数 | 作用 |
 |---|---|
@@ -224,7 +228,7 @@
    "storages":[{"id":"default","name":"默认","kind":"webdav","url":"https://dav…",
                 "remote_root":"/linkSlot","username":"me","password_set":true,"active":true}],
    "active":"default",
-   "sync":{"timeout_secs":30,"retries":1}}}
+   "sync":{"timeout_secs":20,"retries":2}}}
 ```
 
 `storages` 的顺序与 `storages.toml` 一致；没有任何 sidecar 时只有一条合成的 `default`。
@@ -245,6 +249,10 @@
 {"op":"get","path":"GBA/<sha>/achievements.json","storage":"default","max_bytes":4194304}
 {"op":"put","path":"GBA/<sha>/achievements.json","body":"<base64>","storage":"default"}
 {"op":"mkdir","path":"GBA"}
+{"op":"list","path":"GBA/<sha>","storage":"default"}
+{"op":"stat","path":"GBA/<sha>/meta.json"}
+{"op":"move","from":"GBA/<sha>/achievements.json.tmp","to":"GBA/<sha>/achievements.json"}
+{"op":"delete","path":"GBA/<sha>/achievements.json.tmp"}
 ```
 
 结果：
@@ -268,6 +276,18 @@
 {"op":"delete","ok":true,"deleted":true}
 ```
 
+请求字段：
+
+| `op` | 必填字段 | 可选字段 |
+|---|---|---|
+| `get` | `path`（文件） | `storage`、`max_bytes` |
+| `put` | `path`（文件）、`body`（base64） | `storage` |
+| `mkdir` | `path`（目录） | `storage` |
+| `list` | `path`（目录） | `storage` |
+| `stat` | `path`（文件或目录） | `storage` |
+| `move` | `from`、`to` | `storage` |
+| `delete` | `path`（文件） | `storage` |
+
 规则：
 
 | 规则 | 说明 |
@@ -285,7 +305,7 @@
 
 ### `linksave cache query [--json]`
 
-读取 `<root>/linkSlot/Config/cache/*.json`，给前端渲染库视图用：
+读取 `<root>/linkSlot/Config/cache/*.json`，给前端渲染库视图用；需要可加载的配置（用于计算 `remote_match`）：
 
 ```json
 {"action":"cache","ok":true,"result":"ok","error":"none",
@@ -315,7 +335,7 @@
 | `--password-stdin` | 从 stdin 读密码写入 `[webdav] password`（不接受 argv，避免出现在进程列表里） |
 | `--remote-root` | `[webdav] remote_root`，归一化为 `/a/b` |
 | `--timeout-secs` | `[sync] timeout_secs`，1..=600 |
-| `--retries` | `[sync] retries`，0..=10 |
+| `--retries` | `[sync] retries`，0..=5 |
 | `--active` | `storages.toml` 的 `active`；没有 sidecar 时报 `config` 错误 |
 
 成功时 `data` 为 `{"changed":["url",…],"config":"…/config.toml"}`。值先校验再落盘（URL 走 `Endpoint::parse`，`remote_root` 走同一归一化函数），不会写出把配置弄坏的文件。
@@ -392,7 +412,7 @@ Games/<platform>/                    # ROM 自动发现
 | 预设 | 即时存档 | 电池存档 |
 |---|---|---|
 | `linkslot`（默认） | `States/<platform>/<core>/<game>/`（`resume.state` + 时间戳环） | `Saves/<platform>/<game>.sav` |
-| `generic` | `States/<platform>/<game>.state`（单文件，无环） | 同左 |
+| `generic` | `States/<platform>/<game>.state`（单文件，无环） | `Saves/<platform>/<game>.sav`（不变） |
 
 第三方前端若目录不同，给一个 JSON 文件覆盖这些项：
 
@@ -408,7 +428,7 @@ Games/<platform>/                    # ROM 自动发现
 |---|---|
 | 路径 | 必须是相对路径；不能以 `/` 开头，不能含 `.`/`..`/空段/控制字符 |
 | 唯一性 | `states_root` 不能与 `saves_root`/`games_root` 相同 |
-| 文件命名 | **仍沿用 linkSlot 语义**（状态环、`<game>.sav`）；单文件状态布局是后续版本 |
+| 文件命名 | **仍沿用 linkSlot 语义**：云端状态文件名始终是 `resume.state`，电池存档是 `<game>.sav`；`generic` / `state_layout: "single"` 只改变本地即时存档的存放形态 |
 | 范围 | 只影响本地路径；云端布局（`<platform>/<sha>/<kind>[/<core>]`）不变 |
 
 ---
