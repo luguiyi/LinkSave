@@ -1,0 +1,7 @@
+/target
+*.pdb
+/dist
+/target-brick
+/vendor
+/.cargo
+/mydoc

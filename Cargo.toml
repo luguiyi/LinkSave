@@ -1,0 +1,42 @@
+[package]
+name = "linksave"
+version = "0.0.1"
+edition = "2021"
+rust-version = "1.96"
+license = "GPL-3.0-or-later"
+description = "LinkSave: WebDAV save-state sync CLI"
+
+[lib]
+name = "linksave"
+path = "src/lib.rs"
+
+[[bin]]
+name = "linksave"
+path = "src/main.rs"
+
+[features]
+# HTTP-only by default so the crate builds on hosts without a C toolchain.
+# Release/device builds enable `tls-rustls` (see README).
+default = []
+tls-rustls = ["dep:rustls", "dep:rustls-pemfile", "dep:webpki-roots"]
+
+[dependencies]
+sha2 = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+percent-encoding = "2"
+roxmltree = "0.21"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"], optional = true }
+rustls-pemfile = { version = "2", optional = true }
+webpki-roots = { version = "1", optional = true }
+
+# The handheld build: small and stripped, no fat LTO surprises across targets.
+[profile.linkslot]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
