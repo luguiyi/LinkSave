@@ -29,6 +29,21 @@ func newTestServer(t *testing.T) (*httptest.Server, *Backend) {
 		case r.Method == http.MethodGet && r.URL.Path == "/dav/GBA/"+testSHA+"/state/meta.json":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"schema":2,"kind":"state"}`)
+		case r.Method == "MKCOL" && r.URL.Path == "/dav/newdir/":
+			w.WriteHeader(http.StatusCreated)
+		case r.Method == http.MethodPut && r.URL.Path == "/dav/GBA/new.sav":
+			data, _ := io.ReadAll(r.Body)
+			if string(data) != "new-content" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+		case r.Method == "MOVE" && r.URL.Path == "/dav/GBA/new.sav":
+			if !strings.HasSuffix(r.Header.Get("Destination"), "/dav/archive/new.sav") {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
 		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/dav/GBA/"):
 			w.WriteHeader(http.StatusNoContent)
 		default:
@@ -140,8 +155,17 @@ func TestDeleteAndMkdirPutMove(t *testing.T) {
 	if err != nil || removed {
 		t.Fatalf("missing remove=%v err=%+v", removed, err)
 	}
-	if _, err := backend.Put("GBA/file", []byte("hola")); err == nil {
-		t.Fatalf("put should hit the mock 404: %v", err)
+	created, err := backend.Mkdir("newdir")
+	if err != nil || !created {
+		t.Fatalf("mkdir=%v err=%+v", created, err)
+	}
+	put, err := backend.Put("GBA/new.sav", []byte("new-content"))
+	if err != nil || !put {
+		t.Fatalf("put=%v err=%+v", put, err)
+	}
+	moved, err := backend.MoveTree("GBA/new.sav", "archive/new.sav", false)
+	if err != nil || !moved {
+		t.Fatalf("move=%v err=%+v", moved, err)
 	}
 	_ = server
 }

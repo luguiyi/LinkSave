@@ -55,6 +55,9 @@ func New(cfg Config) (*Backend, error) {
 	if parsed.Host == "" {
 		return nil, errors.New("webdav url has no host")
 	}
+	if parsed.User != nil {
+		return nil, errors.New("webdav url must not contain credentials; use username/password_env")
+	}
 	if parsed.RawQuery != "" || parsed.Fragment != "" {
 		return nil, errors.New("webdav url must not contain a query or fragment")
 	}

@@ -102,7 +102,7 @@ fn spawn_mock() -> (u16, Arc<Mutex<MockState>>) {
                 ("GET", "/v1/health") => json(
                     &mut stream,
                     200,
-                    serde_json::json!({"ok":true,"service":"linksave-server","api":1,"version":"0.3.2"}),
+                    serde_json::json!({"ok":true,"service":"linksave-server","api":1,"version":"0.3.3"}),
                 ),
                 ("GET", "/v1/objects") if target.contains("stat=1") => match state.files.get(&path)
                 {

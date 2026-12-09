@@ -175,7 +175,7 @@
 
 ```json
 {"action":"version","ok":true,"result":"ok","error":"none",
- "version":"0.0.6",
+ "version":"0.0.7",
  "features":["sync","status","resolve","state","sav","conflict-resolve","remote-batch","custom-models","custom-layout","data-dir","log-control","user-agent","profile","storage-trait","config-owned","rom-sha256","hash-cache","http-backend","state-format"]}
 ```
 

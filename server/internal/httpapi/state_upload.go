@@ -86,6 +86,30 @@ func validStateStamp(stamp string) bool {
 	return err == nil && parsed.Format(layout) == stamp
 }
 
+func stateNeedsRingZip(meta *stateMeta) bool {
+	if meta == nil {
+		return false
+	}
+	if meta.Ring != nil && meta.Ring.Count > 0 {
+		return true
+	}
+	for name := range meta.Files {
+		if name != "resume.state" {
+			return true
+		}
+	}
+	return false
+}
+
+func looksLikeZip(body []byte) bool {
+	if len(body) < 4 {
+		return false
+	}
+	return bytes.Equal(body[:4], []byte{'P', 'K', 3, 4}) ||
+		bytes.Equal(body[:4], []byte{'P', 'K', 5, 6}) ||
+		bytes.Equal(body[:4], []byte{'P', 'K', 7, 8})
+}
+
 func stateRingNames(files map[string][]byte) (int, error) {
 	if _, ok := files["resume.state"]; !ok {
 		return 0, errors.New("zip must contain resume.state")
@@ -275,6 +299,10 @@ func (s *Server) handleWebStateUpload(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "bad_request", "template is not a state unit")
 			return
 		}
+		if templateGame.Platform != game.Platform {
+			writeError(w, http.StatusBadRequest, "bad_request", "state template platform does not match the target game")
+			return
+		}
 		meta, metaErr := readStateMeta(backend, templateUnit.Path)
 		if metaErr != nil {
 			writeStoreError(w, metaErr)
@@ -350,14 +378,15 @@ func (s *Server) handleWebStateUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ring := oldMeta != nil && oldMeta.Ring != nil
-	if oldMeta == nil && templateMeta != nil {
-		ring = templateMeta.Ring != nil
+	ringRequired := stateNeedsRingZip(oldMeta)
+	if oldMeta == nil {
+		ringRequired = stateNeedsRingZip(templateMeta)
 	}
+	useZip := ringRequired || looksLikeZip(body)
 	var files map[string][]byte
 	var ringCount int
 	var fileName string
-	if ring {
+	if useZip {
 		files, ringCount, err = parseStateZip(body, backend.cfg.Backend.MaxBody())
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
@@ -408,13 +437,18 @@ func (s *Server) handleWebStateUpload(w http.ResponseWriter, r *http.Request) {
 		Files:           stateFileMap(files),
 		Slot:            base.Slot,
 	}
-	if ring {
-		max := 10
-		if base.Ring != nil && base.Ring.Max > 0 {
-			max = base.Ring.Max
-		}
-		meta.Ring = &ringInfo{Count: ringCount, Max: max}
+	maxRing := 10
+	if base.Ring != nil && base.Ring.Max > 0 {
+		maxRing = base.Ring.Max
 	}
+	if useZip && ringCount > maxRing {
+		writeError(w, http.StatusBadRequest, "bad_request",
+			fmt.Sprintf("ring has %d states, maximum is %d", ringCount, maxRing))
+		return
+	}
+	// LinkSave requires a ring object on every schema-2 state meta, including
+	// single-file states (count 0).
+	meta.Ring = &ringInfo{Count: ringCount, Max: maxRing}
 	meta.AggregateHash = aggregateHash(meta.Files)
 	metaBytes, marshalErr := json.Marshal(meta)
 	if marshalErr != nil {
@@ -459,7 +493,7 @@ func (s *Server) handleWebStateUpload(w http.ResponseWriter, r *http.Request) {
 		"backend": backend.cfg.ID,
 		"action":  map[bool]string{true: "replaced", false: "created"}[target != nil],
 		"version": nextVersion,
-		"ring":    ring,
+		"ring":    useZip,
 		"count":   ringCount,
 		"files":   sortedFileNames(files),
 		"trashed": trashed,
@@ -467,6 +501,6 @@ func (s *Server) handleWebStateUpload(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 	if s.logger != nil {
 		s.logger.Printf("web: %s state backend=%s game=%s/%s version=%d ring=%t trashed=%s",
-			resp["action"], backend.cfg.ID, platform, sha, nextVersion, ring, trashed)
+			resp["action"], backend.cfg.ID, platform, sha, nextVersion, useZip, trashed)
 	}
 }

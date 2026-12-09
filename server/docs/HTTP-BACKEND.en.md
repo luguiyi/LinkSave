@@ -49,7 +49,7 @@ logs credentials.
 Returns `200` and:
 
 ```json
-{"ok":true,"service":"linksave-server","api":1,"version":"0.3.2"}
+{"ok":true,"service":"linksave-server","api":1,"version":"0.3.3"}
 ```
 
 Used as the LinkSave `probe()`.
@@ -101,37 +101,48 @@ direct PUT (same as WebDAV).
 
 The server serves an embedded single-page console at `/` (HTML/CSS/JS are
 compiled into the binary) using the same HTTP Basic authentication as the API.
-It aggregates the cloud layout into these read-only JSON endpoints:
+It manages the local `-root`, and with `-backends backends.json` it also manages
+one or more WebDAV clouds; without the flag it keeps using the local backend.
 
-Console queries use a local SQLite index (`modernc.org/sqlite`, pure Go). The
-index lives next to the server executable by default; use `-index` to move it or
-`-index off` to disable it. It is derived and rebuilds automatically.
-
-The server locates the client's `remote_root` (for example `/linksave`) by
-looking for `layout.json` in `-root`, one level down, then two levels down. Keep
-one LinkSave cloud per server `-root`.
+Console queries use SQLite indexes (`modernc.org/sqlite`, pure Go). The local
+index lives next to the server executable by default; use `-index` to move it
+or `-index off` to disable it. WebDAV backends default to
+`linksave-server-<id>.sqlite` next to it; a backend may override `index` in the
+JSON. The indexes are derived and rebuild automatically.
 
 | Method | Path | Purpose |
 |---|---|---|
+| GET | `/v1/web/backends` | list local/WebDAV console backends |
 | GET | `/v1/web/overview` | counters, platform breakdown, recent updates, server info |
 | GET | `/v1/web/games` | games grouped by platform + ROM SHA-256 |
 | GET | `/v1/web/game?platform=GBA&sha=...` | one game; units include raw `meta.json` |
 | GET | `/v1/web/download?path=...` | download one file as an attachment |
 | GET | `/v1/web/preview?path=...` | inline image preview (png/jpeg/webp/gif) |
+| POST | `/v1/web/sav?platform=GBA&sha=...` | upload/replace a battery save (raw `.sav`) |
+| POST | `/v1/web/state?platform=GBA&sha=...&scope=...` | upload/replace a state (`.state` or ring zip) |
+| GET | `/v1/web/trash` | list trash entries |
+| DELETE | `/v1/web/trash?name=...` | permanently purge a trash entry |
+| DELETE | `/v1/web/unit?platform=GBA&sha=...&unit=state&scope=...` | move a unit to trash |
+| DELETE | `/v1/web/game?platform=GBA&sha=...` | move a whole game to trash |
 
-There are two write operations:
+Web-console endpoints accept `backend=<id>`; the first backend is the default.
+Writes also require `X-LinkSave-Web: 1`; a read-only backend returns
+`403 read_only`.
 
-```text
-DELETE /v1/web/unit?platform=GBA&sha=<64 hex>&unit=state&scope=<scope>
-DELETE /v1/web/game?platform=GBA&sha=<64 hex>
-X-LinkSave-Web: 1
-```
+Uploads are restricted to LinkSave files:
 
-The unit delete removes only that unit directory and keeps the other units;
-`scope` may be omitted for the battery save or a scope-less state. Both calls
-require `X-LinkSave-Web: 1` and cannot be undone; the page asks the operator to
-type the game name first. There is deliberately no single-file upload/replace:
-that would bypass LinkSave's version, hash and conflict checks.
+- `.sav` for battery saves; the game must already exist, and a missing `sav`
+  unit is created.
+- `.state` or a linkSlot ring zip (must contain `resume.state`; timestamped
+  `.state`/`.png` pairs) for save states; the target state unit must exist.
+- Creating a missing state unit requires `template=<existing state unit path>`;
+  the server copies `core`, `state_format` and `ring.max` and never invents a
+  new state lane.
+- The server recomputes file hashes and `aggregate_hash`, increments `version`
+  and writes `meta.json` last. Old units/versions move to the hidden
+  `.linksave-trash/` directory at the backend root.
+- Trash never participates in LinkSave sync, but deletion is not a tombstone:
+  a device that still has a local save may push it back.
 
 ## Errors
 

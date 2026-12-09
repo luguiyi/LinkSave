@@ -44,6 +44,7 @@ func newWebServer(t *testing.T, user, pass string) (*httptest.Server, *storage.S
 		"schema":2,"kind":"state","core":"mgba",
 		"unit":{"platform":"GBA","rom_sha256":"`+testSHA+`","game":"合金弹头"},
 		"version":3,"device_id":"rg34xx-test","updated_at":"2026-12-09T10:00:00Z",
+		"ring":{"count":0,"max":10},
 		"files":{"resume.state":{"sha256":"`+strings.Repeat("c", 64)+`","size":5}}}`))
 	seed("GBA/"+testSHA+"/state/resume.state", []byte("hello"))
 	seed("GBA/"+testSHA+"/sav/meta.json", []byte(`{
@@ -569,7 +570,8 @@ func TestWebStateReplaceSingleFile(t *testing.T) {
 	if err := json.Unmarshal(raw, &meta); err != nil {
 		t.Fatal(err)
 	}
-	if meta.Version != 4 || meta.Kind != "state" || len(meta.Files) != 1 || meta.Ring != nil {
+	if meta.Version != 4 || meta.Kind != "state" || len(meta.Files) != 1 ||
+		meta.Ring == nil || meta.Ring.Count != 0 || meta.Ring.Max != 10 {
 		t.Fatalf("meta=%+v", meta)
 	}
 	if meta.AggregateHash != aggregateHash(meta.Files) {
@@ -775,6 +777,9 @@ func TestWebStateCreateFromTemplate(t *testing.T) {
 	}
 	if string(meta.Core) != `"mgba"` || len(meta.Files) != 1 || meta.Files["resume.state"].Size != int64(len("target-state")) {
 		t.Fatalf("target meta=%+v", meta)
+	}
+	if meta.Ring == nil || meta.Ring.Count != 0 || meta.Ring.Max != 10 {
+		t.Fatalf("target ring=%+v", meta.Ring)
 	}
 }
 

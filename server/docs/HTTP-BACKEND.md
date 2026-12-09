@@ -42,7 +42,7 @@ HTTP Basic。`-username` 为空时服务端关闭认证；默认监听 `0.0.0.0:
 返回 `200`：
 
 ```json
-{"ok":true,"service":"linksave-server","api":1,"version":"0.3.2"}
+{"ok":true,"service":"linksave-server","api":1,"version":"0.3.3"}
 ```
 
 LinkSave 用它作为 `probe()`。
@@ -88,34 +88,45 @@ LinkSave 用它作为 `probe()`。
 ## Web 管理页
 
 服务端在 `/` 提供内嵌的单页管理页（HTML/CSS/JS 编译期嵌入二进制），与 API
-共用 HTTP Basic 认证。页面读取云端布局并在服务端聚合成以下只读 JSON：
+共用 HTTP Basic 认证。页面可以管理本地 `-root`，也可以通过 `-backends backends.json`
+管理多个 WebDAV 云端；不配置时仍使用本地后端。
 
-页面查询走服务端本地的 SQLite 索引（`modernc.org/sqlite`，纯 Go）；索引默认位于
-服务端可执行文件同目录，可用 `-index` 改写或 `off` 关闭，删除后会自动重建。
-
-服务端会在 `-root`、其一层和二层子目录中寻找 `layout.json` 来定位客户端的
-`remote_root`（例如 `/linksave`）；一个 `-root` 建议只放一个 LinkSave 云端。
+页面查询走 SQLite 索引（`modernc.org/sqlite`，纯 Go）；本地索引默认位于服务端
+可执行文件同目录，WebDAV 后端默认使用同目录的 `linksave-server-<id>.sqlite`。
+可用 `-index` 改写本地索引，或设为 `off` 关闭；每个后端可在 JSON 中用 `index` 覆盖。
+索引是派生缓存，删除后会重建。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
+| GET | `/v1/web/backends` | 列出本地/WebDAV 管理后端 |
 | GET | `/v1/web/overview` | 计数、平台分布、最近更新、服务信息 |
 | GET | `/v1/web/games` | 按平台 + ROM SHA-256 分组的游戏/单元列表 |
 | GET | `/v1/web/game?platform=GBA&sha=...` | 单个游戏，单元额外带原始 `meta.json` |
 | GET | `/v1/web/download?path=...` | 附件方式下载单个文件 |
 | GET | `/v1/web/preview?path=...` | 内联图片预览（png/jpeg/webp/gif） |
+| POST | `/v1/web/sav?platform=GBA&sha=...` | 上传/替换电池存档（原始 `.sav`） |
+| POST | `/v1/web/state?platform=GBA&sha=...&scope=...` | 上传/替换即时存档（单文件 `.state` 或环状 zip） |
+| GET | `/v1/web/trash` | 回收站列表 |
+| DELETE | `/v1/web/trash?name=...` | 永久删除回收站条目 |
+| DELETE | `/v1/web/unit?platform=GBA&sha=...&unit=state&scope=...` | 删除指定单元到回收站 |
+| DELETE | `/v1/web/game?platform=GBA&sha=...` | 删除整游戏到回收站 |
 
-写操作有两个：
+Web 管理页接口支持 `backend=<id>`；不传时使用第一个后端。写操作还需请求头
+`X-LinkSave-Web: 1`；只读后端会返回 `403 read_only`。
 
-```text
-DELETE /v1/web/unit?platform=GBA&sha=<64 hex>&unit=state&scope=<scope>
-DELETE /v1/web/game?platform=GBA&sha=<64 hex>
-X-LinkSave-Web: 1
-```
+上传限制：
 
-`unit` 删除只移除该单元目录，其它单元保留；`scope` 可省略（电池存档或
-scope=none 的即时存档）。两者都缺少 `X-LinkSave-Web: 1` 时返回
-`403 forbidden`，且不可撤销。页面要求输入游戏名二次确认。
-服务端不提供单文件上传/覆盖：那会绕过 LinkSave 的版本、哈希和冲突校验。
+- 电池存档只接受 `.sav`，目标游戏必须已存在；没有 `sav` 单元时会补建。
+- 即时存档只接受单文件 `.state` 或 linkSlot 环状 zip（必须含 `resume.state`，
+  时间戳 `.state` 与对应 `.png` 成对）；目标单元必须已存在。
+- 补即时存档单元时用 `template=<已有 state 单元路径>` 复制 `core` /
+  `state_format` / `ring.max`，不会凭空创建新的 state lane。
+- 服务端重新计算文件哈希和 `aggregate_hash`，`version` 递增，最后写
+  `meta.json`；旧单元/旧版本移到后端根目录的隐藏 `.linksave-trash/`。
+- 回收站不参与 LinkSave 同步；但删除不是 tombstone，仍有本地存档的设备
+  下次同步可能重新推送。
+
+示例 `backends.json` 见 `configs/backends.example.json`。
 
 ## 错误
 

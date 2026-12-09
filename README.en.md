@@ -172,11 +172,12 @@ Select it with `linksave sync --storage http ...`; without `--storage`, the
 `active` entry is used. See [server/README.en.md](server/README.en.md).
 
 The server also ships a built-in web console: open `http://127.0.0.1:8788/` to
-inspect games/unit versions, preview thumbnails, download saves, and delete one
-save unit or a whole game. The page assets are embedded into the binary at build
-time and queries use a runtime-generated pure-Go SQLite index. For fnOS (Feiniu)
-NAS deployments, `server/build/fnos/` builds a `.fpk` containing both x86 and
-arm binaries.
+inspect games/unit versions, preview thumbnails, download saves, upload/replace
+battery saves and save states, and delete to a trash that never syncs. With
+`-backends backends.json` it can manage multiple WebDAV clouds (single admin).
+The page assets are embedded into the binary at build time and queries use a
+runtime-generated pure-Go SQLite index. For fnOS (Feiniu) NAS deployments,
+`server/build/fnos/` builds a `.fpk` containing both x86 and arm binaries.
 
 - The password may come from `LINKSAVE_WEBDAV_PASSWORD` (legacy: `LINKSLOT_WEBDAV_PASSWORD`) or `config set --password-stdin`.
 - Every deployment sharing one cloud root must use the same `app`; when different frontends share a cloud, their `platforms[].cloud` values and game names must also agree.

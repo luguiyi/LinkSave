@@ -1,0 +1,22 @@
+{
+  "backends": [
+    {
+      "id": "nextcloud",
+      "name": "Nextcloud",
+      "url": "https://cloud.example.com/remote.php/dav/files/user/linksave",
+      "username": "user",
+      "password_env": "LINKSAVE_WEBDAV_NEXTCLOUD_PASSWORD",
+      "read_only": false,
+      "index": "",
+      "timeout_seconds": 30
+    },
+    {
+      "id": "fnos",
+      "name": "fnOS",
+      "url": "http://192.168.1.10:5005/linksave",
+      "username": "linksave",
+      "password_env": "LINKSAVE_WEBDAV_FNOS_PASSWORD",
+      "read_only": true
+    }
+  ]
+}

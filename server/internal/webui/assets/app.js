@@ -70,6 +70,7 @@
     bad_request: '请求无效',
     method_not_allowed: '请求方法不受支持',
     conflict: '操作冲突',
+    read_only: '后端只读',
     invalid_response: '服务端返回了无法识别的数据',
     offline: '无法连接服务器'
   });
@@ -2844,7 +2845,11 @@
       return;
     }
     const templates = [];
+    const targetPlatform = rawPlatform(game);
     games.forEach((item) => {
+      if (rawPlatform(item) !== targetPlatform) {
+        return;
+      }
       gameUnits(item).forEach((unit) => {
         if (unit && unit.unit === 'state' && typeof unit.path === 'string' && unit.path !== '') {
           templates.push({ game: item, unit });
