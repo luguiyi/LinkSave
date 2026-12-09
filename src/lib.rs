@@ -20,6 +20,7 @@ pub mod device;
 pub mod error;
 pub mod hash;
 pub mod hashcache;
+pub mod http_backend;
 pub mod identity;
 pub mod layout;
 pub mod meta;

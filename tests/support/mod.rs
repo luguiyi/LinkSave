@@ -1253,6 +1253,7 @@ default = "linkslot"
         RemoteRef {
             url: self.config.webdav().url.clone(),
             remote_root: self.config.webdav().remote_root.clone(),
+            kind: self.config.active_storage_kind().to_string(),
         }
     }
 

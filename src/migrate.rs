@@ -46,7 +46,7 @@ pub fn migrate(ctx: &Ctx, config: &Config, dry_run: bool, rep: &mut Reporter) ->
 
 fn run(ctx: &Ctx, config: &Config, dry_run: bool, rep: &mut Reporter) -> Result<Outcome> {
     let _lock = UnitLock::acquire(&ctx.root)?;
-    let storage = crate::storage::open_webdav(config, rep)?;
+    let storage = crate::storage::open(config, rep)?;
     let client = storage.as_ref();
 
     let Some(layout) = load_layout(client, rep)? else {

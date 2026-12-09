@@ -1,0 +1,200 @@
+openapi: 3.0.3
+info:
+  title: LinkSave HTTP Backend API
+  version: "1.0"
+  description: |
+    Thin HTTP object API used by LinkSave's optional `kind = "http"` backend.
+    The server stores LinkSave's V2 cloud layout unchanged; version arbitration
+    and conflict handling stay in the LinkSave client.
+servers:
+  - url: http://127.0.0.1:8788/v1
+security:
+  - basicAuth: []
+paths:
+  /health:
+    get:
+      summary: Health and authentication probe
+      responses:
+        "200":
+          description: Server is ready
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, service, api, version]
+                properties:
+                  ok: { type: boolean, example: true }
+                  service: { type: string, example: linksave-server }
+                  api: { type: integer, example: 1 }
+                  version: { type: string, example: "0.1.0" }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /objects:
+    parameters:
+      - $ref: "#/components/parameters/Path"
+    get:
+      summary: Get an object, stat it, or list a directory
+      description: |
+        Without query flags returns the raw file bytes. `stat=1` returns one
+        Entry; `list=1` returns a directory listing. These three modes are
+        distinguished by the query flags, not separate paths.
+      parameters:
+        - name: stat
+          in: query
+          schema: { type: integer, enum: [1] }
+        - name: list
+          in: query
+          schema: { type: integer, enum: [1] }
+      responses:
+        "200":
+          description: Object bytes, an Entry, or an entries envelope
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/Entry"
+                  - $ref: "#/components/schemas/Entries"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+    put:
+      summary: Create or replace an object
+      description: Parent directories must already exist. Writes are atomic.
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      responses:
+        "201":
+          description: Created
+        "204":
+          description: Replaced
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "413":
+          $ref: "#/components/responses/TooLarge"
+    delete:
+      summary: Delete a file or empty directory
+      responses:
+        "204":
+          description: Deleted
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /objects/mkdir:
+    parameters:
+      - $ref: "#/components/parameters/Path"
+    post:
+      summary: Create a directory (and parents)
+      responses:
+        "201":
+          description: Created
+        "204":
+          description: Already exists
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /objects/move:
+    post:
+      summary: Atomically rename one object
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [from, to]
+              properties:
+                from: { type: string }
+                to: { type: string }
+                overwrite:
+                  type: boolean
+                  default: false
+                  description: Replace an existing destination when true.
+      responses:
+        "200":
+          description: Moved
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+components:
+  securitySchemes:
+    basicAuth:
+      type: http
+      scheme: basic
+  parameters:
+    Path:
+      name: path
+      in: query
+      required: false
+      description: Slash-separated path relative to the storage root.
+      schema: { type: string }
+  schemas:
+    Entry:
+      type: object
+      required: [name, is_dir, size]
+      properties:
+        name: { type: string }
+        is_dir: { type: boolean }
+        size: { type: integer, format: int64 }
+        modified: { type: string, format: date-time }
+    Entries:
+      type: object
+      required: [entries]
+      properties:
+        entries:
+          type: array
+          items:
+            $ref: "#/components/schemas/Entry"
+    Error:
+      type: object
+      required: [ok, error, detail]
+      properties:
+        ok: { type: boolean, example: false }
+        error: { type: string, example: not_found }
+        detail: { type: string }
+  responses:
+    BadRequest:
+      description: Invalid path or request
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unauthorized:
+      description: Missing or invalid Basic credentials
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    NotFound:
+      description: Object or directory not found
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Conflict:
+      description: Parent missing, object is a directory, or move conflict
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    TooLarge:
+      description: Request body exceeds the configured object limit
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }

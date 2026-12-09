@@ -27,8 +27,8 @@ linksave version --json
 
 ```json
 {"schema":"linksave/v1","protocol":1,"event":"result","action":"version","ok":true,
- "result":"ok","error":"none","version":"0.0.3",
- "features":["sync","status","resolve","state","sav","conflict-resolve","remote-batch","custom-models","custom-layout","data-dir","log-control","user-agent","profile","storage-trait","config-owned","rom-sha256","hash-cache"]}
+ "result":"ok","error":"none","version":"0.0.4",
+ "features":["sync","status","resolve","state","sav","conflict-resolve","remote-batch","custom-models","custom-layout","data-dir","log-control","user-agent","profile","storage-trait","config-owned","rom-sha256","hash-cache","http-backend"]}
 ```
 
 - 用 `features` 判断能力，**不要比较版本号**。
@@ -66,6 +66,18 @@ linksave config show --json
 - 密码也可以只放在环境变量 `LINKSLOT_WEBDAV_PASSWORD` 里，不写进配置文件。
 - 完整字段、默认值、校验、`storages.toml` 多存储配置见 [CONFIG.md](CONFIG.md)。
 - HTTPS 需要带 `tls-rustls` 的构建；默认构建遇到 `https://` 会以退出码 3 拒绝。
+
+### 可选 HTTP 后端
+
+默认仍是 WebDAV。如果要自建 `linksave-server`：
+
+```bash
+cd server
+go build -o bin/linksave-server ./cmd/linksave-server
+./bin/linksave-server -listen 127.0.0.1:8788 -root ./data -username alice
+```
+
+在配置里增加 `kind = "http"` 的 `[[storage]]`，`url` 用 `http://127.0.0.1:8788/v1`；同步时用 `--storage <id>` 选择。服务端 API 与部署见 [server/README.md](../server/README.md)。
 
 ---
 
@@ -166,7 +178,7 @@ linksave sync --platform GBA --emulator mgba --game "合金弹头" \
 | 码 | 含义 |
 |---|---|
 | 0 | 成功，或无事可做（`ok` / `noop`） |
-| 1 | 网络 / WebDAV（`net` `auth` `cert` `clock` `server` `timeout`） |
+| 1 | 网络 / 远端（`net` `auth` `cert` `clock` `server` `timeout`） |
 | 2 | 冲突或需要用户决策（`no-cache` `remote-newer` `forked` `remote-rollback` `changed-since`） |
 | 3 | 配置错误 |
 | 4 | 本地文件/校验错误，或同步锁被占用（`fs` `verify` `busy`） |
@@ -186,7 +198,7 @@ linksave sync --platform GBA --emulator mgba --game "合金弹头" \
 | `busy` | 另一个 LinkSave 正在同步：稍后重试，不要并行跑 |
 | `net` / `timeout` | 检查前端/主机的联网状态；LinkSave 不再管理 Wi-Fi |
 | `auth` / `cert` / `clock` | 检查账号/证书/设备时间 |
-| `server` | 服务端 4xx/5xx；可重试，持续失败查 WebDAV |
+| `server` | 服务端 4xx/5xx；可重试，持续失败查远端/服务端 |
 | `fs` / `verify` | 本地存储或校验失败；`verify` 建议重新 `pull` |
 | `config` | 配置缺失或非法；指向 `config init` / 配置文件 |
 

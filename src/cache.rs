@@ -36,6 +36,9 @@ use crate::util;
 pub struct RemoteRef {
     pub url: String,
     pub remote_root: String,
+    /// Backend kind (`webdav`/`http`); empty on old cache files = webdav.
+    #[serde(default)]
+    pub kind: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,7 +70,19 @@ impl Cache {
     }
 
     pub fn remote_matches(&self, remote: &RemoteRef) -> bool {
-        self.remote == *remote
+        let left = if self.remote.kind.trim().is_empty() {
+            "webdav"
+        } else {
+            self.remote.kind.as_str()
+        };
+        let right = if remote.kind.trim().is_empty() {
+            "webdav"
+        } else {
+            remote.kind.as_str()
+        };
+        self.remote.url == remote.url
+            && self.remote.remote_root == remote.remote_root
+            && left == right
     }
 
     /// Whether this entry describes the same unit kind and scope as `spec`.
@@ -131,7 +146,7 @@ pub fn load(root: &Path, spec: &UnitSpec, unit: &Unit, remote: &RemoteRef) -> Re
     if !cache.remote_matches(remote) {
         return Ok(CacheLoad {
             cache: None,
-            note: Some("配置的 WebDAV 地址已变化，本地缓存按缺失处理".to_string()),
+            note: Some("配置的远端地址已变化，本地缓存按缺失处理".to_string()),
         });
     }
     Ok(CacheLoad {
@@ -202,6 +217,7 @@ mod tests {
         RemoteRef {
             url: "http://127.0.0.1:9/dav".to_string(),
             remote_root: "/linkSlot".to_string(),
+            kind: "webdav".to_string(),
         }
     }
 
@@ -237,7 +253,10 @@ mod tests {
         other.url = "http://other/dav".to_string();
         let loaded = load(&root, &spec, &unit, &other).unwrap();
         assert!(loaded.cache.is_none());
-        assert!(loaded.note.unwrap().contains("WebDAV"));
+        assert!(loaded.note.unwrap().contains("远端"));
+        let mut kind = remote();
+        kind.kind = "http".to_string();
+        assert!(!Cache::from_meta(&meta, &unit, remote()).remote_matches(&kind));
         let _ = std::fs::remove_dir_all(&root);
     }
 

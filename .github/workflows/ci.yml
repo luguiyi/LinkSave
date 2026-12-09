@@ -5,7 +5,7 @@ on:
   pull_request:
 
 jobs:
-  test:
+  rust:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -17,3 +17,42 @@ jobs:
         run: cargo check --all-targets
       - name: Test
         run: cargo test --all-targets
+
+  server:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+      - name: Format
+        run: test -z "$(gofmt -l cmd internal)"
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: go test ./...
+      - name: Build
+        run: go build -o bin/linksave-server ./cmd/linksave-server
+
+  http-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+      - name: Build LinkSave
+        run: cargo build
+      - name: Build linksave-server
+        working-directory: server
+        run: go build -o bin/linksave-server ./cmd/linksave-server
+      - name: HTTP backend e2e
+        working-directory: server
+        env:
+          LINKSAVE_BIN: ../target/debug/linksave
+        run: sh tests/e2e.sh

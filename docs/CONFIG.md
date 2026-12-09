@@ -54,6 +54,7 @@
 
 | 字段 | 类型 | 默认值 | 规则 |
 |---|---|---|---|
+| `kind` | string | `""` | `webdav` 或 `http`；空值等同 `webdav`。HTTP 只用于自建 `linksave-server`。 |
 | `url` | string | 无（必填） | 只支持 `http://` / `https://`；不能包含 query、fragment 或 `user:pass@`；base path 末尾的 `/` 会被去掉。默认构建不支持 HTTPS（需要 `tls-rustls`），否则退出码 3。 |
 | `app` | string | `""` | 云端 `layout.json` 的 `app`；空 = 构建默认 `linksave`。linkSlot 部署必须显式写 `app = "linkSlot"`；同一云端的所有前端必须一致。 |
 | `remote_root` | string | `"/linkSlot"` | 拼在 `url` 之后的云端根目录。允许为空（表示服务器根）；归一化成 `/a/b`；不能含 `\`、`?`、`#`、控制字符或 `.`/`..` 路径段。 |
@@ -146,7 +147,7 @@ level = ""             # 空 = log_level.txt -> info
 
 ## 3. 多套同步方式：`active` + `[[storage]]`
 
-推荐直接写进主配置：顶层 `active` 指定条目 id，`[[storage]]` 声明每个同步目标。条目里的 `url`/`remote_root`/`username`/`password`/`ca_cert`/`insecure` 语义与旧 `[webdav]` 相同。
+推荐直接写进主配置：顶层 `active` 指定条目 id，`[[storage]]` 声明每个同步目标。条目里的 `kind`/`url`/`remote_root`/`username`/`password`/`ca_cert`/`insecure` 语义与旧 `[webdav]` 相同。
 
 ```toml
 active = "work"
@@ -170,9 +171,18 @@ url = "https://work.example/dav"
 remote_root = "/linkSlot"
 username = "u2"
 password = "p2"
+
+[[storage]]
+id = "http"
+name = "LinkSave HTTP"
+kind = "http"
+url = "http://127.0.0.1:8788/v1"
+remote_root = "/linkSlot"
+username = "alice"
+password = "secret"
 ```
 
-`linksave config init` 生成的模板就是这个形状；`config set --url/--user/--password-stdin/--remote-root` 会改**当前 active 条目**，`config set --active <id>` 改顶层 `active`。
+`linksave config init` 生成的模板就是这个形状；`config set --url/--user/--password-stdin/--remote-root/--kind` 会改**当前 active 条目**，`config set --active <id>` 改顶层 `active`。命令行可用 `--storage <id>` 临时选择非 active 条目；不传时使用 `active`。
 
 旧格式 `storages.toml`（与 `config.toml` 同目录）仍然可用：主配置没有 `[[storage]]` 时才会读取它；两者同时存在时主配置优先。
 
@@ -182,13 +192,25 @@ password = "p2"
 |---|---|
 | `id` | 1–32 字符，仅 `a-z` `0-9` `-`，首字符必须是字母或数字；不能重复。 |
 | `name` | 1–64 字符；不能重复。 |
-| `active` | 必须指向存在的条目；当前只支持 `kind = "webdav"`，其它 kind 报配置错误。 |
-| 条目字段 | `app`、`url`、`remote_root`、`username`、`password`、`ca_cert`、`insecure`，语义同旧 `[webdav]`。 |
-| 其它条目 | 会出现在 `config show` 的 `storages` 里；同步只用 active。`remote batch` 的 `storage` 字段可以按 id 选择非 active 条目。 |
+| `active` | 必须指向存在的条目；支持 `kind = "webdav"` 与 `kind = "http"`（空值等同 webdav）。 |
+| 条目字段 | `kind`、`app`、`url`、`remote_root`、`username`、`password`、`ca_cert`、`insecure`；HTTP 的 `url` 指向 `linksave-server` API 根（含 `/v1`）。 |
+| 其它条目 | 会出现在 `config show` 的 `storages` 里；同步使用 active，`--storage <id>` 可临时选择；`remote batch` 的 `storage` 字段也可以按 id 选择。 |
 | 缺省 | 没有 `[[storage]]` 也没有旧 sidecar 时，`config show` 只返回一条合成的 `default`（来自 `[webdav]`）。 |
 | 密码环境变量 | `LINKSAVE_WEBDAV_PASSWORD` 只覆盖 active 条目；其它条目的密码保持文件里的值。 |
 
 `remote_root` 留空时回落到 `/linkSlot`。
+
+### HTTP 后端（可选）
+
+`kind = "http"` 使用独立的 Go 服务端 [server/README.md](../server/README.md)：
+
+- `url` 是 API 根，例如 `http://127.0.0.1:8788/v1`；
+- `remote_root` 仍是对象命名空间，例如 `/linkSlot`；
+- 认证使用 HTTP Basic（`username`/`password`）；
+- 服务端存储的仍是 LinkSave V2 布局，CLI 的 `protocol: 1` 不变；
+- 默认/不指定 `kind` 时仍是 WebDAV。
+
+服务端可用 `server/` 下的 `go build` 构建；OpenAPI 在 [server/api/openapi.yaml](../server/api/openapi.yaml)。
 
 ---
 
@@ -271,6 +293,7 @@ password = "p2"
 | `--user U` | 当前同步方式的 `username` |
 | `--password-stdin` | 从 stdin 读密码写入当前同步方式的 `password`（不接受 argv；去掉末尾换行；空密码报错） |
 | `--remote-root R` | 当前同步方式的 `remote_root`，按 §2 的规则归一化 |
+| `--kind webdav\|http` | 当前同步方式的后端类型 |
 | `--app A` | 当前同步方式的 `app`（`layout.json` 的应用名，空 = 构建默认 `linksave`） |
 | `--ca-cert F` | 当前同步方式的 `ca_cert`（PEM 路径） |
 | `--insecure` | 当前同步方式的 `insecure = true`（仅调试；置 false 需编辑文件） |

@@ -151,6 +151,7 @@ fn remote_ref(config: &Config) -> RemoteRef {
     RemoteRef {
         url: config.webdav().url.clone(),
         remote_root: config.webdav().remote_root.clone(),
+        kind: config.active_storage_kind().to_string(),
     }
 }
 
@@ -1263,7 +1264,7 @@ fn run_push(
     let aggregate_local = local_aggregate(&hashed);
     let device_id = config::device_id(&ctx.root, config);
 
-    let storage = crate::storage::open_webdav(config, rep)?;
+    let storage = crate::storage::open(config, rep)?;
     let client = storage.as_ref();
     rep.stage(Stage::Connect);
     let core = unit::state_core(unit);
@@ -1359,7 +1360,7 @@ fn run_pull(
 
     let _lock = UnitLock::acquire(&ctx.root)?;
 
-    let storage = crate::storage::open_webdav(config, rep)?;
+    let storage = crate::storage::open(config, rep)?;
     let client = storage.as_ref();
     rep.stage(Stage::Connect);
     let core = unit::state_core(unit);
@@ -1449,7 +1450,7 @@ fn run_push_multi(
     let hashed = unit::hash_scan(&scan)?;
     let aggregate_local = local_aggregate(&hashed);
     let device_id = config::device_id(&ctx.root, config);
-    let storage = crate::storage::open_webdav(config, rep)?;
+    let storage = crate::storage::open(config, rep)?;
     let client = storage.as_ref();
     rep.stage(Stage::Connect);
     let unit_path = env.unit_path();
@@ -1533,7 +1534,7 @@ fn run_pull_multi(
     let spec = UnitSpec::for_kind(kind.clone(), unit, &ctx.root);
     let env = UnitEnv::for_spec(spec.clone(), unit, config)?;
     let _lock = UnitLock::acquire(&ctx.root)?;
-    let storage = crate::storage::open_webdav(config, rep)?;
+    let storage = crate::storage::open(config, rep)?;
     let client = storage.as_ref();
     rep.stage(Stage::Connect);
     let unit_path = env.unit_path();
@@ -2248,7 +2249,7 @@ fn run_sync_all(
 
     let _lock = UnitLock::acquire(&ctx.root)?;
 
-    let storage = crate::storage::open_webdav(config, rep)?;
+    let storage = crate::storage::open(config, rep)?;
     let client = storage.as_ref();
     rep.stage(Stage::Connect);
 
@@ -2464,7 +2465,7 @@ fn run_sync_all(
 }
 
 fn run_status(ctx: &Ctx, config: &Config, unit: &Unit, rep: &mut Reporter) -> Result<Outcome> {
-    let storage = crate::storage::open_webdav(config, rep)?;
+    let storage = crate::storage::open(config, rep)?;
     let client = storage.as_ref();
     rep.stage(Stage::Connect);
     let device_id = config::device_id(&ctx.root, config);
@@ -2668,7 +2669,7 @@ fn run_push_file(
     let digest = hash::sha256_file(&local_path)?;
     let device_id = config::device_id(&ctx.root, config);
 
-    let storage = crate::storage::open_webdav(config, rep)?;
+    let storage = crate::storage::open(config, rep)?;
     let client = storage.as_ref();
     rep.stage(Stage::Connect);
     let segments = match &kind {
@@ -2802,7 +2803,7 @@ fn run_pull_file(
 ) -> Result<Outcome> {
     let _lock = UnitLock::acquire(&ctx.root)?;
 
-    let storage = crate::storage::open_webdav(config, rep)?;
+    let storage = crate::storage::open(config, rep)?;
     let client = storage.as_ref();
     rep.stage(Stage::Connect);
     let spec = UnitSpec::for_kind(kind.clone(), unit, &ctx.root);
@@ -3163,6 +3164,7 @@ mod tests {
         RemoteRef {
             url: "http://127.0.0.1:9/dav".to_string(),
             remote_root: "/linkSlot".to_string(),
+            kind: "webdav".to_string(),
         }
     }
 

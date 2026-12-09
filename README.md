@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/luguiyi/LinkSave/actions/workflows/ci.yml/badge.svg)](https://github.com/luguiyi/LinkSave/actions/workflows/ci.yml)
 
-LinkSave 是一个**前端无关的 WebDAV 存档同步 CLI**。它把一组游戏存档在本地目录与 WebDAV 之间做带版本仲裁的双向同步，并把冲突决定权交回调用方。
+LinkSave 是一个**前端无关的存档同步 CLI**。它把一组游戏存档在本地目录与远端之间做带版本仲裁的双向同步，并把冲突决定权交回调用方。远端默认是 **WebDAV**，也可以选择可选的 **HTTP 后端**（`linksave-server`）。
 
 它最初从 linkSlot 的云存档能力中拆分而来，但现在不绑定任何前端：平台、核心、存档形态、本地目录和云端口径都由 **profile** 声明。默认使用中性的 `generic` profile 和 `linksave` 私有命名空间；linkSlot 卡只需显式选择 `linkslot` profile。
 
@@ -18,7 +18,7 @@ LinkSave 是一个**前端无关的 WebDAV 存档同步 CLI**。它把一组游�
 - **Profile 驱动**：`platforms`、`cores`、`roots`、`units` 由 profile 描述；内置 `generic` 与 `linkslot`，也可加载 `linksave/profile/1` JSON 文件。
 - **动态单元**：除 `state`、`sav` 外，profile 可声明任意附加 unit；单文件 unit 直接同步，目录型 unit 按 `files.match` 收集多文件。
 - **中性默认值**：默认 `generic` profile、`<root>/linksave` 私有目录、云端 `app = "linksave"`、UA `linksave/<version>`；linkSlot 部署显式保留旧布局。
-- **可替换存储**：同步引擎通过 `Storage` trait 访问远端；目前提供 WebDAV 适配器，S3/HTTP 留待后续版本。
+- **可替换存储**：同步引擎通过 `Storage` trait 访问远端；内置 WebDAV 适配器和可选的 HTTP 后端适配器。HTTP 服务端是独立的 Go 程序 `server/`，S3 留待后续版本。
 - **安全同步**：三方版本仲裁、临时文件 + 原子替换、journal、覆盖前备份、残留恢复、单元锁。
 - **机器接口**：`--json` 输出 NDJSON（事件流 + 一条 `result`），前端不需要解析人类可读文本。
 
@@ -47,6 +47,18 @@ cargo build --release --features tls-rustls
 ```
 
 linkSlot 卡在以上命令中加 `--profile linkslot --data-dir linkSlot`；`units.state.scope = "core"` 的 profile 还需要 `--emulator`。
+
+### 可选 HTTP 后端
+
+已有 WebDAV 时不需要它。如果想自建一个轻量同步服务端：
+
+```bash
+cd server
+go build -o bin/linksave-server ./cmd/linksave-server
+./bin/linksave-server -listen 127.0.0.1:8788 -root ./data -username alice
+```
+
+然后新增一个 `kind = "http"` 的 `[[storage]]`，用 `--storage <id>` 选择；不传时仍走配置的 `active`（默认 WebDAV）。服务端说明见 [server/README.md](server/README.md)。
 
 ## 单元与身份
 
@@ -82,6 +94,7 @@ platform + (emulator|scope) + game + ROM 全文件 SHA-256
 | 参数 | 作用 |
 |---|---|
 | `--profile <name\|file>` | 选择 profile；缺省 `generic`，也可用 `LINKSAVE_PROFILE` |
+| `--storage <id>` | 选择配置中的同步方式；缺省用 `active`（默认 WebDAV） |
 | `--data-dir <dir>` | 私有数据目录；默认 `<root>/linksave` |
 | `--only <unit>` | `sync`/`push`/`pull` 只处理指定单元 |
 | `--resolve [unit=]upload\|download` | 冲突时强制方向，可覆盖全部或单个单元 |
@@ -147,15 +160,31 @@ retries = 2
 keep_remote = false
 ```
 
+HTTP 后端只需增加一个存储条目，仍复用同一套 V2 云端布局：
+
+```toml
+[[storage]]
+id = "http"
+name = "LinkSave HTTP"
+kind = "http"
+app = "linksave"
+url = "http://127.0.0.1:8788/v1"   # linksave-server API 根，含 /v1
+remote_root = "/linksave"
+username = "alice"
+password = ""
+```
+
+用 `linksave sync --storage http ...` 选择它；不传 `--storage` 时使用 `active` 条目。
+
 - 密码可来自 `LINKSAVE_WEBDAV_PASSWORD`（旧名 `LINKSLOT_WEBDAV_PASSWORD`）或 `config set --password-stdin`。
 - 同一云端的部署必须使用相同 `app`；不同前端共享云端时还要保持 `platforms[].cloud` 与游戏名一致。
-- `config set` 支持 `--url`、`--user`、`--remote-root`、`--app`、`--ca-cert`、`--insecure`、`--active`、`--timeout-secs`、`--retries`、`--default-profile`、`--identity-user-agent` 等；完整字段见 [docs/CONFIG.md](docs/CONFIG.md)。
+- `config set` 支持 `--url`、`--user`、`--remote-root`、`--kind`、`--app`、`--ca-cert`、`--insecure`、`--active`、`--timeout-secs`、`--retries`、`--default-profile`、`--identity-user-agent` 等；完整字段见 [docs/CONFIG.md](docs/CONFIG.md)。
 
 ## JSON 契约与退出码
 
 - 每条事件一行 JSON：`schema: "linksave/v1"`、`protocol: 1`。
 - 最后一行是 `event: "result"`，包含 `action`、`ok`、`result`、`error`；可选 `data`、`conflict_units`、`units`。
-- 退出码：`0` 成功或无更新、`1` 网络/WebDAV、`2` 冲突、`3` 配置、`4` 本地文件或校验。
+- 退出码：`0` 成功或无更新、`1` 网络/远端、`2` 冲突、`3` 配置、`4` 本地文件或校验。
 - 契约细节见 [docs/PROTOCOL.md](docs/PROTOCOL.md)。
 
 ## 构建
@@ -170,6 +199,14 @@ cargo build --release --features tls-rustls
 # 掌机（aarch64, glibc）
 cargo build --release --features tls-rustls \
   --profile linkslot --target aarch64-unknown-linux-gnu
+```
+
+HTTP 后端是独立的 Go 程序，不参与 Cargo 构建：
+
+```bash
+cd server
+go build -o bin/linksave-server ./cmd/linksave-server
+go test ./...
 ```
 
 离线交叉编译（Docker，镜像内需有 aarch64 GNU 工具链）：

@@ -71,6 +71,7 @@ pub const FEATURES: &[&str] = &[
     "config-owned",
     "rom-sha256",
     "hash-cache",
+    "http-backend",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

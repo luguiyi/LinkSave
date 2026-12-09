@@ -454,6 +454,20 @@ impl DavClient {
         Err(last_error.unwrap_or_else(|| LinkError::new(ErrorKind::Net, "请求失败")))
     }
 
+    /// One request with the configured retry/timeout policy, for generic HTTP
+    /// backends that reuse this transport (for example `storage::http`).
+    pub fn request(
+        &self,
+        rep: &mut Reporter,
+        method: &str,
+        url: &str,
+        headers: &[(&str, String)],
+        body: Option<&[u8]>,
+        max_body: Option<usize>,
+    ) -> Result<DavResponse> {
+        self.send(rep, method, url, headers, body, max_body)
+    }
+
     /// One request without retries or a [`Reporter`]; used by the manual mods
     /// HTTP bridge (`http.*`).  Reuses the same transport, TLS setup, timeouts
     /// and response-body guards as the WebDAV client.

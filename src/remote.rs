@@ -385,19 +385,20 @@ fn build_client(
     rep: &mut Reporter,
 ) -> Result<Box<dyn Storage>> {
     let Some(id) = storage.map(str::trim).filter(|id| !id.is_empty()) else {
-        return crate::storage::open_webdav(config, rep);
+        return crate::storage::open(config, rep);
     };
     if id == config.active_storage_id() {
-        return crate::storage::open_webdav(config, rep);
+        return crate::storage::open(config, rep);
     }
     let entry = config
         .all_storages()
         .into_iter()
         .find(|entry| entry.id == id)
         .ok_or_else(|| LinkError::config(format!("同步方式「{id}」不存在")))?;
-    if entry.kind != "webdav" {
+    let kind = entry.kind.trim();
+    if kind != "" && kind != "webdav" && kind != "http" {
         return Err(LinkError::config(format!(
-            "同步方式「{}」的 kind=\"{}\" 暂不支持",
+            "同步方式「{}」的 kind=\"{}\" 暂不支持（支持 webdav/http）",
             entry.name, entry.kind
         )));
     }
@@ -413,7 +414,11 @@ fn build_client(
         timeout_secs: config.sync_cfg().timeout_secs,
         label: "remote",
     };
-    crate::storage::open_webdav_target(&target, rep)
+    if kind == "http" {
+        crate::storage::open_http_target(&target, rep)
+    } else {
+        crate::storage::open_webdav_target(&target, rep)
+    }
 }
 
 /// Standard-alphabet base64 with padding (the inverse of

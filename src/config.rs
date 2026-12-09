@@ -31,6 +31,8 @@ pub const PASSWORD_ENV_NEUTRAL: &str = "LINKSAVE_WEBDAV_PASSWORD";
 #[serde(default)]
 pub struct WebDavConfig {
     pub url: String,
+    /// Backend kind (`webdav` or `http`); empty means `webdav`.
+    pub kind: String,
     /// Cloud `layout.json` app name; empty = build default.
     pub app: String,
     pub remote_root: String,
@@ -44,6 +46,7 @@ impl Default for WebDavConfig {
     fn default() -> Self {
         WebDavConfig {
             url: String::new(),
+            kind: String::new(),
             app: String::new(),
             remote_root: "/linkSlot".to_string(),
             username: String::new(),
@@ -270,6 +273,8 @@ impl Config {
                 if entry.id == active {
                     let webdav = &self.file.webdav;
                     storage.url = webdav.url.clone();
+                    storage.kind = webdav.kind.clone();
+                    storage.app = webdav.app.clone();
                     storage.remote_root = webdav.remote_root.clone();
                     storage.username = webdav.username.clone();
                     storage.password = webdav.password.clone();
@@ -290,6 +295,26 @@ impl Config {
         }
     }
 
+    /// Effective backend kind of the active storage (`webdav` when unset).
+    pub fn active_storage_kind(&self) -> &str {
+        if self.file.storage.is_empty() {
+            let kind = self.file.webdav.kind.trim();
+            return if kind.is_empty() { "webdav" } else { kind };
+        }
+        self.file
+            .storage
+            .iter()
+            .find(|entry| entry.id == self.file.active)
+            .map(|entry| {
+                if entry.kind.trim().is_empty() {
+                    "webdav"
+                } else {
+                    entry.kind.as_str()
+                }
+            })
+            .unwrap_or("webdav")
+    }
+
     /// Where the legacy named-profile sidecar lives (next to `config.toml`).
     pub fn storages_path(&self) -> PathBuf {
         self.path
@@ -303,7 +328,11 @@ impl Config {
         StorageConfig {
             id: "default".to_string(),
             name: "默认".to_string(),
-            kind: "webdav".to_string(),
+            kind: if webdav.kind.trim().is_empty() {
+                "webdav".to_string()
+            } else {
+                webdav.kind.clone()
+            },
             app: webdav.app.clone(),
             url: webdav.url.clone(),
             remote_root: webdav.remote_root.clone(),
@@ -314,6 +343,59 @@ impl Config {
         }
     }
 
+    /// Return a copy selecting another configured storage id.
+    pub fn with_active_storage(&self, id: &str) -> Result<Config> {
+        let id = id.trim();
+        if id.is_empty() {
+            return Err(LinkError::config("--storage 不能为空"));
+        }
+        if self.file.storage.is_empty() {
+            if id == "default" {
+                return Ok(self.clone());
+            }
+            return Err(LinkError::config(format!("同步方式「{id}」不存在")));
+        }
+        let entry = self
+            .file
+            .storage
+            .iter()
+            .find(|entry| entry.id == id)
+            .cloned()
+            .ok_or_else(|| LinkError::config(format!("同步方式「{id}」不存在")))?;
+        let kind = entry.kind.trim();
+        if !kind.is_empty() && kind != "webdav" && kind != "http" {
+            return Err(LinkError::config(format!(
+                "同步方式「{}」的 kind=\"{}\" 暂不支持（支持 webdav/http）",
+                entry.name, entry.kind
+            )));
+        }
+        let endpoint = Endpoint::parse(&entry.url)?;
+        let mut file = self.file.clone();
+        file.active = id.to_string();
+        file.webdav = WebDavConfig {
+            url: entry.url,
+            kind: if kind.is_empty() {
+                "webdav".to_string()
+            } else {
+                kind.to_string()
+            },
+            app: entry.app,
+            remote_root: normalize_remote_root(&entry.remote_root)
+                .map_err(|detail| LinkError::config(format!("remote_root 无效：{detail}")))?,
+            username: entry.username,
+            password: entry.password,
+            ca_cert: entry.ca_cert,
+            insecure: entry.insecure,
+        };
+        let mut config = Config {
+            file,
+            path: self.path.clone(),
+            endpoint,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
     /// Warnings to show once after loading (never include the password).
     pub fn warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -321,7 +403,7 @@ impl Config {
             out.push("webdav.insecure=true，已禁用 TLS 证书校验，仅用于调试".to_string());
         }
         if !self.endpoint.tls {
-            out.push("WebDAV 未使用 HTTPS，仅建议在可信局域网内调试".to_string());
+            out.push("同步方式未使用 HTTPS，仅建议在可信局域网内调试".to_string());
         }
         out
     }
@@ -407,6 +489,12 @@ impl Config {
 
     /// Validate fields and build derived values (endpoint, normalized root).
     pub fn validate(&mut self) -> Result<()> {
+        let kind = self.file.webdav.kind.trim();
+        if !kind.is_empty() && kind != "webdav" && kind != "http" {
+            return Err(LinkError::config(format!(
+                "配置错误：同步方式 kind=\"{kind}\" 暂不支持（支持 webdav/http）"
+            )));
+        }
         let url = self.file.webdav.url.trim().to_string();
         if url.is_empty() {
             return Err(LinkError::config("配置错误：webdav.url 不能为空"));
@@ -565,14 +653,21 @@ fn apply_storage_file(file: &mut ConfigFile, config_path: &Path) -> Result<()> {
         .ok_or_else(|| {
             LinkError::config(format!("{source} 的 active=\"{}\" 不存在", file.active))
         })?;
-    if active.kind != "webdav" {
+    if active.kind.trim().is_empty() {
+        // Legacy sidecars omit kind; that has always meant WebDAV.
+    } else if active.kind != "webdav" && active.kind != "http" {
         return Err(LinkError::config(format!(
-            "同步方式「{}」的 kind=\"{}\" 暂不支持",
+            "同步方式「{}」的 kind=\"{}\" 暂不支持（支持 webdav/http）",
             active.name, active.kind
         )));
     }
     file.webdav = WebDavConfig {
         url: active.url.clone(),
+        kind: if active.kind.trim().is_empty() {
+            "webdav".to_string()
+        } else {
+            active.kind.clone()
+        },
         app: active.app.clone(),
         remote_root: if active.remote_root.trim().is_empty() {
             "/linkSlot".to_string()
@@ -621,6 +716,13 @@ fn validate_storage_entries(entries: &[StorageConfig], source: &str) -> Result<(
                 entry.id
             )));
         }
+        let kind = entry.kind.trim();
+        if !kind.is_empty() && kind != "webdav" && kind != "http" {
+            return Err(LinkError::config(format!(
+                "{source} 里的同步方式「{}」的 kind=\"{kind}\" 暂不支持（支持 webdav/http）",
+                entry.id
+            )));
+        }
     }
     Ok(())
 }
@@ -664,6 +766,8 @@ pub struct ConfigPatch {
     pub username: Option<String>,
     pub password: Option<String>,
     pub remote_root: Option<String>,
+    /// Backend kind (`webdav`/`http`).
+    pub kind: Option<String>,
     /// Cloud `layout.json` app name.
     pub app: Option<String>,
     /// Private CA PEM path.
@@ -698,6 +802,7 @@ impl ConfigPatch {
             && self.username.is_none()
             && self.password.is_none()
             && self.remote_root.is_none()
+            && self.kind.is_none()
             && self.app.is_none()
             && self.ca_cert.is_none()
             && self.insecure.is_none()
@@ -797,6 +902,14 @@ impl ConfigPatch {
                 &toml_string(&normalised),
             )?;
             changed.push("remote_root".to_string());
+        }
+        if let Some(kind) = &self.kind {
+            let kind = kind.trim();
+            if kind != "webdav" && kind != "http" {
+                return Err(LinkError::config("kind 必须是 webdav 或 http"));
+            }
+            edited = set_webdav_value(&edited, active_storage, "kind", &toml_string(kind))?;
+            changed.push("kind".to_string());
         }
         if let Some(app) = &self.app {
             let app = app.trim();
@@ -1537,6 +1650,39 @@ url = "http://home/dav"
     }
 
     #[test]
+    fn named_storages_accept_http_and_select_it_explicitly() {
+        let root = temp_root("storages-http");
+        write_config(&root, MINIMAL);
+        let dir = paths::config_dir(&root);
+        std::fs::write(
+            dir.join(STORAGES_FILE),
+            r#"active = "dav"
+
+[[storage]]
+id = "dav"
+name = "WebDAV"
+kind = "webdav"
+url = "http://127.0.0.1:8080/dav"
+remote_root = "/linkSlot"
+
+[[storage]]
+id = "http"
+name = "HTTP"
+kind = "http"
+url = "http://127.0.0.1:8788/v1"
+remote_root = "/linkSlot"
+"#,
+        )
+        .unwrap();
+        let config = Config::load(&root, None).unwrap();
+        assert_eq!(config.active_storage_kind(), "webdav");
+        let selected = config.with_active_storage("http").unwrap();
+        assert_eq!(selected.active_storage_kind(), "http");
+        assert_eq!(selected.active_storage_id(), "http");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn named_storages_reject_missing_active_and_unsupported_kind() {
         let root = temp_root("storages-bad");
         write_config(&root, MINIMAL);
@@ -1564,7 +1710,7 @@ url = "http://home/dav"
 [[storage]]
 id = "home"
 name = "家里"
-kind = "http"
+kind = "s3"
 url = "http://home/dav"
 "#,
         )

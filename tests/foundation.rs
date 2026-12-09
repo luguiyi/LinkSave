@@ -299,6 +299,7 @@ fn state_and_sav_cache_entries_are_independent() {
     let remote = linksave::cache::RemoteRef {
         url: harness.config.webdav().url.clone(),
         remote_root: harness.config.webdav().remote_root.clone(),
+        kind: harness.config.active_storage_kind().to_string(),
     };
     cache::save(
         &harness.root,
@@ -332,6 +333,7 @@ fn harness_remote(harness: &Harness) -> linksave::cache::RemoteRef {
     linksave::cache::RemoteRef {
         url: harness.config.webdav().url.clone(),
         remote_root: harness.config.webdav().remote_root.clone(),
+        kind: harness.config.active_storage_kind().to_string(),
     }
 }
 

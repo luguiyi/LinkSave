@@ -10,6 +10,7 @@ fn wire_and_cloud_version_numbers_are_frozen() {
     assert_eq!(linksave::output::PROTOCOL, 1);
     assert_eq!(LAYOUT_VERSION, 2);
     assert_eq!(linksave::meta::SCHEMA, 2);
+    assert!(linksave::output::FEATURES.contains(&"http-backend"));
 }
 
 #[test]

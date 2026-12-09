@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/luguiyi/LinkSave/actions/workflows/ci.yml/badge.svg)](https://github.com/luguiyi/LinkSave/actions/workflows/ci.yml)
 
-LinkSave is a **frontend-agnostic WebDAV save-sync CLI**. It keeps a game's save files in sync, in both directions, between a local directory and a WebDAV remote, with version arbitration. When local and remote have both changed, the conflict is handed back to the caller instead of being guessed.
+LinkSave is a **frontend-agnostic save-sync CLI**. It keeps a game's save files in sync, in both directions, between a local directory and a remote, with version arbitration. The remote is WebDAV by default; an optional HTTP backend (`linksave-server`) is also available. When local and remote have both changed, the conflict is handed back to the caller instead of being guessed.
 
 The project started as the cloud-save CLI inside linkSlot, but it is no longer tied to that frontend. Platforms, cores, save layouts, local roots, and cloud naming are all described by a **profile**. The default is the neutral `generic` profile and the `linksave` private namespace; a linkSlot card simply selects `linkslot` explicitly.
 
@@ -20,7 +20,7 @@ The project started as the cloud-save CLI inside linkSlot, but it is no longer t
 - **Profile-driven**: `platforms`, `cores`, `roots`, and `units` come from a profile. Built-in `generic` and `linkslot` profiles are available, and a `linksave/profile/1` JSON file can be loaded too.
 - **Dynamic units**: beyond `state` and `sav`, a profile may declare arbitrary extra units. Single-file units sync as one file; directory units collect files matching `files.match`.
 - **Neutral defaults**: `generic` profile, `<root>/linksave` private directory, cloud `app = "linksave"`, and UA `linksave/<version>`. A linkSlot deployment opts back into the legacy layout explicitly.
-- **Replaceable storage**: the sync engine talks to the remote through a `Storage` trait. WebDAV is implemented today; S3/HTTP are left for a future release.
+- **Replaceable storage**: the sync engine talks to the remote through a `Storage` trait. WebDAV is built in, the optional HTTP backend is a separate Go server under `server/`, and S3 is left for a future release.
 - **Safe transfers**: three-way version arbitration, temp files plus atomic replacement, journaling, pre-overwrite backups, recovery from interrupted pulls, and a per-unit lock.
 - **Machine interface**: `--json` emits NDJSON (event stream plus one final `result`), so a frontend never has to parse human-readable text.
 
@@ -84,6 +84,7 @@ Common options:
 | Option | Purpose |
 |---|---|
 | `--profile <name\|file>` | Select a profile; defaults to `generic`, also `LINKSAVE_PROFILE` |
+| `--storage <id>` | Select a configured sync method; defaults to `active` (WebDAV by default) |
 | `--data-dir <dir>` | Private data directory; defaults to `<root>/linksave` |
 | `--only <unit>` | Restrict `sync`/`push`/`pull` to one unit |
 | `--resolve [unit=]upload\|download` | Force a direction for all units or one unit |
@@ -149,15 +150,32 @@ retries = 2
 keep_remote = false
 ```
 
+HTTP is an additional storage entry; it reuses the same V2 cloud layout:
+
+```toml
+[[storage]]
+id = "http"
+name = "LinkSave HTTP"
+kind = "http"
+app = "linksave"
+url = "http://127.0.0.1:8788/v1"   # linksave-server API root, including /v1
+remote_root = "/linksave"
+username = "alice"
+password = ""
+```
+
+Select it with `linksave sync --storage http ...`; without `--storage`, the
+`active` entry is used. See [server/README.en.md](server/README.en.md).
+
 - The password may come from `LINKSAVE_WEBDAV_PASSWORD` (legacy: `LINKSLOT_WEBDAV_PASSWORD`) or `config set --password-stdin`.
 - Every deployment sharing one cloud root must use the same `app`; when different frontends share a cloud, their `platforms[].cloud` values and game names must also agree.
-- `config set` supports `--url`, `--user`, `--remote-root`, `--app`, `--ca-cert`, `--insecure`, `--active`, `--timeout-secs`, `--retries`, `--default-profile`, `--identity-user-agent`, and more. See [docs/CONFIG.md](docs/CONFIG.md) for every field.
+- `config set` supports `--url`, `--user`, `--remote-root`, `--kind`, `--app`, `--ca-cert`, `--insecure`, `--active`, `--timeout-secs`, `--retries`, `--default-profile`, `--identity-user-agent`, and more.
 
 ## JSON contract and exit codes
 
 - One JSON object per event line: `schema: "linksave/v1"`, `protocol: 1`.
 - The final line is `event: "result"` with `action`, `ok`, `result`, and `error`; optional fields include `data`, `conflict_units`, and `units`.
-- Exit codes: `0` success or no update, `1` network/WebDAV, `2` conflict, `3` configuration, `4` local file or verification failure.
+- Exit codes: `0` success or no update, `1` network/remote, `2` conflict, `3` configuration, `4` local file or verification failure.
 - Full contract: [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
 ## Build
@@ -172,6 +190,14 @@ cargo build --release --features tls-rustls
 # Handheld (aarch64, glibc)
 cargo build --release --features tls-rustls \
   --profile linkslot --target aarch64-unknown-linux-gnu
+```
+
+The HTTP backend is a separate Go program and is not part of the Cargo build:
+
+```bash
+cd server
+go build -o bin/linksave-server ./cmd/linksave-server
+go test ./...
 ```
 
 Offline cross-build (Docker image must contain an aarch64 GNU toolchain):

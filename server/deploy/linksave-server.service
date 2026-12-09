@@ -1,0 +1,21 @@
+[Unit]
+Description=linksave-server (optional LinkSave HTTP backend)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=linksave
+Group=linksave
+EnvironmentFile=-/etc/linksave-server.env
+ExecStart=/usr/local/bin/linksave-server -listen 127.0.0.1:8788 -root /var/lib/linksave-server
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/linksave-server
+
+[Install]
+WantedBy=multi-user.target

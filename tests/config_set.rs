@@ -96,6 +96,17 @@ fn updates_values_and_keeps_comments() {
 }
 
 #[test]
+fn backend_kind_can_be_set_through_config_set() {
+    let harness = Harness::new("config-set-kind");
+    let (code, stdout, stderr) = harness.cli(&["config", "set", "--kind", "http", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let (code, stdout, _) = harness.cli(&["config", "show", "--json"]);
+    assert_eq!(code, 0, "{stdout}");
+    let events = json_events(&stdout);
+    assert_eq!(last_result(&events)["data"]["storages"][0]["kind"], "http");
+}
+
+#[test]
 fn ca_cert_path_can_be_set_through_config_set() {
     let harness = Harness::new("config-set-ca");
     let pem = harness.root.join("private-ca.pem");

@@ -1,8 +1,8 @@
 //! Storage backend abstraction.
 //!
-//! The sync engine only talks to this trait; WebDAV is the first adapter. The
-//! goal is that a future S3/HTTP backend (or an in-memory test double) can be
-//! added without touching the planning/arbitration code.
+//! The sync engine only talks to this trait; WebDAV and the optional HTTP
+//! backend are adapters. A future S3 backend (or an in-memory test double) can
+//! be added without touching the planning/arbitration code.
 //!
 //! All paths are **storage-relative** segment lists (below `remote_root`), never
 //! absolute URLs. The adapter owns TLS, retries, timeouts, credentials and
@@ -19,10 +19,17 @@ use crate::webdav::{DavClient, DavTarget};
 // Re-exported so callers depend on `storage`, not the WebDAV module.
 pub use crate::webdav::{DavEntry, MoveOutcome};
 
+/// Open the active configured backend.
+pub fn open(config: &Config, rep: &mut Reporter) -> Result<Box<dyn Storage>> {
+    match config.active_storage_kind() {
+        "http" => Ok(Box::new(crate::http_backend::HttpStorage::new(
+            config, rep,
+        )?)),
+        _ => open_webdav(config, rep),
+    }
+}
+
 /// Open the configured WebDAV backend as a boxed storage adapter.
-///
-/// This is the only place the sync engine obtains a concrete backend; adding a
-/// second adapter means dispatching on `[storage] kind` here.
 pub fn open_webdav(config: &Config, rep: &mut Reporter) -> Result<Box<dyn Storage>> {
     Ok(Box::new(DavClient::new(config, rep)?))
 }
@@ -30,6 +37,13 @@ pub fn open_webdav(config: &Config, rep: &mut Reporter) -> Result<Box<dyn Storag
 /// Open a non-active WebDAV target (used by `remote batch` by storage id).
 pub fn open_webdav_target(target: &DavTarget<'_>, rep: &mut Reporter) -> Result<Box<dyn Storage>> {
     Ok(Box::new(DavClient::from_target(target, rep)?))
+}
+
+/// Open a non-active HTTP target (used by `remote batch` by storage id).
+pub fn open_http_target(target: &DavTarget<'_>, rep: &mut Reporter) -> Result<Box<dyn Storage>> {
+    Ok(Box::new(crate::http_backend::HttpStorage::from_target(
+        target, rep,
+    )?))
 }
 
 /// What a backend can do. The sync engine falls back to direct PUT when MOVE is
@@ -57,6 +71,9 @@ impl Capabilities {
         delete: true,
         rename: true,
     };
+
+    /// The linksave-server HTTP backend v1 supports the same set.
+    pub const HTTP: Capabilities = Capabilities::WEBDAV;
 }
 
 /// Backend operations the sync engine and `remote batch` rely on.

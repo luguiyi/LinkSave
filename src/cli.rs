@@ -48,7 +48,7 @@ pub const USAGE: &str = "\
   linksave cache query [--json]
   linksave migrate [--dry-run] [--json]
   linksave config set [--url U] [--user U] [--password-stdin] [--remote-root R]
-                     [--app A] [--ca-cert F] [--insecure]
+                     [--kind webdav|http] [--app A] [--ca-cert F] [--insecure]
                      [--active ID] [--timeout-secs N] [--retries N]
                      [--default-profile P] [--profile-path F] [--device-id ID]
                      [--identity-user-agent UA] [--config-log-file F] [--config-log-level L]
@@ -60,6 +60,7 @@ pub const USAGE: &str = "\
 通用参数：
   --root <目录>    存档根目录（缺省读 LINKSAVE_ROOT，再读 SLOT_ROOT，再缺省 /mnt/sdcard）
   --config <文件>  配置文件路径（缺省 <data-dir>/Config/config.toml）
+  --storage <id>   使用配置中的指定同步方式 id；缺省用 active（默认 webdav）
   --profile <名|文件> 前端 profile（generic|linkslot|JSON 文件）；缺省 generic；
                     也可用环境变量 LINKSAVE_PROFILE；见 docs/PROTOCOL.md
   --emulator <核心>  后端核心 id；state scope=core（默认）时必填，profile 的
@@ -124,6 +125,8 @@ struct ParsedArgs {
     #[allow(dead_code)]
     explicit_root: bool,
     config: Option<PathBuf>,
+    /// `--storage <id>`: use one configured sync method instead of `active`.
+    storage: Option<String>,
     /// `--profile <name|file>` (also `LINKSAVE_PROFILE`).
     profile: Option<String>,
     /// Positional file for `profile validate <file>`.
@@ -485,7 +488,11 @@ fn action_for(command: Command) -> &'static str {
 }
 
 fn load_config(parsed: &ParsedArgs) -> Result<Config> {
-    Config::load(&parsed.root, parsed.config.as_deref())
+    let config = Config::load(&parsed.root, parsed.config.as_deref())?;
+    match parsed.storage.as_deref() {
+        Some(id) => config.with_active_storage(id),
+        None => Ok(config),
+    }
 }
 
 /// Build the fully identified unit, computing the ROM SHA-256 that names it in
@@ -671,7 +678,7 @@ fn run_config_set(parsed: &ParsedArgs, input: &mut dyn BufRead) -> Outcome {
         return Outcome::error(
             "config",
             &LinkError::config(
-                "config set 至少指定一项（--url/--user/--password-stdin/--remote-root/--app/--ca-cert/--insecure/--active/--timeout-secs/--retries/--default-profile/--profile-path/--device-id/--identity-user-agent/--config-log-file/--config-log-level）",
+                "config set 至少指定一项（--url/--user/--password-stdin/--remote-root/--kind/--app/--ca-cert/--insecure/--active/--timeout-secs/--retries/--default-profile/--profile-path/--device-id/--identity-user-agent/--config-log-file/--config-log-level）",
             ),
             None,
             None,
@@ -699,6 +706,7 @@ fn run_cache_query(parsed: &ParsedArgs) -> Outcome {
     let remote = crate::cache::RemoteRef {
         url: config.webdav().url.trim().to_string(),
         remote_root: config.webdav().remote_root.trim().to_string(),
+        kind: config.active_storage_kind().to_string(),
     };
     let dir = crate::cache::cache_dir(&parsed.root);
     let mut units: Vec<serde_json::Value> = Vec::new();
@@ -1115,6 +1123,7 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
 
     let mut root: Option<PathBuf> = None;
     let mut config: Option<PathBuf> = None;
+    let mut storage: Option<String> = None;
     let mut profile: Option<String> = None;
     let mut profile_file: Option<PathBuf> = None;
     let mut data_dir: Option<PathBuf> = None;
@@ -1150,6 +1159,7 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
         match arg.as_str() {
             "--root" => root = Some(PathBuf::from(take_value(&mut iter, "--root")?)),
             "--config" => config = Some(PathBuf::from(take_value(&mut iter, "--config")?)),
+            "--storage" => storage = Some(take_value(&mut iter, "--storage")?),
             "--profile" => profile = Some(take_value(&mut iter, "--profile")?),
             "--data-dir" => {
                 let value = take_value(&mut iter, "--data-dir")?;
@@ -1216,6 +1226,7 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
             "--remote-root" => {
                 config_patch.remote_root = Some(take_value(&mut iter, "--remote-root")?)
             }
+            "--kind" => config_patch.kind = Some(take_value(&mut iter, "--kind")?),
             "--app" => config_patch.app = Some(take_value(&mut iter, "--app")?),
             "--ca-cert" => config_patch.ca_cert = Some(take_value(&mut iter, "--ca-cert")?),
             "--insecure" => config_patch.insecure = Some(true),
@@ -1262,6 +1273,7 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
                     root: PathBuf::from(DEFAULT_ROOT),
                     explicit_root: false,
                     config: None,
+                    storage: None,
                     profile: None,
                     profile_file: None,
                     data_dir: None,
@@ -1376,6 +1388,7 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
         root,
         explicit_root,
         config,
+        storage,
         profile,
         profile_file,
         data_dir,
@@ -1528,6 +1541,8 @@ mod tests {
             "debug",
             "--user-agent",
             "MyApp/1.2",
+            "--storage",
+            "http",
             "--root",
             "D:\\tmp\\sd",
         ]);
@@ -1535,6 +1550,7 @@ mod tests {
         assert_eq!(parsed.log_file.as_deref(), Some("logs/run.log"));
         assert_eq!(parsed.log_level, Some(crate::output::LogLevel::Debug));
         assert_eq!(parsed.user_agent.as_deref(), Some("MyApp/1.2"));
+        assert_eq!(parsed.storage.as_deref(), Some("http"));
     }
 
     #[test]
@@ -2073,6 +2089,7 @@ mod tests {
             root: root.to_path_buf(),
             explicit_root: true,
             config: None,
+            storage: None,
             profile: None,
             profile_file: None,
             data_dir: None,
