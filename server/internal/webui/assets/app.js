@@ -14,7 +14,9 @@
     overview: '/v1/web/overview',
     games: '/v1/web/games',
     game: '/v1/web/game',
+    unit: '/v1/web/unit',
     download: '/v1/web/download',
+    preview: '/v1/web/preview',
     objects: '/v1/objects'
   });
 
@@ -26,7 +28,7 @@
     },
     saves: {
       title: '存档库',
-      subtitle: '按游戏浏览云端存档，查看详情、下载文件或删除整游戏存档。',
+      subtitle: '按游戏浏览云端存档，查看详情、下载文件或删除指定存档单元。',
       nav: 'saves'
     },
     files: {
@@ -105,6 +107,16 @@
       desc: '下载指定云端文件，返回二进制内容。'
     },
     {
+      method: 'GET',
+      path: '/v1/web/preview?path=…',
+      desc: '以内联图片返回存档缩略图；只接受 png/jpeg/webp/gif。'
+    },
+    {
+      method: 'DELETE',
+      path: '/v1/web/unit?platform=…&sha=…&unit=…&scope=…',
+      desc: '删除指定存档单元，其它单元保留；请求头必须包含 X-LinkSave-Web: 1。'
+    },
+    {
       method: 'DELETE',
       path: '/v1/web/game?platform=…&sha=…',
       desc: '删除整游戏存档；请求头必须包含 X-LinkSave-Web: 1。'
@@ -155,6 +167,7 @@
       open: false,
       busy: false,
       game: null,
+      unit: null,
       expected: '',
       kind: 'name',
       overlay: null,
@@ -412,6 +425,10 @@
 
   function downloadHref(path) {
     return `${API.download}?${new URLSearchParams({ path }).toString()}`;
+  }
+
+  function previewHref(path) {
+    return `${API.preview}?${new URLSearchParams({ path }).toString()}`;
   }
 
   function formatMetaValue(value) {
@@ -754,6 +771,16 @@
       return requestJSON(API.game, {
         method: 'DELETE',
         query: { platform, sha }
+      });
+    },
+    async deleteUnit(platform, sha, unit, scope) {
+      const query = { platform, sha, unit };
+      if (typeof scope === 'string' && scope !== '') {
+        query.scope = scope;
+      }
+      return requestJSON(API.unit, {
+        method: 'DELETE',
+        query
       });
     },
     async listObjects(path) {
@@ -1818,7 +1845,7 @@
         h('p', {
           class: 'about-text',
           text: 'LinkSave 用于在设备与云端之间同步游戏存档。本页面提供一个轻量的管理界面，'
-            + '可以浏览、下载存档，并在严格二次确认后删除整游戏存档。'
+            + '可以浏览、下载存档，并在严格二次确认后删除指定存档单元或整游戏存档。'
         }),
         h('div', { class: 'about-actions' },
           repoLink,
@@ -2013,7 +2040,62 @@
     );
   }
 
-  function buildUnitPanel(unit, index) {
+  function previewFile(unit) {
+    const files = asArray(unit && unit.files).filter((file) => {
+      return file && typeof file.name === 'string' && /\.(png|jpe?g|webp|gif)$/i.test(file.name);
+    });
+    if (!files.length) {
+      return null;
+    }
+    // Prefer a resume screenshot when the frontend writes one; otherwise use
+    // the newest ring thumbnail (its name is the save stamp).
+    const resume = files.find((file) => /^resume\.(png|jpe?g|webp|gif)$/i.test(file.name));
+    if (resume) {
+      return resume;
+    }
+    return files.slice().sort((left, right) => {
+      const leftKey = `${left.modified || ''}\u0000${left.name || ''}`;
+      const rightKey = `${right.modified || ''}\u0000${right.name || ''}`;
+      return rightKey.localeCompare(leftKey);
+    })[0];
+  }
+
+  function buildUnitPreview(unit) {
+    if (!unit || unit.unit !== 'state' || typeof unit.path !== 'string' || unit.path === '') {
+      return null;
+    }
+    const file = previewFile(unit);
+    if (!file) {
+      return null;
+    }
+    const source = previewHref(joinCloudPath(unit.path, file.name));
+    const image = h('img', {
+      class: 'unit-preview-image',
+      src: source,
+      alt: `${unitLabel(unit.unit)}预览（${file.name}）`,
+      loading: 'lazy',
+      decoding: 'async'
+    });
+    const section = h('div', { class: 'subsection unit-preview-section' },
+      h('h5', { class: 'subsection-title', text: '存档预览' }),
+      h('div', { class: 'unit-preview' },
+        h('a', {
+          class: 'unit-preview-link',
+          href: source,
+          target: '_blank',
+          rel: 'noopener',
+          'aria-label': '在新标签页查看原图'
+        }, image),
+        h('p', { class: 'unit-preview-caption', text: file.name })
+      )
+    );
+    image.addEventListener('error', () => {
+      section.hidden = true;
+    });
+    return section;
+  }
+
+  function buildUnitPanel(unit, index, displayName, allUnits) {
     const data = unit && typeof unit === 'object' ? unit : {};
     const rawUnit = typeof data.unit === 'string' ? data.unit : '';
     const errorText = typeof data.error === 'string' ? data.error : '';
@@ -2029,15 +2111,47 @@
       )
       : null;
     const titleId = `unit-title-${index}`;
+    const preview = buildUnitPreview(data);
+    const nested = asArray(allUnits).some((other) => {
+      if (!other || other === data || typeof other.path !== 'string'
+        || typeof data.path !== 'string' || data.path === '') {
+        return false;
+      }
+      return other.path.startsWith(`${data.path}/`);
+    });
+    const canDelete = typeof data.unit === 'string' && data.unit !== ''
+      && typeof data.path === 'string' && data.path !== '' && !nested;
+    const scopeSuffix = data.scope ? `（${scopeText(data.scope)}）` : '';
+    const deleteButton = canDelete
+      ? h('button', {
+        class: 'btn btn-sm btn-danger',
+        type: 'button',
+        'data-modal-action': 'ask-delete-unit',
+        'data-unit-index': String(index),
+        'aria-label': `删除「${displayName || '该游戏'}」的${unitLabel(data.unit)}${scopeSuffix}`,
+        text: '删除此存档'
+      })
+      : (typeof data.unit === 'string' && data.unit !== '' && nested
+        ? h('button', {
+          class: 'btn btn-sm btn-danger',
+          type: 'button',
+          disabled: true,
+          title: '该单元包含其它单元，请先删除子单元',
+          text: '删除此存档'
+        })
+        : null);
     return h('section', { class: 'unit-panel', 'aria-labelledby': titleId },
       h('div', { class: 'unit-panel-header' },
         h('h4', { class: 'unit-title', id: titleId },
           h('span', { text: unitLabel(rawUnit) }),
           rawUnit ? h('code', { class: 'unit-raw', text: rawUnit }) : null
         ),
-        h('div', { class: 'unit-badges' },
-          versionBadge(data.version),
-          h('span', { class: 'badge badge-neutral', text: `作用域 ${scopeText(data.scope)}` })
+        h('div', { class: 'unit-panel-side' },
+          h('div', { class: 'unit-badges' },
+            versionBadge(data.version),
+            h('span', { class: 'badge badge-neutral', text: `作用域 ${scopeText(data.scope)}` })
+          ),
+          deleteButton
         )
       ),
       errorText
@@ -2046,6 +2160,7 @@
           h('span', { text: errorText })
         )
         : null,
+      preview,
       h('div', { class: 'subsection' },
         h('h5', { class: 'subsection-title', text: '单元信息' }),
         buildUnitMetaTable(data)
@@ -2120,7 +2235,7 @@
     if (!units.length) {
       section.appendChild(h('p', { class: 'detail-empty', text: '这个游戏没有可展示的存档单元。' }));
     } else {
-      units.forEach((unit, index) => section.appendChild(buildUnitPanel(unit, index)));
+      units.forEach((unit, index) => section.appendChild(buildUnitPanel(unit, index, displayName, units)));
     }
     return fragment(header, shaPanel, section);
   }
@@ -2158,11 +2273,18 @@
     });
   }
 
-  function buildDeleteConfirmModal(game) {
+  function buildDeleteConfirmModal(game, unit) {
     const rawName = rawGameName(game);
     const hasName = rawName.trim() !== '';
     const expected = hasName ? rawName : rawSha(game).slice(0, 8);
     const expectedKind = hasName ? '游戏名' : 'SHA 前 8 位';
+    const isUnit = Boolean(unit) && typeof unit === 'object' && typeof unit.unit === 'string';
+    const unitName = isUnit ? unitLabel(unit.unit) : '';
+    const unitScope = isUnit ? scopeText(unit.scope) : '';
+    const unitScopeValue = isUnit && typeof unit.scope === 'string' ? unit.scope.trim() : '';
+    const targetLabel = isUnit
+      ? `${unitName}${unitScopeValue ? `（${unitScopeValue}）` : ''}`
+      : '全部存档';
     const expectedId = 'delete-expected';
     const inputId = 'delete-confirm-input';
     const input = h('input', {
@@ -2214,10 +2336,25 @@
         h('dt', { text: 'SHA-256' }),
         h('dd', {}, h('code', { class: 'break-anywhere', text: rawSha(game) || '—' }))
       ),
-      h('div', { class: 'confirm-summary-row' },
-        h('dt', { text: '单元' }),
-        h('dd', { text: `${formatNumber(gameUnits(game).length)} 个 · ${formatBytes(gameBytes(game))}` })
-      )
+      isUnit
+        ? [
+          h('div', { class: 'confirm-summary-row' },
+            h('dt', { text: '单元' }),
+            h('dd', {}, h('code', { text: unit.unit }))
+          ),
+          h('div', { class: 'confirm-summary-row' },
+            h('dt', { text: '作用域' }),
+            h('dd', {}, h('code', { text: unitScope }))
+          ),
+          h('div', { class: 'confirm-summary-row' },
+            h('dt', { text: '版本' }),
+            h('dd', { text: formatVersion(unit.version) })
+          )
+        ]
+        : h('div', { class: 'confirm-summary-row' },
+          h('dt', { text: '单元' }),
+          h('dd', { text: `${formatNumber(gameUnits(game).length)} 个 · ${formatBytes(gameBytes(game))}` })
+        )
     );
     const panel = h('div', {
       class: 'modal-panel confirm-panel',
@@ -2228,8 +2365,17 @@
     },
       h('div', { class: 'modal-header' },
         h('div', { class: 'modal-heading' },
-          h('h2', { class: 'modal-title', id: 'delete-dialog-title', text: '删除整游戏存档' }),
-          h('p', { class: 'modal-subtitle', text: '此操作会移除该游戏在云端的全部存档' })
+          h('h2', {
+            class: 'modal-title',
+            id: 'delete-dialog-title',
+            text: isUnit ? '删除指定存档' : '删除整游戏存档'
+          }),
+          h('p', {
+            class: 'modal-subtitle',
+            text: isUnit
+              ? '只移除这个存档单元，其它单元会保留'
+              : '此操作会移除该游戏在云端的全部存档'
+          })
         ),
         closeButton
       ),
@@ -2237,11 +2383,17 @@
         h('p', { class: 'confirm-lead' },
           '即将删除 ',
           h('strong', { text: displayGameName(game) }),
-          ' 在云端的全部存档。'
+          isUnit ? ' 的 ' : ' 在云端的全部存档。',
+          isUnit ? h('strong', { text: targetLabel }) : null,
+          isUnit ? '。' : null
         ),
         h('div', { class: 'danger-note' },
           h('span', { class: 'danger-note-icon', 'aria-hidden': 'true', text: '!' }),
-          h('span', { text: '会删除云端该游戏的全部存档，且不可撤销。请确认这确实是你要删除的游戏。' })
+          h('span', {
+            text: isUnit
+              ? '只删除这个存档单元，其它单元会保留，且不可撤销。'
+              : '会删除云端该游戏的全部存档，且不可撤销。请确认这确实是你要删除的游戏。'
+          })
         ),
         summary,
         h('div', { class: 'confirm-field' },
@@ -2361,6 +2513,7 @@
     state.confirm.open = false;
     state.confirm.busy = false;
     state.confirm.game = null;
+    state.confirm.unit = null;
     state.confirm.expected = '';
     state.confirm.kind = 'name';
     state.confirm.overlay = null;
@@ -2524,19 +2677,20 @@
     refs.confirmButton.disabled = !matches || state.confirm.busy;
   }
 
-  function openDeleteConfirm(game, trigger) {
+  function openDeleteConfirm(game, unit, trigger) {
     if (!game || state.confirm.busy) {
       return;
     }
     if (state.confirm.open) {
       closeConfirm({ restoreFocus: false });
     }
-    const built = buildDeleteConfirmModal(game);
+    const built = buildDeleteConfirmModal(game, unit);
     const previousFocus = trigger || document.activeElement;
     const overlay = built.overlay;
     state.confirm.open = true;
     state.confirm.busy = false;
     state.confirm.game = game;
+    state.confirm.unit = unit || null;
     state.confirm.expected = built.expected;
     state.confirm.kind = built.expectedKind;
     state.confirm.overlay = overlay;
@@ -2581,12 +2735,22 @@
       return;
     }
     const game = state.confirm.game;
+    const unit = state.confirm.unit;
     const displayName = displayGameName(game);
     const platform = rawPlatform(game);
     const sha = rawSha(game);
     refs.error.hidden = true;
     setDeleteBusy(true);
     try {
+      if (unit) {
+        await api.deleteUnit(platform, sha, unit.unit, unit.scope || '');
+        setDeleteBusy(false);
+        closeConfirm({ restoreFocus: false });
+        const scope = unit.scope ? `（${scopeText(unit.scope)}）` : '';
+        showToast(`已删除「${displayName}」的${unitLabel(unit.unit)}${scope}。`, 'success');
+        await loadDetailContent({ manual: false });
+        return;
+      }
       await api.deleteGame(platform, sha);
       setDeleteBusy(false);
       closeAllModals({ restoreFocus: false });
@@ -2942,7 +3106,7 @@
           showToast('没有找到该游戏，请刷新存档库后重试。', 'error');
           return;
         }
-        openDeleteConfirm(game, actionTarget);
+        openDeleteConfirm(game, null, actionTarget);
         return;
       }
       if (action === 'go-parent') {
@@ -3015,7 +3179,19 @@
     }
     if (action === 'ask-delete') {
       if (state.detail.game) {
-        openDeleteConfirm(state.detail.game, actionTarget);
+        openDeleteConfirm(state.detail.game, null, actionTarget);
+      }
+      return;
+    }
+    if (action === 'ask-delete-unit') {
+      const game = state.detail.game;
+      const units = gameUnits(game);
+      const index = Number(actionTarget.getAttribute('data-unit-index'));
+      const unit = Number.isInteger(index) && index >= 0 && index < units.length
+        ? units[index]
+        : null;
+      if (game && unit) {
+        openDeleteConfirm(game, unit, actionTarget);
       }
       return;
     }

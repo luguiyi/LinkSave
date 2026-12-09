@@ -252,9 +252,10 @@ fn the_default_profile_is_neutral_generic() {
         root.join("states").join("GBA").join("Demo.state")
     );
     let game_dir = data["remote"]["game_dir"].as_str().unwrap();
-    assert_eq!(
-        data["remote"]["state_dir"].as_str().unwrap(),
-        format!("{game_dir}/state")
+    let state_dir = data["remote"]["state_dir"].as_str().unwrap();
+    assert!(
+        state_dir.starts_with(&format!("{game_dir}/state/private-")),
+        "{state_dir}"
     );
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -539,11 +540,17 @@ fn a_core_less_profile_resolves_without_an_emulator() {
         root.join("saves").join("XYZ").join("Demo.srm")
     );
     let game_dir = data["remote"]["game_dir"].as_str().unwrap();
-    assert_eq!(
-        data["remote"]["state_dir"].as_str().unwrap(),
-        format!("{game_dir}/state")
+    let state_dir = data["remote"]["state_dir"].as_str().unwrap();
+    assert!(
+        state_dir.starts_with(&format!("{game_dir}/state/private-")),
+        "{state_dir}"
     );
     let _ = std::fs::remove_dir_all(&root);
+}
+
+fn versioned_state_scope(core: &str, label: Option<&str>) -> String {
+    let format = linksave::state_format::StateFormat::new(core, "test-build").unwrap();
+    format.cloud_scope(label.unwrap_or(""))
 }
 
 #[test]
@@ -564,6 +571,8 @@ fn a_core_less_state_pushes_without_a_core_segment() {
         "push",
         "--platform",
         "XYZ",
+        "--emulator",
+        "mycore",
         "--game",
         "Demo",
         "--rom",
@@ -574,17 +583,19 @@ fn a_core_less_state_pushes_without_a_core_segment() {
     ]);
     assert_eq!(code, 0, "{stdout} {stderr}");
     let digest = linksave::hash::sha256_file(&rom).unwrap();
-    let cloud = format!("/linkSlot/XYZ/{digest}/state");
+    let scope = versioned_state_scope("mycore", None);
+    assert!(!scope.contains('@'), "core-less scope: {scope}");
+    assert!(!scope.contains("mycore"), "core-less scope: {scope}");
+    let cloud = format!("/linkSlot/XYZ/{digest}/state/{scope}");
     assert!(
         harness.dav.has_file(&format!("{cloud}/resume.state")),
         "missing cloud state file"
     );
     let meta = harness.dav.file(&format!("{cloud}/meta.json")).unwrap();
     let meta: Value = serde_json::from_slice(&meta).unwrap();
-    assert!(
-        meta.get("core").is_none() || meta["core"].is_null(),
-        "meta should not carry a core: {meta}"
-    );
+    assert_eq!(meta["core"], scope);
+    assert_eq!(meta["state_format"]["core"], "mycore");
+    assert_eq!(meta["state_format"]["build"], "test-build");
 
     // Another device (no local state/cache) can restore the same core-less
     // unit from the cloud.
@@ -596,6 +607,8 @@ fn a_core_less_state_pushes_without_a_core_segment() {
         "state",
         "--platform",
         "XYZ",
+        "--emulator",
+        "mycore",
         "--game",
         "Demo",
         "--rom",
@@ -682,9 +695,10 @@ fn a_label_profile_resolves_and_requires_the_label() {
         root.join("states").join("XYZ").join("slot1").join("Demo")
     );
     let game_dir = data["remote"]["game_dir"].as_str().unwrap();
-    assert_eq!(
-        data["remote"]["state_dir"].as_str().unwrap(),
-        format!("{game_dir}/state/slot1")
+    let state_dir = data["remote"]["state_dir"].as_str().unwrap();
+    assert!(
+        state_dir.starts_with(&format!("{game_dir}/state/slot1@private-")),
+        "{state_dir}"
     );
 
     // The same profile without `--label` is a configuration error.
@@ -722,6 +736,8 @@ fn a_label_state_pushes_under_the_label_segment() {
         "push",
         "--platform",
         "XYZ",
+        "--emulator",
+        "mycore",
         "--scope",
         "slot1",
         "--game",
@@ -734,14 +750,20 @@ fn a_label_state_pushes_under_the_label_segment() {
     ]);
     assert_eq!(code, 0, "{stdout} {stderr}");
     let digest = linksave::hash::sha256_file(&rom).unwrap();
-    let cloud = format!("/linkSlot/XYZ/{digest}/state/slot1");
+    let scope = versioned_state_scope("mycore", Some("slot1"));
+    let cloud = format!("/linkSlot/XYZ/{digest}/state/{scope}");
     assert!(
         harness.dav.has_file(&format!("{cloud}/resume.state")),
         "missing labelled cloud state file"
     );
     let meta = harness.dav.file(&format!("{cloud}/meta.json")).unwrap();
     let meta: Value = serde_json::from_slice(&meta).unwrap();
-    assert_eq!(meta["core"], "slot1", "scope label is stored in meta.core");
+    assert_eq!(
+        meta["core"], scope,
+        "versioned label scope is stored in meta.core"
+    );
+    assert_eq!(meta["state_format"]["core"], "mycore");
+    assert_eq!(meta["state_format"]["build"], "test-build");
 }
 
 #[test]
@@ -1029,9 +1051,10 @@ fn a_platform_cloud_mapping_separates_local_and_remote_paths() {
         data["remote"]["game_dir"].as_str().unwrap(),
         format!("XYZ/{digest}")
     );
-    assert_eq!(
-        data["remote"]["state_dir"].as_str().unwrap(),
-        format!("XYZ/{digest}/state")
+    let state_dir = data["remote"]["state_dir"].as_str().unwrap();
+    assert!(
+        state_dir.starts_with(&format!("XYZ/{digest}/state/private-")),
+        "{state_dir}"
     );
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -1051,6 +1074,8 @@ fn a_cloud_mapped_platform_pushes_under_the_cloud_segment() {
         "push",
         "--platform",
         "xyz",
+        "--emulator",
+        "mycore",
         "--game",
         "Demo",
         "--rom",
@@ -1061,7 +1086,8 @@ fn a_cloud_mapped_platform_pushes_under_the_cloud_segment() {
     ]);
     assert_eq!(code, 0, "{stdout} {stderr}");
     let digest = linksave::hash::sha256_file(&rom).unwrap();
-    let cloud = format!("/linkSlot/XYZ/{digest}/state");
+    let scope = versioned_state_scope("mycore", None);
+    let cloud = format!("/linkSlot/XYZ/{digest}/state/{scope}");
     assert!(
         harness.dav.has_file(&format!("{cloud}/resume.state")),
         "missing cloud state file"
@@ -1069,6 +1095,7 @@ fn a_cloud_mapped_platform_pushes_under_the_cloud_segment() {
     let meta = harness.dav.file(&format!("{cloud}/meta.json")).unwrap();
     let meta: Value = serde_json::from_slice(&meta).unwrap();
     assert_eq!(meta["unit"]["platform"], "XYZ");
+    assert_eq!(meta["state_format"]["core"], "mycore");
 }
 
 #[test]

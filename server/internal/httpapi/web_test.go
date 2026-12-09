@@ -234,6 +234,115 @@ func TestWebDeleteRequiresHeaderAndRemovesGame(t *testing.T) {
 	}
 }
 
+func TestWebPreviewImage(t *testing.T) {
+	server, store := newWebServer(t, "", "")
+	defer server.Close()
+
+	rel := "GBA/" + testSHA + "/state/2026-12-09_10-00-00.png"
+	png := []byte("\x89PNG\r\n\x1a\npreview-bytes")
+	if _, err := store.Mkdir("GBA/" + testSHA + "/state"); err != nil {
+		t.Fatalf("mkdir state: %v", err)
+	}
+	if _, err := store.Put(rel, png); err != nil {
+		t.Fatalf("put preview: %v", err)
+	}
+
+	resp := request(t, http.MethodGet,
+		server.URL+"/v1/web/preview?path="+url.QueryEscape(rel), nil, "", "")
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != string(png) {
+		t.Fatalf("preview status=%d body=%q", resp.StatusCode, body)
+	}
+	if got := resp.Header.Get("Content-Type"); got != "image/png" {
+		t.Fatalf("preview content type = %q", got)
+	}
+	if got := resp.Header.Get("Content-Disposition"); !strings.HasPrefix(got, "inline") {
+		t.Fatalf("preview disposition = %q", got)
+	}
+
+	// A non-image file must not be served through the preview endpoint.
+	nonImage := url.QueryEscape("GBA/" + testSHA + "/state/resume.state")
+	resp = request(t, http.MethodGet, server.URL+"/v1/web/preview?path="+nonImage, nil, "", "")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("non-image preview status = %d", resp.StatusCode)
+	}
+}
+
+func TestWebUnitDeleteKeepsOtherUnits(t *testing.T) {
+	server, store := newWebServer(t, "", "")
+	defer server.Close()
+
+	query := url.Values{
+		"platform": {"GBA"},
+		"sha":      {testSHA},
+		"unit":     {"state"},
+		"scope":    {"mgba"},
+	}.Encode()
+	resp := request(t, http.MethodDelete, server.URL+"/v1/web/unit?"+query, nil, "", "")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("unit delete without header status = %d", resp.StatusCode)
+	}
+	if _, err := store.List("GBA/" + testSHA + "/state"); err != nil {
+		t.Fatalf("state must survive refused delete: %v", err)
+	}
+
+	req, err := http.NewRequest(http.MethodDelete, server.URL+"/v1/web/unit?"+query, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set(webCSRFHeader, "1")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	value := decodeJSON(t, resp)
+	if resp.StatusCode != http.StatusOK || value["ok"] != true || value["unit"] != "state" {
+		t.Fatalf("unit delete status=%d value=%+v", resp.StatusCode, value)
+	}
+	if _, err := store.List("GBA/" + testSHA + "/state"); err == nil || err.Status != 404 {
+		t.Fatalf("state directory still present: %v", err)
+	}
+	if _, err := store.List("GBA/" + testSHA + "/sav"); err != nil {
+		t.Fatalf("battery unit must stay after state delete: %v", err)
+	}
+
+	// The detail endpoint now reports only the battery unit.
+	resp = request(t, http.MethodGet,
+		server.URL+"/v1/web/game?platform=GBA&sha="+testSHA, nil, "", "")
+	value = decodeJSON(t, resp)
+	game := value["game"].(map[string]any)
+	units := game["units"].([]any)
+	if len(units) != 1 || units[0].(map[string]any)["unit"] != "sav" {
+		t.Fatalf("units after state delete = %+v", units)
+	}
+
+	// An unknown unit is a 404, not a silent whole-game delete.
+	unknown := url.Values{
+		"platform": {"GBA"},
+		"sha":      {testSHA},
+		"unit":     {"does-not-exist"},
+	}.Encode()
+	req, err = http.NewRequest(http.MethodDelete, server.URL+"/v1/web/unit?"+unknown, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set(webCSRFHeader, "1")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("unknown unit delete status = %d", resp.StatusCode)
+	}
+	if _, err := store.List("GBA/" + testSHA + "/sav"); err != nil {
+		t.Fatalf("unknown unit delete must not touch sav: %v", err)
+	}
+}
+
 func TestWebEmptyRoot(t *testing.T) {
 	server := newServer(t, "", "")
 	defer server.Close()

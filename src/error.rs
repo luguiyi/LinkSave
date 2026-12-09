@@ -37,6 +37,14 @@ pub enum ErrorKind {
     Forked,
     /// Push refused because the cloud version went backwards.
     RemoteRollback,
+    /// Save-state transfer needs an identity (shared `--core-build` or a
+    /// private caller). The CLI assigns a private default; this error is for
+    /// direct library callers that supplied none. Not a data conflict.
+    CoreRequired,
+    /// The cloud save-state lane was written by another core build/caller (or
+    /// is a legacy, unverified lane). Resolve by choosing a direction
+    /// explicitly.
+    StateFormat,
     /// Another LinkSave instance holds the sync lock.
     Busy,
     /// The cloud moved on while the user was choosing a direction
@@ -62,6 +70,8 @@ impl ErrorKind {
             ErrorKind::RemoteNewer => "remote-newer",
             ErrorKind::Forked => "forked",
             ErrorKind::RemoteRollback => "remote-rollback",
+            ErrorKind::CoreRequired => "core-required",
+            ErrorKind::StateFormat => "state-format",
             ErrorKind::Busy => "busy",
             ErrorKind::ChangedSince => "changed-since",
         }
@@ -81,7 +91,9 @@ impl ErrorKind {
             | ErrorKind::RemoteNewer
             | ErrorKind::Forked
             | ErrorKind::RemoteRollback
-            | ErrorKind::ChangedSince => 2,
+            | ErrorKind::ChangedSince
+            | ErrorKind::StateFormat => 2,
+            ErrorKind::CoreRequired => 3,
             ErrorKind::Config => 3,
             ErrorKind::Fs | ErrorKind::Verify | ErrorKind::Busy => 4,
         }
@@ -95,6 +107,7 @@ impl ErrorKind {
                 | ErrorKind::Forked
                 | ErrorKind::RemoteRollback
                 | ErrorKind::ChangedSince
+                | ErrorKind::StateFormat
         )
     }
 
@@ -123,6 +136,12 @@ impl ErrorKind {
             ErrorKind::RemoteNewer => "云端有更新的版本，请先拉取；确认覆盖可用 --force",
             ErrorKind::Forked => "云端与本地均已修改，请人工处理或使用 --force",
             ErrorKind::RemoteRollback => "云端版本异常回退，请检查云端数据",
+            ErrorKind::CoreRequired => {
+                "同步即时存档需要核心构建或调用方标识：传 --core-build（共享）/--caller（私有），或只同步电池存档"
+            }
+            ErrorKind::StateFormat => {
+                "云端即时存档来自其它核心构建/调用方或旧格式，请选择覆盖方向（会先备份）"
+            }
             ErrorKind::Busy => "另一个同步任务正在进行，请稍后再试",
             ErrorKind::ChangedSince => "云端已被其它设备更新，请基于最新版本重新选择方向",
         }

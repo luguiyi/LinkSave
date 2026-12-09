@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ErrorKind, LinkError, Result};
 use crate::hash;
+use crate::state_format::StateFormat;
 use crate::unit::{self, Kind, Unit, RESUME, RING_MAX};
 use crate::util;
 
@@ -98,9 +99,17 @@ pub struct SlotInfo {
 pub struct Meta {
     pub schema: u32,
     pub kind: Kind,
-    /// Save-state core (`state` only); absent for `sav`.
+    /// Save-state cloud scope (`state` only); absent for `sav`.
+    ///
+    /// For a state written with a shared build or private caller this is the
+    /// versioned lane (`<core>@<slug>-<hash>` or a bare `<slug>-<hash>`), not
+    /// the bare core id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub core: Option<String>,
+    /// Save-state writer identity (`state` only): shared `{core,build}` or
+    /// private `{core?,caller}`. Absent on legacy state metas and on `sav`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_format: Option<StateFormat>,
     pub unit: MetaUnit,
     pub version: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -227,10 +236,15 @@ impl Meta {
             }),
             Kind::Other(_) | Kind::Sav => None,
         };
+        let state_format = match &kind {
+            Kind::State => unit.state_format.clone(),
+            Kind::Sav | Kind::Other(_) => None,
+        };
         Meta {
             schema: SCHEMA,
             kind,
             core,
+            state_format,
             unit: MetaUnit::from_unit(unit),
             version,
             previous_version: previous.map(|meta| meta.version),
@@ -318,6 +332,7 @@ impl Meta {
             ));
         }
         self.validate_scope(kind, core)?;
+        self.validate_state_format(kind, unit)?;
         self.validate_ring(kind)?;
         self.validate_files(kind)?;
         let expected = hash::aggregate_hash(
@@ -339,13 +354,24 @@ impl Meta {
         match kind {
             Kind::State | Kind::Other(_) => match (core, self.core.as_deref()) {
                 (Some(expected), Some(actual)) => {
-                    unit::validate_core(expected)?;
+                    if matches!(kind, Kind::State) {
+                        unit::validate_state_scope(expected)?;
+                    } else {
+                        unit::validate_core(expected)?;
+                    }
                     if actual == expected {
                         Ok(())
                     } else {
                         Err(LinkError::new(
                             ErrorKind::Server,
-                            format!("云端 meta.json 的 core 不匹配（{actual}，期望 {expected}）"),
+                            format!(
+                                "云端 meta.json 的 {} 不匹配（{actual}，期望 {expected}）",
+                                if matches!(kind, Kind::State) {
+                                    "state scope"
+                                } else {
+                                    "core"
+                                }
+                            ),
                         ))
                     }
                 }
@@ -368,6 +394,60 @@ impl Meta {
                 }
                 if core.is_some() {
                     return Err(LinkError::new(ErrorKind::Config, "电池存档单元不应带 core"));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// `state_format` belongs to save states only, and a versioned cloud lane
+    /// must agree with the caller's identity.
+    ///
+    /// A missing `state_format` is legal: it marks a state written before
+    /// identity lanes existed. The sync layer never treats that as verified;
+    /// it only allows it to be imported with an explicit direction.
+    fn validate_state_format(&self, kind: &Kind, unit: &Unit) -> Result<()> {
+        match kind {
+            Kind::State => {
+                let Some(format) = &self.state_format else {
+                    return Ok(());
+                };
+                format.validate().map_err(|err| {
+                    LinkError::new(
+                        ErrorKind::Server,
+                        format!("云端 meta.json 的 state_format 无效：{}", err.message()),
+                    )
+                })?;
+                if !format.is_private() && !unit.emulator.is_empty() && format.core != unit.emulator
+                {
+                    return Err(LinkError::new(
+                        ErrorKind::Server,
+                        format!(
+                            "云端 meta.json 的核心不匹配（{}，期望 {}）",
+                            format.core, unit.emulator
+                        ),
+                    ));
+                }
+                if let Some(local) = &unit.state_format {
+                    if !local.compatible_with(format) {
+                        return Err(LinkError::new(
+                            ErrorKind::Server,
+                            format!(
+                                "云端 meta.json 的核心构建不匹配（{}，本机 {}）",
+                                format.describe(),
+                                local.describe()
+                            ),
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            Kind::Sav | Kind::Other(_) => {
+                if self.state_format.is_some() {
+                    return Err(LinkError::new(
+                        ErrorKind::Server,
+                        format!("{kind} 的 meta.json 不应包含 state_format 字段"),
+                    ));
                 }
                 Ok(())
             }
@@ -932,5 +1012,63 @@ mod tests {
         meta.files.get_mut(BATTERY).unwrap().sha256 = "0".repeat(64);
         let err = meta.validate_sav(&hashed_unit()).unwrap_err();
         assert!(err.message().contains("不一致"), "{err}");
+    }
+
+    #[test]
+    fn a_state_meta_records_the_core_build_identity() {
+        let unit = hashed_unit().with_state_format("build-1").unwrap();
+        let hashed = vec![(RESUME.to_string(), 3, hash::sha256_hex(b"abc"))];
+        let meta = Meta::build(&unit, 1, "dev", &hashed, 0, None);
+        let format = meta.state_format.as_ref().expect("shared identity");
+        assert_eq!(format.build(), Some("build-1"));
+        assert!(!format.is_private());
+        assert_eq!(meta.core.as_deref(), unit::state_core(&unit).as_deref());
+        assert!(meta.core.as_deref().unwrap().contains("@build-1-"));
+        meta.validate(&unit).unwrap();
+
+        let parsed = Meta::parse(&meta.to_bytes().unwrap()).unwrap();
+        assert_eq!(parsed, meta);
+
+        // Another build (or another core) cannot claim this lane.
+        let other_build = hashed_unit().with_state_format("build-2").unwrap();
+        assert!(meta.validate(&other_build).is_err());
+        let other_core = Unit::new("GBA", "gpsp", "合金弹头")
+            .unwrap()
+            .with_state_format("build-1")
+            .unwrap()
+            .with_rom_sha256(&digest_a())
+            .unwrap();
+        assert!(meta.validate(&other_core).is_err());
+    }
+
+    #[test]
+    fn a_private_state_meta_is_caller_scoped() {
+        let unit = hashed_unit().with_private_caller("alice").unwrap();
+        let hashed = vec![(RESUME.to_string(), 3, hash::sha256_hex(b"abc"))];
+        let meta = Meta::build(&unit, 1, "dev", &hashed, 0, None);
+        let format = meta.state_format.as_ref().expect("private identity");
+        assert!(format.is_private());
+        assert_eq!(format.caller(), Some("alice"));
+        meta.validate(&unit).unwrap();
+        // The core is informational in private mode: an invocation that did
+        // not know it still matches the same caller lane.
+        let mut without_core = hashed_unit().with_private_caller("alice").unwrap();
+        without_core.state_format =
+            Some(crate::state_format::StateFormat::private("", "alice").unwrap());
+        assert!(meta.validate(&without_core).is_ok());
+        // Another caller is a different lane.
+        let bob = hashed_unit().with_private_caller("bob").unwrap();
+        assert!(meta.validate(&bob).is_err());
+    }
+
+    #[test]
+    fn battery_metas_never_carry_a_state_format() {
+        let unit = hashed_unit();
+        let battery = (BATTERY.to_string(), 4, hash::sha256_hex(b"SRAM"));
+        let mut sav = Meta::build_sav(&unit, 2, "dev", &battery, None);
+        assert!(sav.state_format.is_none());
+        sav.state_format = Some(crate::state_format::StateFormat::new("mgba", "1.0").unwrap());
+        let err = sav.validate_sav(&unit).unwrap_err();
+        assert!(err.message().contains("state_format"), "{err}");
     }
 }

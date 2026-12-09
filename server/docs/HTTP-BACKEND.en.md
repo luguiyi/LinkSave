@@ -37,9 +37,10 @@ GET https://sync.example.com/v1/objects?path=linksave%2FGBA%2F...%2Fresume.state
 
 ## Authentication
 
-HTTP Basic. If `-username` is empty the server disables authentication; this is
-only suitable for a loopback development server. LinkSave sends the configured
-`username`/`password`; it never logs credentials.
+HTTP Basic. If `-username` is empty the server disables authentication; the
+default listen address is `0.0.0.0:8788`, so anonymous mode is only suitable
+for a trusted LAN. LinkSave sends the configured `username`/`password`; it never
+logs credentials.
 
 ## Endpoints
 
@@ -48,7 +49,7 @@ only suitable for a loopback development server. LinkSave sends the configured
 Returns `200` and:
 
 ```json
-{"ok":true,"service":"linksave-server","api":1,"version":"0.3.1"}
+{"ok":true,"service":"linksave-server","api":1,"version":"0.3.2"}
 ```
 
 Used as the LinkSave `probe()`.
@@ -116,18 +117,21 @@ one LinkSave cloud per server `-root`.
 | GET | `/v1/web/games` | games grouped by platform + ROM SHA-256 |
 | GET | `/v1/web/game?platform=GBA&sha=...` | one game; units include raw `meta.json` |
 | GET | `/v1/web/download?path=...` | download one file as an attachment |
+| GET | `/v1/web/preview?path=...` | inline image preview (png/jpeg/webp/gif) |
 
-The only write operation deletes a whole game:
+There are two write operations:
 
 ```text
+DELETE /v1/web/unit?platform=GBA&sha=<64 hex>&unit=state&scope=<scope>
 DELETE /v1/web/game?platform=GBA&sha=<64 hex>
 X-LinkSave-Web: 1
 ```
 
-A missing `X-LinkSave-Web: 1` returns `403 forbidden`. The call removes the
-entire `<platform>/<sha256>` directory and cannot be undone; the page asks the
-operator to type the game name first. There is deliberately no single-file
-upload/replace: that would bypass LinkSave's version, hash and conflict checks.
+The unit delete removes only that unit directory and keeps the other units;
+`scope` may be omitted for the battery save or a scope-less state. Both calls
+require `X-LinkSave-Web: 1` and cannot be undone; the page asks the operator to
+type the game name first. There is deliberately no single-file upload/replace:
+that would bypass LinkSave's version, hash and conflict checks.
 
 ## Errors
 

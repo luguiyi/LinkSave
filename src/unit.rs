@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize, Serializer};
 
 use crate::error::{fs_error, ErrorKind, LinkError, Result};
 use crate::hash;
+use crate::state_format::StateFormat;
 use crate::util::is_stamp;
 
 /// Slot's ring max; recorded in `meta.ring.max` but never enforced by the CLI.
@@ -97,6 +98,11 @@ pub struct Unit {
     /// `--label` for a `scope = "label"` profile (multi-slot state).
     pub label: Option<String>,
     pub rom_sha256: Option<String>,
+    /// Save-state identity (`--core-build` shared, or a private caller). The
+    /// CLI attaches a private default when the frontend passes neither; direct
+    /// library callers must set one before a state transfer. The battery save
+    /// never uses it.
+    pub state_format: Option<StateFormat>,
 }
 
 impl Unit {
@@ -115,7 +121,35 @@ impl Unit {
             game: game.to_string(),
             label: None,
             rom_sha256: None,
+            state_format: None,
         })
+    }
+
+    /// Attach a shared save-state identity (`--core-build`).
+    ///
+    /// The token decides which cloud lane the state belongs to. Shared mode
+    /// requires the core id, because the lane hash covers `(core, build)`;
+    /// private mode may omit it.
+    pub fn with_state_format(mut self, build: &str) -> Result<Self> {
+        if self.emulator.is_empty() {
+            return Err(LinkError::new(
+                ErrorKind::CoreRequired,
+                "同步即时存档需要核心标识：请同时传 --emulator 和 --core-build",
+            ));
+        }
+        let format = StateFormat::new(&self.emulator, build)?;
+        self.state_format = Some(format);
+        Ok(self)
+    }
+
+    /// Attach a private caller identity (`--caller` / default).
+    ///
+    /// Unlike shared mode this may omit the core on a profile whose state unit
+    /// has no core scope; the caller id is then the only identity.
+    pub fn with_private_caller(mut self, caller: &str) -> Result<Self> {
+        let format = StateFormat::private(&self.emulator, caller)?;
+        self.state_format = Some(format);
+        Ok(self)
     }
 
     /// Attach the `--label` scope value (only valid for `scope = "label"`).
@@ -675,17 +709,31 @@ pub struct UnitSpec {
 }
 
 impl UnitSpec {
-    /// Save states: `States/<p>/<core>/<game>/` and `<p>/<sha>/state/<core>/`.
+    /// Save states: `States/<p>/<core>/<game>/` and
+    /// `<p>/<sha>/state/<core>[@<lane>]/`.
     ///
     /// Under `--layout generic` the unit is one local file
     /// (`States/<p>/<game>.state`) but the cloud layout is unchanged
-    /// (`resume.state` in the same `state/<core>/` directory).
+    /// (`resume.state` in the same state scope directory).
     pub fn state(unit: &Unit, root: &Path) -> UnitSpec {
-        let scope = match crate::profile::state_scope().as_str() {
-            "none" => Scope::None,
-            "label" => Scope::Label(unit.scope_value().to_string()),
-            _ => Scope::Core(unit.emulator.clone()),
+        let scope = if unit.state_format.is_some() {
+            // The cloud lane; local paths still come from `Unit` and therefore
+            // keep the plain core directory.
+            Scope::Core(state_core(unit).expect("a unit with a state format has a cloud scope"))
+        } else {
+            legacy_state_scope(unit)
         };
+        Self::state_with_scope(unit, root, scope)
+    }
+
+    /// The pre-versioned state scope (`state/<core>/`, `state/<label>/` or
+    /// `state/`). Used to find save states written before core build tokens
+    /// existed, so they can be imported explicitly instead of being stranded.
+    pub fn state_legacy(unit: &Unit, root: &Path) -> UnitSpec {
+        Self::state_with_scope(unit, root, legacy_state_scope(unit))
+    }
+
+    fn state_with_scope(unit: &Unit, root: &Path, scope: Scope) -> UnitSpec {
         if crate::layout::is_single_state() {
             return UnitSpec {
                 kind: Kind::State,
@@ -823,11 +871,34 @@ impl UnitSpec {
 
 /// Scope segment of a state unit under the active profile: `Some(core/label)`
 /// for core- or label-scoped profiles, `None` for `scope = "none"`.
+///
+/// With a caller-supplied identity ([`StateFormat`]) this returns the **cloud lane**
+/// (`<base>@<slug>-<hash>`) instead: same token → same lane, different token →
+/// different lane. The local state directory is unaffected (it still uses the
+/// core id), so the two identities stay separate.
 pub fn state_core(unit: &Unit) -> Option<String> {
+    if let Some(format) = &unit.state_format {
+        let base = if crate::profile::state_scope_is_none() {
+            ""
+        } else {
+            unit.scope_value()
+        };
+        return Some(format.cloud_scope(base));
+    }
     if crate::profile::state_scope_is_none() {
         None
     } else {
         Some(unit.scope_value().to_string())
+    }
+}
+
+/// State scope before core build tokens: `state/<core>/`, `state/<label>/` or
+/// `state/`. Kept for importing legacy cloud copies.
+fn legacy_state_scope(unit: &Unit) -> Scope {
+    match crate::profile::state_scope().as_str() {
+        "none" => Scope::None,
+        "label" => Scope::Label(unit.scope_value().to_string()),
+        _ => Scope::Core(unit.emulator.clone()),
     }
 }
 
@@ -910,6 +981,50 @@ pub fn validate_core(core: &str) -> Result<()> {
 /// Validate a `--label` scope segment. Labels share core's FAT-safe rules.
 pub fn validate_label(label: &str) -> Result<()> {
     validate_core(label).map_err(|err| LinkError::config(err.message().replace("core", "label")))
+}
+
+/// Validate a state cloud-scope segment.
+///
+/// Besides a plain core id or label, a state scope may be the composite
+/// `<base>@<slug>-<hash>` lane derived from the caller's core build. `@` and
+/// `.` are allowed here (never in a real core id); separators, control
+/// characters and empty segments are still rejected, and the segment stays
+/// under the remote-path limit.
+pub fn validate_state_scope(scope: &str) -> Result<()> {
+    if scope.is_empty() {
+        return Err(LinkError::new(ErrorKind::Config, "state scope 不能为空"));
+    }
+    if scope.len() > GAME_MAX_BYTES {
+        return Err(LinkError::new(
+            ErrorKind::Config,
+            format!(
+                "state scope 过长（{} 字节，上限 {GAME_MAX_BYTES}）",
+                scope.len()
+            ),
+        ));
+    }
+    if scope == "." || scope == ".." {
+        return Err(LinkError::new(
+            ErrorKind::Config,
+            "state scope 不能是 . 或 ..",
+        ));
+    }
+    let mut chars = scope.chars();
+    if !chars.next().is_some_and(|ch| ch.is_ascii_alphanumeric()) {
+        return Err(LinkError::new(
+            ErrorKind::Config,
+            "state scope 必须以字母或数字开头",
+        ));
+    }
+    if !chars
+        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.' || ch == '@')
+    {
+        return Err(LinkError::new(
+            ErrorKind::Config,
+            format!("state scope 包含非法字符：{scope:?}"),
+        ));
+    }
+    Ok(())
 }
 
 /// Validate a profile-declared unit name (`[a-z0-9][a-z0-9_-]*`, ≤ 32 bytes).

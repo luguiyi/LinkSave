@@ -28,13 +28,14 @@ fn unit_spec_paths_are_kind_scoped() {
 
     let state = UnitSpec::state(&unit, root);
     assert_eq!(state.kind, Kind::State);
+    let scope = unit::state_core(&unit).expect("versioned state scope");
     assert_eq!(
         state.remote_segments(&unit).unwrap(),
-        ["GBA", digest.as_str(), "state", "mgba"]
+        ["GBA", digest.as_str(), "state", scope.as_str()]
     );
     assert_eq!(
         state.key(&unit).unwrap(),
-        format!("state/GBA/mgba/{digest}")
+        format!("state/GBA/{scope}/{digest}")
     );
     assert_eq!(
         state.local.path(),
@@ -392,7 +393,9 @@ fn legacy_directories_and_caches_are_ignored() {
     .unwrap();
     assert_ne!(new_cache, legacy_cache_path);
     assert!(new_cache.exists(), "a kind-scoped cache entry is written");
-    assert!(harness.remote_unit_dir(&unit).ends_with("/state/mgba"));
+    assert!(harness
+        .remote_unit_dir(&unit)
+        .ends_with(&format!("/state/{}", unit::state_core(&unit).unwrap())));
     assert!(harness
         .dav
         .has_file(&harness.remote_path(&unit, "resume.state")));
@@ -407,7 +410,13 @@ fn the_new_layout_never_uses_the_game_name_in_the_cloud() {
 
     let game_dir = harness.remote_game_dir(&unit);
     let unit_dir = harness.remote_unit_dir(&unit);
-    assert_eq!(unit_dir, format!("{game_dir}/state/mgba"));
+    assert_eq!(
+        unit_dir,
+        format!(
+            "{game_dir}/state/{}",
+            unit::state_core(&unit).expect("versioned state scope")
+        )
+    );
     assert!(!game_dir.contains(GAME));
     assert!(!unit_dir.contains(GAME));
     // Game-level playtime.json lives next to state/ and sav/, not inside them.

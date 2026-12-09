@@ -30,9 +30,7 @@ fn state_file(harness: &Harness) -> std::path::PathBuf {
 }
 
 fn remote_state_dir(harness: &Harness) -> String {
-    let unit = harness.unit();
-    let sha = unit.require_rom_sha256().unwrap();
-    format!("/linkSlot/GBA/{sha}/state/mgba")
+    harness.remote_unit_dir(&harness.unit())
 }
 
 fn unit_args<'a>() -> [&'a str; 6] {
@@ -62,7 +60,17 @@ fn a_single_file_state_pushes_and_pulls() {
         .expect("state meta uploaded");
     let meta = linksave::meta::Meta::parse(&meta_bytes).unwrap();
     assert_eq!(meta.kind, linksave::unit::Kind::State);
-    assert_eq!(meta.core.as_deref(), Some("mgba"));
+    assert_eq!(
+        meta.state_format
+            .as_ref()
+            .expect("state meta carries the writer token")
+            .core,
+        "mgba"
+    );
+    assert_eq!(
+        meta.core.as_deref(),
+        linksave::unit::state_core(&harness.unit()).as_deref()
+    );
     assert_eq!(meta.files.len(), 1);
     assert!(meta.files.contains_key("resume.state"));
 

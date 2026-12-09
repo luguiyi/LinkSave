@@ -30,6 +30,7 @@ pub mod output;
 pub mod paths;
 pub mod profile;
 pub mod remote;
+pub mod state_format;
 pub mod storage;
 pub mod store;
 pub mod sync;

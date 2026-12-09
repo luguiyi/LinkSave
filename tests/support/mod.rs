@@ -828,6 +828,8 @@ default = "linkslot"
         let digest = hash::sha256_file(rom).unwrap();
         Unit::new("GBA", "mgba", game)
             .unwrap()
+            .with_state_format("test-build")
+            .unwrap()
             .with_rom_sha256(&digest)
             .unwrap()
     }
@@ -1330,9 +1332,33 @@ default = "linkslot"
         self.cli_with_input(args, "")
     }
 
+    /// Like [`Harness::cli`], but does not inject the default `--core-build`.
+    /// Use this in tests that assert the `core-required` contract.
+    pub fn cli_raw(&self, args: &[&str]) -> (i32, String, String) {
+        self.cli_impl(args, "", false)
+    }
+
     /// Like [`Harness::cli`], with an explicit stdin (used by `remote batch`).
     pub fn cli_with_input(&self, args: &[&str], input: &str) -> (i32, String, String) {
+        self.cli_impl(args, input, true)
+    }
+
+    fn cli_impl(&self, args: &[&str], input: &str, inject_core: bool) -> (i32, String, String) {
         let mut full: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+        // The fixture profile uses a core-scoped state unit; unit commands get
+        // the harness's default build token unless the test supplies its own.
+        let unit_command = matches!(
+            args.first().copied(),
+            Some("sync" | "push" | "pull" | "status" | "resolve")
+        );
+        let has_emulator = args.iter().any(|arg| *arg == "--emulator");
+        let has_core_identity = args
+            .iter()
+            .any(|arg| *arg == "--core-build" || *arg == "--caller");
+        if inject_core && unit_command && has_emulator && !has_core_identity {
+            full.push("--core-build".to_string());
+            full.push("test-build".to_string());
+        }
         full.push("--root".to_string());
         full.push(self.root.to_string_lossy().to_string());
         full.push("--data-dir".to_string());

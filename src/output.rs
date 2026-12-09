@@ -72,6 +72,7 @@ pub const FEATURES: &[&str] = &[
     "rom-sha256",
     "hash-cache",
     "http-backend",
+    "state-format",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

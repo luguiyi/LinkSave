@@ -40,6 +40,8 @@ Endpoints:
 | GET | `/v1/web/games` | game/unit list |
 | GET | `/v1/web/game?platform=&sha=` | one game with raw `meta.json` |
 | GET | `/v1/web/download?path=...` | download one object as an attachment |
+| GET | `/v1/web/preview?path=...` | inline save-state thumbnail (png/jpeg/webp/gif) |
+| DELETE | `/v1/web/unit?platform=&sha=&unit=&scope=` | delete one save unit (requires `X-LinkSave-Web: 1`) |
 | DELETE | `/v1/web/game?platform=&sha=` | delete one whole game (requires `X-LinkSave-Web: 1`) |
 
 `path` is slash-separated, relative to the server `-root`, and must not contain
@@ -50,16 +52,21 @@ absolute paths, `..`, empty segments or control characters.
 Open `http://127.0.0.1:8788/` (or the actual `-listen` address):
 
 - **Overview**: game/unit/file counts, storage usage, platform breakdown, recent updates and server information.
-- **Saves**: filter by platform, search by game name or SHA; inspect each game's `state`/`sav`/extra units with versions, devices, timestamps and file lists; download individual files; delete a whole game after typing its name to confirm.
+- **Saves**: filter by platform, search by game name or SHA; inspect each game's `state`/`sav`/extra units with versions, devices, timestamps and file lists; preview thumbnails when present; download individual files; delete one save unit or a whole game after typing its name to confirm.
 - **Files**: read-only browse of the cloud tree with per-file downloads.
 - **About**: server version, storage root, authentication state and API list.
 
 Authentication is the same HTTP Basic as the API: with `-username` set, both the
 console and the API require credentials; without it the console is anonymous
-and should only be exposed on loopback or a trusted network. Delete requests
+and should only be exposed on a trusted network. Delete requests
 must carry `X-LinkSave-Web: 1` (the page sends it automatically) so a cross-site
 request cannot delete saves through cached Basic credentials. Deletes are
 irreversible; keep a backup.
+
+> The server now listens on `0.0.0.0:8788` by default, so it is reachable from
+> the LAN. Without `-username` there is no authentication: anyone who can reach
+> the port can read, modify or delete saves. Always set credentials, or pass
+> `-listen 127.0.0.1:8788` for local-only use.
 
 The LinkSave client's `remote_root` (for example `/linksave`) is a client-side
 namespace: the server looks for `layout.json` in `-root`, one level down, then
@@ -99,11 +106,15 @@ export LINKSAVE_SERVER_PASSWORD='change-me'
 ./bin/linksave-server -listen 127.0.0.1:8788 -root ./data -username alice
 ```
 
+The example explicitly uses `-listen 127.0.0.1:8788` for local-only access. When
+`-listen` is omitted the default is **`0.0.0.0:8788`**, reachable from the LAN;
+always configure `-username`/`-password` in that case.
+
 Flags / environment:
 
 | Flag | Environment | Default |
 |---|---|---|
-| `-listen` | `LINKSAVE_SERVER_LISTEN` | `127.0.0.1:8788` |
+| `-listen` | `LINKSAVE_SERVER_LISTEN` | `0.0.0.0:8788` |
 | `-root` | `LINKSAVE_SERVER_ROOT` | `./linksave-data` |
 | `-username` | `LINKSAVE_SERVER_USERNAME` | empty (auth disabled) |
 | `-password` | `LINKSAVE_SERVER_PASSWORD` | empty |
@@ -128,7 +139,7 @@ The web console and `/v1/web/*` queries use a runtime-generated SQLite index
   disables the index and makes the console scan the filesystem instead.
 - The index is a **derived cache**: the cloud files remain the only source of
   truth. Deleting the database is safe and the next query rebuilds it.
-- Server writes (`PUT`, `DELETE`, `MKCOL`, `MOVE`, whole-game delete) mark the
+- Server writes (`PUT`, `DELETE`, `MKCOL`, `MOVE`, unit/whole-game delete) mark the
   index dirty; the next query rebuilds it. External filesystem edits are picked
   up after roughly 30 seconds.
 - If the executable directory is read-only (for example a systemd install in
@@ -211,7 +222,7 @@ so existing configurations keep working.
   isolate storage roots.
 - LinkSave still enforces its own app layout, conflict detection and backups;
   the server only stores bytes.
-- The console can delete a whole game and has no recycle bin. Configure
+- The console can delete one save unit or a whole game and has no recycle bin. Configure
   `-username`/`-password` for any non-loopback deployment and never expose an
   anonymous server to an untrusted network.
 - The console only reads the cloud layout; it never rewrites `layout.json` or
@@ -226,5 +237,5 @@ so existing configurations keep working.
 ## Versioning
 
 The server binary has its own `Version` (`internal/httpapi.Version`, currently
-`0.3.1`) and its own release cadence. It does **not** change LinkSave's CLI
+`0.3.2`) and its own release cadence. It does **not** change LinkSave's CLI
 `protocol` or the V2 cloud layout.

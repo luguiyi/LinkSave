@@ -30,6 +30,7 @@
 | 前端 profile | `--profile <name\|FILE>` | `LINKSAVE_PROFILE` | 内置 `generic`（见 §5.7） |
 | 设备身份 | — | `LINKSAVE_DEVICE_TARGET`/`LINKSAVE_DEVICE_MODEL` → `LINKSLOT_DEVICE_*` | `/etc/baseos-release` |
 | `meta.json` 构建标记 | — | `LINKSAVE_META_BUILD`/`LINKSAVE_META_FORK` → `LINKSLOT_SLOT_BUILD`/`LINKSLOT_SLOT_FORK` | 不写 |
+| 私有即时存档调用方 | `--caller <ID>`（仅 unit 命令，见 §5） | `LINKSAVE_CALLER` → `LINKSLOT_CALLER` | `<profile>` |
 
 - `--data-dir` 只搬私有书本账（配置、缓存、同步锁、电池工作区、设备号、默认日志）；公共存档目录由 profile 决定（`generic` 为 `states/`/`saves/`/`roms/`，`linkslot` 为 `States/`/`Saves/`/`Games/`）与云端布局**不受影响**。目录内的文件名与相对位置不变。
 - `--data-dir`、`--log-file` 的相对路径都按 `<root>` 解析；`--log-file` 取 `none` / `off` / `-` 时关闭文件日志（stderr 不受影响）。
@@ -151,8 +152,9 @@
 
 `none` `net` `auth` `cert` `clock` `server` `config` `fs` `verify` `timeout`
 `no-cache` `remote-newer` `forked` `remote-rollback` `busy` `changed-since`
+`core-required` `state-format`
 
-前 10 个是环境/配置类，后 6 个是同步语义类：
+前 10 个是环境/配置类，后 8 个是同步语义类：
 
 | 分类 | 含义 | 前端建议 |
 |---|---|---|
@@ -162,6 +164,8 @@
 | `remote-rollback` | 云端版本回退 | 不自动覆盖，提示人工确认 |
 | `busy` | 另一个同步正在进行（单元锁） | 稍后重试 |
 | `changed-since` | `--expect` 的版本与云端不符 | 重新读取状态后再决定 |
+| `core-required` | 状态单元没有任何身份（直接库调用；CLI 会自动分配私有默认 caller） | CLI 调用方通常不会遇到；库调用方需设置共享/私有身份；只同步电池存档可用 `--only sav` |
+| `state-format` | 云端状态属于另一个核心构建/调用方 lane，或来自没有标识的旧路径 | 冲突选择页；用 `--resolve state=upload\|download` 选择方向（先备份） |
 
 ---
 
@@ -171,51 +175,94 @@
 
 ```json
 {"action":"version","ok":true,"result":"ok","error":"none",
- "version":"0.0.5",
- "features":["sync","status","resolve","state","sav","conflict-resolve","remote-batch","custom-models","custom-layout","data-dir","log-control","user-agent","profile","storage-trait","config-owned","rom-sha256","hash-cache","http-backend"]}
+ "version":"0.0.6",
+ "features":["sync","status","resolve","state","sav","conflict-resolve","remote-batch","custom-models","custom-layout","data-dir","log-control","user-agent","profile","storage-trait","config-owned","rom-sha256","hash-cache","http-backend","state-format"]}
 ```
 
 HTTP backend 是可选存储适配器，不改变 CLI 的 `schema`/`protocol` 或云端 `layout: 2`。服务端 API 版本独立为 `v1`（见 [server/api/openapi.yaml](../server/api/openapi.yaml)）；不指定 `kind` 时仍为 WebDAV。
 
 **用 `features` 判断能力，不要比较版本号。** 行协议下输出 `linksave <version>`。
 
-### `linksave resolve --platform <P> --emulator <E> --game <G> [--rom <FILE> | --rom-sha256 <HEX>] [--profile <name|FILE>] [--json]`
+### `linksave resolve --platform <P> [--emulator <E>] --game <G> [--rom <FILE> | --rom-sha256 <HEX>] [--core-build <TOKEN> | --caller <ID>] [--profile <name|FILE>] [--json]`
 
 把游戏解析成存档单元身份。**不联网、不写盘**，可以对每个列表项调用；配置存在时只读它的 `[device] id`。
+
+即时存档有两种身份（详见 §8）：
+
+- **共享模式**：传 `--core-build <TOKEN>`。`TOKEN` 是调用方的核心构建/版本兼容标记；相同 token 的调用方共用一条云端 lane。
+- **私有模式**：不传 `--core-build`。lane 由调用方标识决定：`--caller <ID>`，或环境变量 `LINKSAVE_CALLER`/`LINKSLOT_CALLER`，否则默认 `<profile>`。同一个 caller 的多次同步共用一条 lane；不同 caller 互不覆盖。同一 profile 的前端默认共享一条私有 lane；`--caller` 可进一步细分（例如按设备）。私有模式**不校验核心构建**：同一 caller 的设备必须自行保证核心构建兼容，否则请用不同的 caller（可带构建/设备后缀）或改用 `--core-build`。
+
+`--core-build` 与 `--caller` 互斥。`scope=none/label` 的 profile 可以省略 `--emulator`；此时私有 lane 也允许没有 core，共享模式仍需要 core。
 
 `data`：
 
 ```json
 {
-  "unit": {"platform":"GBA","emulator":"mgba","scope":null,"game":"合金弹头","rom_sha256":"a06b…"},
+  "unit": {"platform":"GBA","emulator":"mgba","scope":null,"game":"合金弹头",
+           "rom_sha256":"a06b…","core_build":"build-a","caller":null},
+  "state_format": {"core":"mgba","build":"build-a","mode":"shared"},
+  "state_mode": "shared",
   "models_source": "builtin",
   "profile": "linkslot",
   "device_id": "rg34xx-a1b2c3d4",
   "local": {"state_dir":"/mnt/sdcard/States/GBA/mgba/合金弹头","sav_path":"/mnt/sdcard/Saves/GBA/合金弹头.sav"},
-  "remote": {"game_dir":"GBA/a06b…","state_dir":"GBA/a06b…/state/mgba","sav_dir":"GBA/a06b…/sav"},
+  "remote": {"game_dir":"GBA/a06b…",
+             "state_dir":"GBA/a06b…/state/mgba@build-a-1a2b3c4d",
+             "state_legacy_dir":"GBA/a06b…/state/mgba",
+             "state_scope":"mgba@build-a-1a2b3c4d",
+             "sav_dir":"GBA/a06b…/sav"},
   "units": [
-    {"kind":"state","local":"/mnt/sdcard/States/GBA/mgba/合金弹头","remote":"GBA/a06b…/state/mgba"},
-    {"kind":"sav","local":"/mnt/sdcard/Saves/GBA/合金弹头.sav","remote":"GBA/a06b…/sav"}
+    {"kind":"state","local":"/mnt/sdcard/States/GBA/mgba/合金弹头",
+     "remote":"GBA/a06b…/state/mgba@build-a-1a2b3c4d","cloud_scope":"mgba@build-a-1a2b3c4d"},
+    {"kind":"sav","local":"/mnt/sdcard/Saves/GBA/合金弹头.sav","remote":"GBA/a06b…/sav","cloud_scope":null}
   ]
 }
 ```
 
+私有模式下 `state_format` 例如：
+
+```json
+{"core":"mgba","caller":"linkslot","mode":"private"}
+```
+
+云端路径相应为 `.../state/mgba@private-linkslot-1a2b3c4d`；`scope=none` 时没有 core 前缀，只有 `.../state/private-…`。`state_legacy_dir` 是旧版（没有身份信息）的 `state/<core>/` 路径，只用于显式导入。
+
 `rom_sha256` 是云端身份；改名的 ROM 仍指向同一云端单元。省略 `--rom` 时在 `<root>/<games-root>/<platform>/` 下按游戏名自动查找唯一 ROM（`generic` 默认 `roms/`，`linkslot` 为 `Games/`）；前端已有 identity 时可用 `--rom-sha256 <64 位十六进制>` 直接给出，跳过全文哈希（信任边界与 `--rom` 相同，两者互斥）。未给 `--rom-sha256` 时，ROM 摘要缓存在 `<data-dir>/Config/cache/rom-hashes.json`，按路径+大小+mtime 复用；刚写入/改写的文件（FAT mtime 2 秒窗口内）会重新哈希；缓存损坏会被忽略。`device_id` 供扩展（如游戏时长按设备合并）复用，和同步使用的标识一致。`profile` 是当前生效的 profile id（缺省为 `generic`；示例中的 `linkslot` 路径需要显式 `--profile linkslot`）；`models_source` 仍报 `builtin`/`custom`，与 profile 互不影响。
 
-`units.state.scope = "none"` 的 profile 下：`--emulator` 可省略，`data.unit.emulator` 为空字符串，`data.remote.state_dir` 为 `<platform>/<sha>/state`（没有 core 段）。`scope = "label"` 时用 `--scope <槽位>` 指定槽位，`data.unit.scope` 是槽位名，云端路径为 `<platform>/<sha>/state/<槽位>`，`meta.core` 记录该槽位。
+`units.state.scope = "none"` 的 profile 下：`--emulator` 可省略，`data.unit.emulator` 为空字符串；私有 lane 为 `<platform>/<sha>/state/private-…`，共享 lane 为 `<platform>/<sha>/state/<slug>-…`。`scope = "label"` 时用 `--scope <槽位>` 指定槽位，`data.unit.scope` 是槽位名，云端路径为 `<platform>/<sha>/state/<槽位>@<lane>`，`meta.core` 记录该复合 scope。
 
-`units` 是当前 profile 的全部 unit（`state`/`sav` 以及附加 unit），每项给出本地路径与云端目录，扩展可以直接按 `kind` 渲染。
+`units` 是当前 profile 的全部 unit（`state`/`sav` 以及附加 unit），每项给出本地路径、云端目录与 `cloud_scope`，扩展可以直接按 `kind` 渲染。
 
-### `linksave status --platform <P> --emulator <E> --game <G> [--offline] [--json]`
+### `linksave status --platform <P> [--emulator <E>] --game <G> [--core-build <TOKEN> | --caller <ID>] [--offline] [--json]`
 
 只读对比。行协议输出 `LINKSLOT_STATE_*` / `LINKSLOT_SAV_*`；JSON 下 `units` 携带每侧信息。
+
+在线模式额外给出即时存档的身份/兼容信息，前端可在同步前据此提示：
+
+```json
+{"action":"status","ok":true,"result":"ok",
+ "data":{"state":{
+   "syncable":true,
+   "legacy_cloud":false,
+   "compatible":true,
+   "state_format":{"core":"mgba","build":"build-a","mode":"shared"},
+   "cloud_state_format":{"core":"mgba","build":"build-a","mode":"shared"}
+ }}}
+```
+
+- `syncable`：本次调用是否具备即时存档身份（共享 token 或私有 caller）。CLI 不传参数时会自动分配私有默认 caller，因此通常为 `true`；只有直接库调用（未设置身份）才为 `false`。
+- `legacy_cloud`：本构建的 lane 为空，但云端仍有旧版 `state/<core>/`（无身份）即时存档。此时 `sync` 会返回 `state-format` 冲突，需显式 `--resolve state=download` 导入。
+- `compatible`：本机身份与云端 `state_format` 是否可共用同一 lane。私有模式只比较 caller；共享模式比较 core+build。
 
 `--offline`：**完全不访问网络**，只读本地缓存：
 
 ```json
 {"action":"status","ok":true,"result":"ok",
  "data":{"offline":true,
-   "state":{"cached_version":12,"synced_at":"2026-10-21T09:30:00Z","local_files":4,"dirty":true},
+   "state":{"cached_version":12,"synced_at":"2026-10-21T09:30:00Z","local_files":4,"dirty":true,
+            "syncable":true,
+            "state_format":{"core":"mgba","caller":"linkslot","mode":"private"},
+            "cached_state_format":{"core":"mgba","caller":"linkslot","mode":"private"}},
    "sav":{"cached_version":9,"synced_at":"2026-10-21T09:30:00Z","local_present":true}}}
 ```
 
@@ -223,19 +270,23 @@ HTTP backend 是可选存储适配器，不改变 CLI 的 `schema`/`protocol` �
 
 `--offline` 不访问网络，但仍会加载配置文件（用于判断缓存属于哪个云端目标）；配置缺失同样退出 3。
 
-### `linksave sync|push|pull --platform <P> --emulator <E> --game <G> … [--json]`
+### `linksave sync|push|pull --platform <P> [--emulator <E>] --game <G> [--core-build <TOKEN> | --caller <ID>] … [--json]`
 
 | 参数 | 作用 |
 |---|---|
+| `--core-build <TOKEN>` | **共享模式**：核心构建/版本兼容标记。同 token 的调用方共用一条云端即时存档 lane；不同 token 各自一条 lane，不会互相覆盖。`linkSlot` 建议用 `cores/*/build.sh stamp` 的 commit+patch+cflags 构建戳 |
+| `--caller <ID>` | **私有模式**（不传 `--core-build` 时）：调用方标识。不传时默认 `<profile>`；也可用 `LINKSAVE_CALLER`/`LINKSLOT_CALLER`。同一 caller 的多次同步共用一条私有 lane；同一 caller 的设备默认共享；显式改 caller 可拆分 |
 | `--storage <id>` | 临时使用配置中的指定同步方式；缺省用 `active`（默认 WebDAV） |
-| `--only <unit>` | 只处理一个单元（`sync`/`push`/`pull`）：`state`/`sav` 或 profile 声明的附加 unit；`push`/`pull` 缺省只处理 state |
+| `--only <unit>` | 只处理一个单元（`sync`/`push`/`pull`）：`state`/`sav` 或 profile 声明的附加 unit；`push`/`pull` 缺省只处理 state。`--only sav` 完全不需要即时存档身份 |
 | `--resolve upload\|download` | 冲突时强制方向 |
 | `--resolve state=upload,sav=download` | 按单元指定方向 |
 | `--expect state=12,sav=7` | 提交前校验云端版本，变化则 `changed-since` 中止 |
 | `--full` | 忽略差量，整单元重传/重下（修复外部损坏） |
 | `--force` | `push`/`pull` 强制覆盖，先备份被覆盖方 |
 
-冲突且未给 `--resolve` 时：**退出码 2，本地与云端都不写入任何字节。**
+- `--core-build` 与 `--caller` 互斥；都不传 = 默认私有 caller，**即时存档仍然会同步**，只是进自己的 lane。
+- 不同身份之间的 `state-format` 冲突不是错误数据：`--resolve state=upload|download` 会先备份再按选择方向处理。旧版 `state/<core>/`（无身份）同样按冲突处理，必须显式导入。
+- 冲突且未给 `--resolve` 时：**退出码 2，本地与云端都不写入任何字节。**
 
 ### `linksave config init [--force] [--json]`
 
@@ -343,7 +394,10 @@ HTTP backend 是可选存储适配器，不改变 CLI 的 `schema`/`protocol` �
 {"action":"cache","ok":true,"result":"ok","error":"none",
  "data":{"units":[
    {"platform":"GBA","game":"合金弹头","rom_sha256":"a06b…","kind":"state",
-    "core":"mgba","version":7,"synced_at":"2026-12-08T10:00:00Z","remote_match":true}
+    "core":"mgba","core_build":"build-a","caller":null,"state_mode":"shared",
+    "scope":"mgba@build-a-1a2b3c4d",
+    "state_format":{"core":"mgba","build":"build-a","mode":"shared"},
+    "version":7,"synced_at":"2026-12-08T10:00:00Z","remote_match":true}
  ]}}
 ```
 
@@ -352,7 +406,10 @@ HTTP backend 是可选存储适配器，不改变 CLI 的 `schema`/`protocol` �
 | `remote_match` | 该缓存的云端目标是否与当前配置一致；`false` 表示这是另一台服务器/另一个 `remote_root` 的旧缓存 |
 | `synced_at` | 最近一次成功同步的时间（ISO 8601） |
 | `version` | 该 unit 的云端版本号 |
-| `kind` / `core` | `state`（带核心作用域）或 `sav`（`core` 为 `null`） |
+| `kind` / `core` | `state`（带核心作用域）或 `sav`（`core` 为 `null`）；私有模式没有核心时 `core` 为 `null` |
+| `scope` | 缓存对应的云端 scope（即时存档为 `<core>@<lane>`、`<label>@<lane>` 或裸 lane；旧缓存为 `<core>` / `-`） |
+| `state_mode` / `state_format` | 即时存档的身份：`shared`（`build`）或 `private`（`caller`）；电池存档为 `null` |
+| `core_build` / `caller` | 共享模式的构建标记 / 私有模式的调用方标识（另一项为 `null`） |
 
 损坏/无法解析的缓存文件会被跳过，不会让命令失败；按 `synced_at` 倒序。
 
@@ -538,9 +595,17 @@ HTTP backend 是可选存储适配器，不改变 CLI 的 `schema`/`protocol` �
 
 | 单元 | 云端目录 | 数据文件 |
 |---|---|---|
-| 即时存档 | `<platform>/<rom sha256>/state/[<core-or-label>/]` | `resume.state` + 时间戳环（`<stamp>.state`/`.png`），外加 `meta.json` |
+| 即时存档 | `<platform>/<rom sha256>/state/[<scope>@<lane>/]` | `resume.state` + 时间戳环（`<stamp>.state`/`.png`），外加 `meta.json` |
 | 电池存档 | `<platform>/<rom sha256>/sav/` | **layout 2+：`<game>.sav`**；layout 1：`battery.sav`；外加 `meta.json` |
 | 附加单元 | `<platform>/<rom sha256>/<unit>[/<scope>/]` | 单文件：本地文件名原样上传；多文件：`files.match` 匹配的文件全部上传；外加 `meta.json` |
+
+即时存档的 `<scope>` 是 core id / label；`scope=none` 时没有 scope。`<lane>` 是由 §5 身份（共享的 core+build，或私有的 caller）派生的短哈希：
+
+- **相同身份**（同 core+build，或同 caller）→ 相同 lane，正常版本/哈希仲裁；
+- **不同身份** → 不同 lane，各自一套 `meta.json`/版本/环，互不覆盖；
+- 旧版无 lane 的 `<platform>/<sha>/state/[<core-or-label>/]` 视为**未验证的旧数据**：新客户端不会自动信任或自动拉取，只在冲突后用 `--resolve state=download` 显式导入；`state/<core>/` 里的旧 `meta.json` 没有 `state_format`，不会被当作任何身份校验通过。
+- `meta.state_format` 记录 `{core, build}`（共享）或 `{core, caller}`（私有）；`resolve`/`status`/`cache query` 输出里的 `mode`（`shared`/`private`）是派生的。`meta.core` 记录 lane 本身；没有 `state_format` 的旧 `meta.json` 只可能是 legacy lane。
+- 这套 lane 是 layout 2 的 scope 取值扩展，**不引入 layout 3**；`layout.json` 仍是 2。
 
 `units` 取当前 profile 的 unit 名集合；读取时要求本 profile 的每个 unit 都在，额外 unit 被容忍（新前端加 unit 不会让老读者报错）。`app` 取当前配置的 `[storage].app` / `[webdav].app`（缺省为构建默认 `linksave`；linkSlot 部署写 `app = "linkSlot"`）；同一云端的部署必须写同一个值。
 
@@ -549,7 +614,7 @@ HTTP backend 是可选存储适配器，不改变 CLI 的 `schema`/`protocol` �
 - **单元身份是 ROM 的 SHA-256**（目录名），游戏名只影响本地目录名与电池数据文件名；
 - `meta.json` 的 `files` 里记录数据文件名，`unit.game` 记录推送时的游戏名；拉取时**以 meta 里的文件名为准**，落地成本地 `<game>.sav`；
 - 电池文件名随游戏改名：同一 ROM 换名后 push 会上传新名字，并删除该目录里其它 `*.sav` 旧文件；
-- **layout 1 只读兼容**：新客户端照常同步旧云端的 `state/`（格式未变）和 `battery.sav`；旧客户端遇到 layout 2 会明确报「版本不支持」，不会写坏数据；
+- **layout 1 只读兼容**：新客户端照常同步旧云端的 `battery.sav`；旧 `state/<core>/` 按 legacy lane 处理（显式导入）。旧客户端遇到 layout 2 会明确报「版本不支持」，不会写坏数据；
 - 从 layout 1 迁移到 2 可用 `linksave migrate [--dry-run]` 批量改名并升级 `layout.json`；迁移前旧云端继续按 v1 命名工作。
 
 ---
@@ -558,7 +623,7 @@ HTTP backend 是可选存储适配器，不改变 CLI 的 `schema`/`protocol` �
 
 | 档 | 内容 |
 |---|---|
-| **稳定** | `schema`、`protocol`、事件名、命令名、参数名（含 `--models-file`、`--layout`、`--data-dir`、`--log-file`、`--log-level`、`--user-agent`、`--scope`、`--rom-sha256`、`--storage`）、退出码、`result`/`units` 字段与取值、`error` 取值集合（只增不减）、`remote batch` 的 `op` 名与请求/结果字段 |
+| **稳定** | `schema`、`protocol`、事件名、命令名、参数名（含 `--models-file`、`--layout`、`--data-dir`、`--log-file`、`--log-level`、`--user-agent`、`--scope`、`--rom-sha256`、`--storage`、`--core-build`、`--caller`）、退出码、`result`/`units` 字段与取值、`error` 取值集合（只增不减）、`remote batch` 的 `op` 名与请求/结果字段 |
 | **实验** | `stage` 的取值集合、进度事件的有无/频率、`detail` 文本、`data` 中新增字段 |
 | **不承诺** | 人类可读文本、日志格式、`config.toml` / 缓存 / `meta.json` / `layout.json` 的内部结构 |
 

@@ -2597,6 +2597,49 @@ pre,
   margin-top: 0;
 }
 
+.unit-panel-side {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.unit-preview-section {
+  margin-top: 4px;
+}
+
+.unit-preview-link {
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+  background: rgba(10, 10, 20, 0.55);
+}
+
+.unit-preview-link:hover,
+.unit-preview-link:focus-visible {
+  border-color: var(--accent);
+  outline: none;
+}
+
+.unit-preview-image {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: min(100%, 360px);
+  max-height: 320px;
+  image-rendering: pixelated;
+}
+
+.unit-preview-caption {
+  margin: 6px 0 0;
+  color: var(--muted);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
 .unit-panel-header {
   display: flex;
   flex-wrap: wrap;

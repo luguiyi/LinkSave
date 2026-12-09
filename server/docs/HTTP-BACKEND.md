@@ -33,7 +33,7 @@ GET https://sync.example.com/v1/objects?path=linksave%2FGBA%2F...%2Fresume.state
 
 ## 认证
 
-HTTP Basic。`-username` 为空时服务端关闭认证；这只适合本机开发。LinkSave 发送配置的 `username`/`password`，不会把凭据写入日志。
+HTTP Basic。`-username` 为空时服务端关闭认证；默认监听 `0.0.0.0:8788`，匿名模式只适合可信局域网。LinkSave 发送配置的 `username`/`password`，不会把凭据写入日志。
 
 ## 端点
 
@@ -42,7 +42,7 @@ HTTP Basic。`-username` 为空时服务端关闭认证；这只适合本机开�
 返回 `200`：
 
 ```json
-{"ok":true,"service":"linksave-server","api":1,"version":"0.3.1"}
+{"ok":true,"service":"linksave-server","api":1,"version":"0.3.2"}
 ```
 
 LinkSave 用它作为 `probe()`。
@@ -102,16 +102,19 @@ LinkSave 用它作为 `probe()`。
 | GET | `/v1/web/games` | 按平台 + ROM SHA-256 分组的游戏/单元列表 |
 | GET | `/v1/web/game?platform=GBA&sha=...` | 单个游戏，单元额外带原始 `meta.json` |
 | GET | `/v1/web/download?path=...` | 附件方式下载单个文件 |
+| GET | `/v1/web/preview?path=...` | 内联图片预览（png/jpeg/webp/gif） |
 
-唯一的写操作是删除整游戏：
+写操作有两个：
 
 ```text
+DELETE /v1/web/unit?platform=GBA&sha=<64 hex>&unit=state&scope=<scope>
 DELETE /v1/web/game?platform=GBA&sha=<64 hex>
 X-LinkSave-Web: 1
 ```
 
-缺少 `X-LinkSave-Web: 1` 返回 `403 forbidden`；它会删除
-`<platform>/<sha256>` 整个目录，不可撤销。页面要求输入游戏名二次确认。
+`unit` 删除只移除该单元目录，其它单元保留；`scope` 可省略（电池存档或
+scope=none 的即时存档）。两者都缺少 `X-LinkSave-Web: 1` 时返回
+`403 forbidden`，且不可撤销。页面要求输入游戏名二次确认。
 服务端不提供单文件上传/覆盖：那会绕过 LinkSave 的版本、哈希和冲突校验。
 
 ## 错误

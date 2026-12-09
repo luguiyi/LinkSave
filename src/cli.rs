@@ -63,8 +63,12 @@ pub const USAGE: &str = "\
   --storage <id>   使用配置中的指定同步方式 id；缺省用 active（默认 webdav）
   --profile <名|文件> 前端 profile（generic|linkslot|JSON 文件）；缺省 generic；
                     也可用环境变量 LINKSAVE_PROFILE；见 docs/PROTOCOL.md
-  --emulator <核心>  后端核心 id；state scope=core（默认）时必填，profile 的
-                    units.state.scope=none/label 时可省略
+  --emulator <核心>  后端核心 id；state scope=core（默认）时必填；scope=none/label
+                    可省略（私有模式允许没有 core；共享模式仍需要）
+  --core-build <标识>  核心构建/版本兼容标识（如 linkSlot 的 commit+patch 构建戳）；
+                    传了它 = 共享模式：同标识的调用方共用一条云端即时存档 lane
+  --caller <标识>      调用方标识，用于私有模式；不传 --core-build 时默认
+                    <profile>：同一前端的多台设备共用一条私有 lane
   --scope <槽位>     state 槽位名；profile 的 units.state.scope=label 时必填
   --data-dir <目录> 私有数据目录（配置/缓存/锁/工作区/设备号/日志）；
                     缺省 <root>/linksave；相对路径按 <root> 解析
@@ -143,6 +147,8 @@ struct ParsedArgs {
     rom: Option<PathBuf>,
     /// `--rom-sha256 <hex>`: trusted identity supplied by the frontend.
     rom_sha256: Option<String>,
+    /// `--caller <id>`: private save-state lane identity.
+    caller: Option<String>,
     unit: Option<Unit>,
 
     /// `--json`: stdout is newline-delimited JSON (see `output`).
@@ -723,12 +729,45 @@ fn run_cache_query(parsed: &ParsedArgs) -> Outcome {
                 let Ok(cached) = serde_json::from_slice::<crate::cache::Cache>(&bytes) else {
                     continue;
                 };
+                let core = cached
+                    .state_format
+                    .as_ref()
+                    .map(|format| format.core.clone())
+                    .filter(|core| !core.is_empty())
+                    .or_else(|| {
+                        if cached.state_format.is_none() {
+                            cached.core.clone()
+                        } else {
+                            None
+                        }
+                    });
+                let core_build = cached
+                    .state_format
+                    .as_ref()
+                    .and_then(|format| format.build().map(str::to_string));
+                let caller = cached
+                    .state_format
+                    .as_ref()
+                    .and_then(|format| format.caller().map(str::to_string));
+                let state_mode = cached.state_format.as_ref().map(|format| {
+                    if format.is_private() {
+                        "private"
+                    } else {
+                        "shared"
+                    }
+                });
+                let state_format = cached.state_format.as_ref().map(|format| format.as_json());
                 units.push(serde_json::json!({
                     "platform": cached.unit.platform,
                     "game": cached.unit.game,
                     "rom_sha256": cached.unit.rom_sha256,
                     "kind": cached.kind.as_str(),
-                    "core": cached.core,
+                    "core": core,
+                    "core_build": core_build,
+                    "caller": caller,
+                    "state_mode": state_mode,
+                    "scope": cached.core,
+                    "state_format": state_format,
                     "version": cached.version,
                     "synced_at": cached.synced_at,
                     "remote_match": cached.remote == remote,
@@ -941,15 +980,19 @@ fn profile_data(profile: &crate::profile::Profile, source: &str) -> serde_json::
 }
 
 fn run_resolve(parsed: &ParsedArgs, _rep: &mut Reporter) -> Outcome {
-    let unit = match require_unit(parsed) {
+    let mut unit = match require_unit(parsed) {
         Ok(unit) => unit,
         Err(err) => return Outcome::error("resolve", &err, None, None),
     };
-    let state = crate::unit::UnitSpec::state(&unit, &parsed.root);
-    let sav = crate::unit::UnitSpec::sav(&unit, &parsed.root);
     // Best effort: `resolve` never requires a config, but when one is present
     // its `[device] id` must win (that is the id the next sync will use).
     let config = load_config(parsed).ok();
+    if let Err(err) = attach_state_access(&mut unit, parsed) {
+        return Outcome::error("resolve", &err, None, None);
+    }
+    let state = crate::unit::UnitSpec::state(&unit, &parsed.root);
+    let state_legacy = crate::unit::UnitSpec::state_legacy(&unit, &parsed.root);
+    let sav = crate::unit::UnitSpec::sav(&unit, &parsed.root);
     let device_id = crate::config::device_id_readonly(&parsed.root, config.as_ref());
     let remote_join = |spec: &crate::unit::UnitSpec| {
         spec.remote_segments(&unit)
@@ -964,9 +1007,18 @@ fn run_resolve(parsed: &ParsedArgs, _rep: &mut Reporter) -> Outcome {
                 "kind": kind.as_str(),
                 "local": spec.local.path().to_string_lossy(),
                 "remote": remote_join(&spec),
+                "cloud_scope": spec.scope.core(),
             })
         })
         .collect();
+    let state_format = unit.state_format.as_ref().map(|format| format.as_json());
+    let state_mode = unit.state_format.as_ref().map(|format| {
+        if format.is_private() {
+            "private"
+        } else {
+            "shared"
+        }
+    });
     let data = serde_json::json!({
         "unit": {
             "platform": unit.platform,
@@ -974,7 +1026,11 @@ fn run_resolve(parsed: &ParsedArgs, _rep: &mut Reporter) -> Outcome {
             "scope": unit.label,
             "game": unit.game,
             "rom_sha256": unit.rom_sha256,
+            "core_build": unit.state_format.as_ref().and_then(|format| format.build()),
+            "caller": unit.state_format.as_ref().and_then(|format| format.caller()),
         },
+        "state_format": state_format,
+        "state_mode": state_mode,
         "models_source": if crate::model::custom::active() { "custom" } else { "builtin" },
         "profile": crate::profile::current().map(|loaded| loaded.profile.id),
         "device_id": device_id,
@@ -985,11 +1041,53 @@ fn run_resolve(parsed: &ParsedArgs, _rep: &mut Reporter) -> Outcome {
         "remote": {
             "game_dir": unit.remote_segments().join("/"),
             "state_dir": remote_join(&state),
+            "state_legacy_dir": remote_join(&state_legacy),
+            "state_scope": state.scope.core(),
             "sav_dir": remote_join(&sav),
         },
         "units": all_units,
     });
     Outcome::ok("resolve", None, "已解析存档单元").with_data(data)
+}
+
+/// Private-mode caller id: explicit `--caller`, then the environment, then the
+/// active frontend profile. The profile is the caller's own namespace, so all
+/// devices of one frontend share its private lane by default; pass `--caller`
+/// for a finer (e.g. per-device) split.
+fn default_caller() -> String {
+    crate::profile::current()
+        .map(|loaded| loaded.profile.id)
+        .unwrap_or_else(|| "generic".to_string())
+}
+
+fn caller_from_env() -> Option<String> {
+    ["LINKSAVE_CALLER", "LINKSLOT_CALLER"]
+        .into_iter()
+        .find_map(|key| std::env::var(key).ok())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// Give a state unit its save-state identity when the caller did not.
+///
+/// `--core-build` (shared mode) already set it during parsing. Otherwise this
+/// attaches a private caller lane, so a frontend that only knows `--emulator`
+/// can still sync its own states instead of failing. `--only sav` never needs
+/// a state identity.
+fn attach_state_access(unit: &mut Unit, parsed: &ParsedArgs) -> Result<()> {
+    if unit.state_format.is_some() || parsed.only == Some(Kind::Sav) {
+        return Ok(());
+    }
+    let caller = parsed
+        .caller
+        .clone()
+        .or_else(caller_from_env)
+        .unwrap_or_else(default_caller);
+    unit.state_format = Some(crate::state_format::StateFormat::private(
+        &unit.emulator,
+        &caller,
+    )?);
+    Ok(())
 }
 
 fn run_unit(parsed: &ParsedArgs, action: &'static str, rep: &mut Reporter) -> Outcome {
@@ -1000,10 +1098,13 @@ fn run_unit(parsed: &ParsedArgs, action: &'static str, rep: &mut Reporter) -> Ou
     for warning in config.warnings() {
         rep.warn(warning);
     }
-    let unit = match require_unit(parsed) {
+    let mut unit = match require_unit(parsed) {
         Ok(unit) => unit,
         Err(err) => return Outcome::error(action, &err, None, None),
     };
+    if let Err(err) = attach_state_access(&mut unit, parsed) {
+        return Outcome::error(action, &err, None, None);
+    }
     let ctx = Ctx::new(parsed.root.clone());
     match parsed.command {
         Command::Push => sync::push_kind(
@@ -1132,9 +1233,11 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
     let mut user_agent: Option<String> = None;
     let mut rom: Option<PathBuf> = None;
     let mut rom_sha256: Option<String> = None;
+    let mut caller: Option<String> = None;
     let mut label: Option<String> = None;
     let mut platform: Option<String> = None;
     let mut emulator: Option<String> = None;
+    let mut core_build: Option<String> = None;
     let mut game: Option<String> = None;
     let mut config_patch = crate::config::ConfigPatch::default();
     let mut dry_run = false;
@@ -1192,8 +1295,10 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
             }
             "--rom" => rom = Some(PathBuf::from(take_value(&mut iter, "--rom")?)),
             "--rom-sha256" => rom_sha256 = Some(take_value(&mut iter, "--rom-sha256")?),
+            "--caller" => caller = Some(take_value(&mut iter, "--caller")?),
             "--platform" => platform = Some(take_value(&mut iter, "--platform")?),
             "--emulator" => emulator = Some(take_value(&mut iter, "--emulator")?),
+            "--core-build" => core_build = Some(take_value(&mut iter, "--core-build")?),
             "--scope" => label = Some(take_value(&mut iter, "--scope")?),
             "--game" => game = Some(take_value(&mut iter, "--game")?),
             "--resolve" => {
@@ -1282,6 +1387,7 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
                     user_agent: None,
                     rom: None,
                     rom_sha256: None,
+                    caller: None,
                     unit: None,
 
                     config_patch: crate::config::ConfigPatch::default(),
@@ -1340,6 +1446,12 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
         ));
     }
 
+    if core_build.is_some() && caller.is_some() {
+        return Err(LinkError::config(
+            "--core-build（共享核心版本）与 --caller（私有调用方）只能二选一",
+        ));
+    }
+
     let unit = match command {
         Command::Sync | Command::Push | Command::Pull | Command::Status | Command::Resolve => {
             let platform = platform
@@ -1365,12 +1477,27 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
                 }
                 _ => {}
             }
-            Some(Unit::new(platform, emulator, game)?.with_label(label.as_deref())?)
+            let unit = Unit::new(platform, emulator, game)?.with_label(label.as_deref())?;
+            let unit = if only == Some(Kind::Sav) {
+                unit
+            } else {
+                match core_build.as_deref() {
+                    Some(build) => unit.with_state_format(build)?,
+                    None => unit,
+                }
+            };
+            Some(unit)
         }
         _ => {
-            if platform.is_some() || emulator.is_some() || game.is_some() || label.is_some() {
+            if platform.is_some()
+                || emulator.is_some()
+                || core_build.is_some()
+                || caller.is_some()
+                || game.is_some()
+                || label.is_some()
+            {
                 return Err(LinkError::config(
-                    "--platform/--emulator/--scope/--game 仅用于 sync/push/pull/status/resolve",
+                    "--platform/--emulator/--core-build/--caller/--scope/--game 仅用于 sync/push/pull/status/resolve",
                 ));
             }
             None
@@ -1397,6 +1524,7 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
         user_agent,
         rom,
         rom_sha256,
+        caller,
         unit,
         config_patch,
         password_stdin,
@@ -2098,6 +2226,7 @@ mod tests {
             user_agent: None,
             rom,
             rom_sha256: None,
+            caller: None,
             unit: Some(Unit::new("GBA", "mgba", game).unwrap()),
             json: false,
             config_patch: crate::config::ConfigPatch::default(),

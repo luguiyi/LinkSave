@@ -23,7 +23,7 @@ import (
 
 func main() {
 	var (
-		listen    = envOr("LINKSAVE_SERVER_LISTEN", "127.0.0.1:8788")
+		listen    = envOr("LINKSAVE_SERVER_LISTEN", "0.0.0.0:8788")
 		root      = envOr("LINKSAVE_SERVER_ROOT", "./linksave-data")
 		username  = envOr("LINKSAVE_SERVER_USERNAME", "")
 		password  = envOr("LINKSAVE_SERVER_PASSWORD", "")
@@ -33,7 +33,7 @@ func main() {
 		indexPath = envOr("LINKSAVE_SERVER_INDEX", "")
 		showVer   = false
 	)
-	flag.StringVar(&listen, "listen", listen, "listen address, e.g. 127.0.0.1:8788")
+	flag.StringVar(&listen, "listen", listen, "listen address, e.g. 0.0.0.0:8788")
 	flag.StringVar(&root, "root", root, "storage root directory")
 	flag.StringVar(&username, "username", username, "HTTP Basic username (empty disables auth)")
 	flag.StringVar(&password, "password", password, "HTTP Basic password (prefer LINKSAVE_SERVER_PASSWORD)")
@@ -88,6 +88,10 @@ func main() {
 				}
 			}()
 		}
+	}
+
+	if strings.TrimSpace(username) == "" {
+		logger.Printf("warning: -username is empty; authentication is disabled (listen=%s)", listen)
 	}
 
 	handler := httpapi.New(httpapi.Config{

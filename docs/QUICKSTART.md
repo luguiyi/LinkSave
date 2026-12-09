@@ -27,7 +27,7 @@ linksave version --json
 
 ```json
 {"schema":"linksave/v1","protocol":1,"event":"result","action":"version","ok":true,
- "result":"ok","error":"none","version":"0.0.5",
+ "result":"ok","error":"none","version":"0.0.6",
  "features":["sync","status","resolve","state","sav","conflict-resolve","remote-batch","custom-models","custom-layout","data-dir","log-control","user-agent","profile","storage-trait","config-owned","rom-sha256","hash-cache","http-backend"]}
 ```
 
@@ -90,20 +90,26 @@ linksave resolve --platform GBA --game "合金弹头" --json
 ```json
 {"schema":"linksave/v1","protocol":1,"event":"result","action":"resolve","ok":true,
  "data":{
-   "unit":{"platform":"GBA","emulator":"","scope":null,"game":"合金弹头","rom_sha256":"a06b…"},
+   "unit":{"platform":"GBA","emulator":"","scope":null,"game":"合金弹头","rom_sha256":"a06b…",
+           "caller":"generic"},
+   "state_format":{"core":"","caller":"generic","mode":"private"},
+   "state_mode":"private",
    "models_source":"builtin",
    "profile":"generic",
    "device_id":"rg34xx-a1b2c3d4",
    "local":{"state_dir":"…/states/GBA/合金弹头.state","sav_path":"…/saves/GBA/合金弹头.sav"},
-   "remote":{"game_dir":"GBA/a06b…","state_dir":"GBA/a06b…/state","sav_dir":"GBA/a06b…/sav"},
+   "remote":{"game_dir":"GBA/a06b…","state_dir":"GBA/a06b…/state/private-generic-1a2b3c4d",
+             "state_legacy_dir":"GBA/a06b…/state","sav_dir":"GBA/a06b…/sav"},
    "units":[
-     {"kind":"state","local":"…/states/GBA/合金弹头.state","remote":"GBA/a06b…/state"},
+     {"kind":"state","local":"…/states/GBA/合金弹头.state","remote":"GBA/a06b…/state/private-…"},
      {"kind":"sav","local":"…/saves/GBA/合金弹头.sav","remote":"GBA/a06b…/sav"}
    ]}}
 ```
 
 - **不联网、不写盘**，可以对列表里的每个游戏调用。
 - `rom_sha256` 是云端身份；改名不改单元。
+- 即时存档默认按前端 profile 走**私有 lane**（同一前端跨设备共享）；传 `--core-build <构建戳>` 切到**共享 lane**（同构建直接同步），`--caller <ID>` 可进一步细分私有 lane。只同步电池存档用 `--only sav`。
+- 旧版 `state/<core>/` 是没有身份的 legacy lane，新客户端只在冲突后用 `--resolve state=download` 导入。
 - 省略 `--rom` 时会在 `<root>/roms/<platform>/` 下按游戏名找唯一 ROM；找不到或找到多个会以退出码 3 报错，这时传 `--rom`。
 - 配置存在时只读取 `[device].id`，不会因为配置缺失而失败。
 - 以上是默认 `generic` profile；linkSlot 卡需加 `--profile linkslot --data-dir linkSlot`，`units.state.scope=core` 的 profile 还要加 `--emulator <core>`。

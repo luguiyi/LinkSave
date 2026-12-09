@@ -33,6 +33,8 @@
 | GET | `/v1/web/games` | 游戏/单元列表 |
 | GET | `/v1/web/game?platform=&sha=` | 单个游戏详情（含 `meta.json`） |
 | GET | `/v1/web/download?path=...` | 以附件下载文件 |
+| GET | `/v1/web/preview?path=...` | 以内联图片返回存档缩略图（png/jpeg/webp/gif） |
+| DELETE | `/v1/web/unit?platform=&sha=&unit=&scope=` | 删除指定存档单元（需 `X-LinkSave-Web: 1`） |
 | DELETE | `/v1/web/game?platform=&sha=` | 删除整游戏（需 `X-LinkSave-Web: 1`） |
 
 `path` 是相对服务端 `-root` 的斜杠路径，不能包含绝对路径、`..`、空路径段或控制字符。
@@ -42,11 +44,13 @@
 浏览器打开 `http://127.0.0.1:8788/`（或实际 `-listen` 地址）即可：
 
 - **概览**：游戏/单元/文件数量、占用空间、平台分布、最近更新、服务信息。
-- **存档库**：按平台筛选、按游戏名/SHA 搜索；查看每个游戏的 `state`/`sav`/附加单元版本、设备、更新时间与文件列表；下载单个文件；删除整游戏（需输入游戏名确认）。
+- **存档库**：按平台筛选、按游戏名/SHA 搜索；查看每个游戏的 `state`/`sav`/附加单元版本、设备、更新时间与文件列表；有缩略图时直接预览；下载单个文件；删除指定存档单元或整游戏（需输入游戏名确认）。
 - **文件**：只读浏览云端目录树，逐层进入并下载文件。
 - **关于**：服务端版本、存储根、认证状态和 API 列表。
 
 认证与 HTTP API 共用一套 Basic 认证：配置了 `-username` 后，页面和 API 都需要登录；未配置时页面匿名可访问（仅适合本机/可信网络）。删除请求必须携带页面自动发送的 `X-LinkSave-Web: 1`，避免跨站请求借 Basic 凭据误删。删除不可撤销，请先确认云端已有备份。
+
+> 服务端默认监听 `0.0.0.0:8788`（局域网可访问）。未配置 `-username` 时没有任何认证，任何能访问该端口的人都能读取、修改或删除存档；请务必配置账号，或显式改成 `-listen 127.0.0.1:8788`。
 
 LinkSave 客户端的 `remote_root`（例如 `/linksave`）是客户端命名空间：服务端会在 `-root`、其一层和二层子目录中寻找 `layout.json` 自动定位云端根；一个服务端 `-root` 建议只放一个 LinkSave 云端，存在多个时会选字典序第一个并显示警告。
 
@@ -82,11 +86,13 @@ export LINKSAVE_SERVER_PASSWORD='change-me'
 ./bin/linksave-server -listen 127.0.0.1:8788 -root ./data -username alice
 ```
 
+上面显式写了 `-listen 127.0.0.1:8788`，只允许本机访问。省略 `-listen` 时默认是 **`0.0.0.0:8788`**，局域网可直接访问；这时务必配置 `-username`/`-password`。
+
 参数与环境变量：
 
 | 参数 | 环境变量 | 默认值 |
 |---|---|---|
-| `-listen` | `LINKSAVE_SERVER_LISTEN` | `127.0.0.1:8788` |
+| `-listen` | `LINKSAVE_SERVER_LISTEN` | `0.0.0.0:8788` |
 | `-root` | `LINKSAVE_SERVER_ROOT` | `./linksave-data` |
 | `-username` | `LINKSAVE_SERVER_USERNAME` | 空（关闭认证） |
 | `-password` | `LINKSAVE_SERVER_PASSWORD` | 空 |
@@ -104,7 +110,7 @@ Web 管理页和 `/v1/web/*` 查询使用一个运行时生成的 SQLite 索引�
 - 默认路径是**服务端可执行文件同目录**的 `linksave-server.sqlite`；数据库文件和 schema 在启动时创建，第一次 Web 查询时构建数据。
 - `-index FILE` / `LINKSAVE_SERVER_INDEX` 可以改路径；`-index off` 关闭索引，Web 页回退为直接扫描文件系统。
 - 索引是**派生缓存**，云端文件仍是唯一事实源；删除数据库是安全的，下次查询会重建。
-- 服务端写操作（`PUT` / `DELETE` / `MKCOL` / `MOVE` / 删除整游戏）会自动标脏，下次查询重建；外部手工改动最多约 30 秒后触发重扫。
+- 服务端写操作（`PUT` / `DELETE` / `MKCOL` / `MOVE` / 删除单元或整游戏）会自动标脏，下次查询重建；外部手工改动最多约 30 秒后触发重扫。
 - 如果可执行文件目录不可写（例如 systemd 安装在 `/usr/local/bin`），用 `-index` 指向数据目录；本仓库的 systemd 和 Docker 示例都已这样做。
 - 索引文件名出现在 `-root` 内时，会被对象 API 和文件浏览隐藏。备份时如果索引在数据目录内，可排除 `.sqlite*` 文件；它随时可重建。自定义 `-index` 若放在 `-root` 内，建议使用默认文件名或放到根外，否则不会被隐藏。
 
@@ -171,12 +177,12 @@ linksave sync --storage http ...
 - `move` 在同一文件系统上是原子的；`overwrite` 为真时替换目标。
 - 没有内置多用户 ACL。一个部署使用一个账号，或按存储根隔离。
 - LinkSave 仍负责 app 布局、冲突检测和备份；服务端只保存字节。
-- Web 管理页可以删除整游戏，且没有回收站；生产部署请配置 `-username`/`-password`，不要匿名暴露到不可信网络。
+- Web 管理页可以删除指定存档单元或整游戏，且没有回收站；生产部署请配置 `-username`/`-password`，不要匿名暴露到不可信网络。
 - 配置、日志和部署由运维侧负责；Web 页只读取云端布局，不修改 `layout.json` 或 `meta.json`。
 
 ## 版本
 
-服务端二进制有独立的 `Version`（`internal/httpapi.Version`，当前 `0.3.1`）和发布节奏。它**不会**修改 LinkSave CLI 的 `schema` / `protocol`，也不会修改 V2 云端 `layout` 或 `meta.json` schema。
+服务端二进制有独立的 `Version`（`internal/httpapi.Version`，当前 `0.3.2`）和发布节奏。它**不会**修改 LinkSave CLI 的 `schema` / `protocol`，也不会修改 V2 云端 `layout` 或 `meta.json` schema。
 
 ## 文档
 

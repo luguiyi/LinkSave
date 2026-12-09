@@ -48,6 +48,8 @@ cargo build --release --features tls-rustls
 
 linkSlot 卡在以上命令中加 `--profile linkslot --data-dir linkSlot`；`units.state.scope = "core"` 的 profile 还需要 `--emulator`。
 
+即时存档按“核心构建/调用方”分云端 lane：传 `--core-build <构建戳>` 为共享模式（同构建直接同步）；不传则为私有模式，默认每个 `<profile>` 一条 lane（同一前端的不同设备默认共享）；不同前端请用不同 profile 或显式 `--caller` 区分。电池存档不受影响；只同步电池存档用 `--only sav`。详见 [docs/PROTOCOL.md](docs/PROTOCOL.md)。
+
 ### 可选 HTTP 后端
 
 已有 WebDAV 时不需要它。如果想自建一个轻量同步服务端：
@@ -60,7 +62,7 @@ go build -o bin/linksave-server ./cmd/linksave-server
 
 然后新增一个 `kind = "http"` 的 `[[storage]]`，用 `--storage <id>` 选择；不传时仍走配置的 `active`（默认 WebDAV）。服务端说明见 [server/README.md](server/README.md)。
 
-服务端还内置 Web 管理页：启动后浏览器打开 `http://127.0.0.1:8788/`，可查看游戏/单元版本、下载存档、删除整游戏；页面资源编译期嵌入二进制，查询走运行时生成的纯 Go SQLite 索引，无需额外静态文件。需要部署到飞牛 NAS 时，可用 `server/build/fnos/` 打成 `.fpk`（x86 + arm 同包）。
+服务端还内置 Web 管理页：启动后浏览器打开 `http://127.0.0.1:8788/`，可查看游戏/单元版本、预览缩略图、下载存档、删除指定存档单元或整游戏；页面资源编译期嵌入二进制，查询走运行时生成的纯 Go SQLite 索引，无需额外静态文件。需要部署到飞牛 NAS 时，可用 `server/build/fnos/` 打成 `.fpk`（x86 + arm 同包）。
 
 ## 单元与身份
 
@@ -69,6 +71,8 @@ go build -o bin/linksave-server ./cmd/linksave-server
 ```text
 platform + (emulator|scope) + game + ROM 全文件 SHA-256
 ```
+
+即时存档的云端目录再带一个“核心构建/调用方”lane（`--core-build` 或私有 caller）；它只决定云端路径，不改变本地目录、也不影响电池存档。
 
 - ROM 由 `--rom` 指定；省略时在 `<root>/<games-root>/<platform>/` 下按 `--game` 自动查找唯一 ROM。
 - 前端若已有 identity，可用 `--rom-sha256 <64 位 hex>` 跳过全文哈希。
@@ -106,6 +110,8 @@ platform + (emulator|scope) + game + ROM 全文件 SHA-256
 | `--rom-sha256 <hex>` | 直接提供 ROM 身份 |
 | `--log-file` / `--log-level` | 诊断日志路径与级别 |
 | `--scope <label>` | `units.state.scope = "label"` 时的槽位名 |
+| `--core-build <TOKEN>` | 即时存档共享模式：核心构建/版本兼容标记；同 token 共用云端 lane |
+| `--caller <ID>` | 即时存档私有模式：调用方标识；缺省 `<profile>`；同一 caller 默认共享，传 `--caller` 可进一步细分 |
 
 完整参数见 `linksave --help`。
 

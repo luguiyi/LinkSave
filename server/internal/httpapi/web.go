@@ -1,9 +1,10 @@
 // Web management page and its JSON API.
 //
 // The page itself is embedded in the binary (see internal/webui); these
-// handlers only expose read-only catalog data plus a guarded "delete one
-// game" operation. All mutating UI requests must carry X-LinkSave-Web: 1 so a
-// cross-site page cannot trigger a Basic-auth-backed delete.
+// handlers only expose read-only catalog data plus guarded delete-one-unit /
+// delete-one-game operations. All mutating UI requests must carry
+// X-LinkSave-Web: 1 so a cross-site page cannot trigger a Basic-auth-backed
+// delete.
 
 package httpapi
 
@@ -29,7 +30,9 @@ func (s *Server) registerWebRoutes() {
 	s.mux.HandleFunc("/v1/web/overview", s.auth(s.handleWebOverview))
 	s.mux.HandleFunc("/v1/web/games", s.auth(s.handleWebGames))
 	s.mux.HandleFunc("/v1/web/game", s.auth(s.handleWebGame))
+	s.mux.HandleFunc("/v1/web/unit", s.auth(s.handleWebUnit))
 	s.mux.HandleFunc("/v1/web/download", s.auth(s.handleWebDownload))
+	s.mux.HandleFunc("/v1/web/preview", s.auth(s.handleWebPreview))
 	s.mux.HandleFunc("/assets/", s.auth(s.handleWebAsset))
 	// The catch-all serves the SPA; unknown /v1/ paths still return JSON 404.
 	s.mux.HandleFunc("/", s.auth(s.handleWebIndex))
@@ -204,6 +207,136 @@ func (s *Server) handleWebGameDelete(w http.ResponseWriter, r *http.Request) {
 		"ok":      true,
 		"removed": game.Dir,
 	})
+}
+
+func (s *Server) handleWebUnit(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodDelete {
+		methodNotAllowed(w, "DELETE")
+		return
+	}
+	if r.Header.Get(webCSRFHeader) != "1" {
+		writeError(w, http.StatusForbidden, "forbidden",
+			"missing "+webCSRFHeader+": 1 header")
+		return
+	}
+	platform, sha, ok := webGameID(w, r)
+	if !ok {
+		return
+	}
+	unitKind := strings.TrimSpace(r.URL.Query().Get("unit"))
+	scope := strings.TrimSpace(r.URL.Query().Get("scope"))
+	if unitKind == "" || len(unitKind) > 64 || len(scope) > 200 {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid unit or scope")
+		return
+	}
+	game, _, _, err := s.loadGame(platform, sha)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "io", err.Error())
+		return
+	}
+	if game == nil {
+		writeError(w, http.StatusNotFound, "not_found", "game not found")
+		return
+	}
+	var target *catalog.Unit
+	for i := range game.Units {
+		unit := &game.Units[i]
+		if unit.Kind == unitKind && unit.Scope == scope {
+			target = unit
+			break
+		}
+	}
+	if target == nil {
+		writeError(w, http.StatusNotFound, "not_found", "unit not found")
+		return
+	}
+	// An unscoped state directory can be the parent of newer scoped lanes
+	// (scope=none legacy layout). Deleting the parent tree would also remove
+	// those child units, so refuse and let the operator delete the children
+	// first (or use the whole-game delete explicitly).
+	for i := range game.Units {
+		other := &game.Units[i]
+		if other.Path != target.Path && strings.HasPrefix(other.Path, target.Path+"/") {
+			writeError(w, http.StatusConflict, "conflict",
+				"unit contains other units; delete them separately")
+			return
+		}
+	}
+	// The path comes from the catalog, but still refuse anything that is not a
+	// strict child of the game directory: the whole-game delete has its own
+	// endpoint and must not be reachable through a malformed unit record.
+	if target.Path == "" || target.Path == game.Dir ||
+		!strings.HasPrefix(target.Path, game.Dir+"/") {
+		writeError(w, http.StatusInternalServerError, "io", "unit path is outside the game directory")
+		return
+	}
+	removed, removeErr := s.store.RemoveTree(target.Path)
+	if removeErr != nil {
+		writeStoreError(w, removeErr)
+		return
+	}
+	if !removed {
+		writeError(w, http.StatusNotFound, "not_found", "unit directory not found")
+		return
+	}
+	s.markIndexDirty()
+	if s.logger != nil {
+		s.logger.Printf("web: deleted unit kind=%s scope=%q path=%s remote=%s",
+			target.Kind, target.Scope, target.Path, r.RemoteAddr)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"removed": target.Path,
+		"unit":    target.Kind,
+		"scope":   target.Scope,
+	})
+}
+
+func (s *Server) handleWebPreview(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		methodNotAllowed(w, "GET, HEAD")
+		return
+	}
+	rel := strings.TrimSpace(r.URL.Query().Get("path"))
+	if rel == "" {
+		writeError(w, http.StatusBadRequest, "bad_path", "path is required")
+		return
+	}
+	contentType := imageContentType(rel)
+	if contentType == "" {
+		writeError(w, http.StatusUnsupportedMediaType, "unsupported",
+			"only image previews are supported")
+		return
+	}
+	data, getErr := s.store.Get(rel)
+	if getErr != nil {
+		writeStoreError(w, getErr)
+		return
+	}
+	setWebHeaders(w)
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Disposition", "inline")
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(data)
+	}
+}
+
+func imageContentType(rel string) string {
+	switch strings.ToLower(path.Ext(rel)) {
+	case ".png":
+		return "image/png"
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".webp":
+		return "image/webp"
+	case ".gif":
+		return "image/gif"
+	default:
+		return ""
+	}
 }
 
 func (s *Server) handleWebDownload(w http.ResponseWriter, r *http.Request) {

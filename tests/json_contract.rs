@@ -42,7 +42,15 @@ fn version_json_reports_protocol_and_features() {
     assert_eq!(result["action"], "version");
     assert_eq!(result["ok"], true);
     let features = result["features"].as_array().expect("features array");
-    for feature in ["sync", "status", "resolve", "state", "sav", "remote-batch"] {
+    for feature in [
+        "sync",
+        "status",
+        "resolve",
+        "state",
+        "sav",
+        "remote-batch",
+        "state-format",
+    ] {
         assert!(
             features.iter().any(|value| value == feature),
             "missing feature {feature}: {features:?}"
@@ -86,7 +94,17 @@ fn resolve_json_reports_the_unit_identity() {
     assert_eq!(data["unit"]["game"], GAME);
     let remote_state = data["remote"]["state_dir"].as_str().unwrap();
     assert!(remote_state.starts_with("GBA/"), "{remote_state}");
-    assert!(remote_state.ends_with("/state/mgba"), "{remote_state}");
+    assert!(
+        remote_state.ends_with(&format!(
+            "/state/{}",
+            linksave::unit::state_core(&unit).unwrap()
+        )),
+        "{remote_state}"
+    );
+    assert_eq!(data["state_format"]["core"], "mgba");
+    assert_eq!(data["state_format"]["build"], "test-build");
+    assert_eq!(data["state_format"]["mode"], "shared");
+    assert_eq!(data["state_mode"], "shared");
     assert!(data["local"]["state_dir"]
         .as_str()
         .unwrap()

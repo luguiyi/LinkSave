@@ -27,6 +27,7 @@ use crate::error::{fs_error, LinkError, Result};
 use crate::hash;
 use crate::meta::{Meta, MetaFile, MetaUnit};
 use crate::paths;
+use crate::state_format::StateFormat;
 use crate::store;
 use crate::unit::{Kind, Unit, UnitSpec};
 use crate::util;
@@ -46,7 +47,15 @@ pub struct Cache {
     /// Unit kind the entry was written for (`state` / `sav`).
     pub kind: Kind,
     /// Core scope of the entry; `None` for the core-free battery unit.
+    ///
+    /// For a versioned save-state lane this is the composite cloud scope
+    /// (`<core>@<lane>`, `<label>@<lane>`, or a bare lane for scope=none), not
+    /// the bare core id.
     pub core: Option<String>,
+    /// Writer identity of a versioned save-state lane; absent on legacy
+    /// caches and on the battery unit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_format: Option<StateFormat>,
     pub unit: MetaUnit,
     pub version: u64,
     pub aggregate_hash: String,
@@ -60,6 +69,7 @@ impl Cache {
         Cache {
             kind: meta.kind.clone(),
             core: meta.core.clone(),
+            state_format: meta.state_format.clone(),
             unit: MetaUnit::from_unit(unit),
             version: meta.version,
             aggregate_hash: meta.aggregate_hash.clone(),
@@ -67,6 +77,20 @@ impl Cache {
             remote,
             synced_at: util::now_iso8601(),
         }
+    }
+
+    /// Cache a meta under the scope the caller is actually using.
+    ///
+    /// This matters for a legacy import: the downloaded `meta.json` still
+    /// names the old unversioned scope and has no `state_format`, but the
+    /// cache must describe the versioned lane the next push will use. The
+    /// file table/version/hash are kept, so the local content is still known
+    /// to match what was imported.
+    pub fn from_meta_for(meta: &Meta, unit: &Unit, remote: RemoteRef, spec: &UnitSpec) -> Cache {
+        let mut cache = Cache::from_meta(meta, unit, remote);
+        cache.core = spec.scope.core().map(str::to_string);
+        cache.state_format = unit.state_format.clone();
+        cache
     }
 
     pub fn remote_matches(&self, remote: &RemoteRef) -> bool {

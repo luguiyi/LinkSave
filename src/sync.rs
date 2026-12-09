@@ -946,6 +946,7 @@ fn execute_download(
     env: &UnitEnv,
     client: &dyn Storage,
     cloud_meta: &Meta,
+    cloud_env: Option<&UnitEnv>,
     scan: &Scan,
     hashed: &[(String, u64, String)],
     local_dirty: bool,
@@ -954,7 +955,7 @@ fn execute_download(
     action: &'static str,
     rep: &mut Reporter,
 ) -> Result<Outcome> {
-    let unit_path = env.unit_path();
+    let unit_path = cloud_env.unwrap_or(env).unit_path();
     let plan = plan_download(hashed, cloud_meta, full);
 
     // Download to a same-volume temp directory first.
@@ -1038,7 +1039,7 @@ fn execute_download(
     }
     backup.commit()?;
 
-    let new_cache = Cache::from_meta(cloud_meta, unit, env.remote.clone());
+    let new_cache = Cache::from_meta_for(cloud_meta, unit, env.remote.clone(), &env.spec);
     cache::save(&ctx.root, &env.spec, unit, &new_cache)?;
     rep.info(format!("已更新缓存到 v{}", cloud_meta.version));
     Ok(Outcome::ok(action, Some(cloud_meta.version), "拉取成功").with_conflict(conflict_path))
@@ -1197,6 +1198,12 @@ fn run_status_offline(
     let sav_present = unit::scan_sav(&ctx.root, unit)?.is_some();
     let sav_version = sav_cache.as_ref().map(|cache| cache.version);
 
+    let state_format = unit.state_format.as_ref().map(|format| format.as_json());
+    let cached_state_format = state_cache
+        .as_ref()
+        .and_then(|cache| cache.state_format.as_ref())
+        .map(|format| format.as_json());
+
     let data = serde_json::json!({
         "offline": true,
         "state": {
@@ -1204,6 +1211,9 @@ fn run_status_offline(
             "synced_at": state_cache.as_ref().map(|cache| cache.synced_at.clone()),
             "local_files": scan.files.len(),
             "dirty": local_dirty,
+            "syncable": unit.state_format.is_some(),
+            "state_format": state_format,
+            "cached_state_format": cached_state_format,
         },
         "sav": {
             "cached_version": sav_version,
@@ -1241,6 +1251,12 @@ fn run_push(
     if crate::layout::is_single_state() {
         return run_push_file(ctx, config, unit, Kind::State, options, rep);
     }
+    if unit.state_format.is_none() {
+        return Err(LinkError::new(
+            ErrorKind::CoreRequired,
+            "推送即时存档需要核心构建或调用方标识：请传 --core-build（共享）或 --caller（私有）；只同步电池存档可用 --only sav",
+        ));
+    }
     let env = UnitEnv::new(&ctx.root, unit, config)?;
     let unit_path = env.unit_path();
 
@@ -1274,6 +1290,29 @@ fn run_push(
         require_layout(client, rep)?;
     }
     let cache = load_cache(&ctx.root, &env.spec, unit, &env.remote, rep)?;
+
+    // Do not relabel a previous build's unchanged local state as this build's.
+    if !options.force {
+        let current_matches = cache
+            .as_ref()
+            .is_some_and(|cached| hash::digest_eq(&aggregate_local, &cached.aggregate_hash));
+        if !current_matches {
+            if let Some(old) =
+                other_state_cache_match(&ctx.root, unit, &env.spec, &env.remote, &aggregate_local)?
+            {
+                let detail = provenance_detail(
+                    &old,
+                    unit.state_format.as_ref().expect("state format checked"),
+                );
+                let info =
+                    build_conflict_info(cloud_meta.as_ref(), cache.as_ref(), &scan, &device_id);
+                return Ok(
+                    Outcome::conflict("push", ErrorKind::StateFormat, detail, None)
+                        .with_conflict_info(info),
+                );
+            }
+        }
+    }
 
     let decision = decide_push(
         cloud_meta.as_ref(),
@@ -1357,6 +1396,12 @@ fn run_pull(
     }
     let env = UnitEnv::new(&ctx.root, unit, config)?;
     let unit_path = env.unit_path();
+    if unit.state_format.is_none() {
+        return Err(LinkError::new(
+            ErrorKind::CoreRequired,
+            "拉取即时存档需要核心构建或调用方标识：请传 --core-build（共享）或 --caller（私有）；只同步电池存档可用 --only sav",
+        ));
+    }
 
     let _lock = UnitLock::acquire(&ctx.root)?;
 
@@ -1364,9 +1409,36 @@ fn run_pull(
     let client = storage.as_ref();
     rep.stage(Stage::Connect);
     let core = unit::state_core(unit);
-    let Some(cloud_meta) =
-        fetch_cloud_meta(client, rep, unit, &unit_path, &Kind::State, core.as_deref())?
-    else {
+    let mut cloud_meta =
+        fetch_cloud_meta(client, rep, unit, &unit_path, &Kind::State, core.as_deref())?;
+    let mut cloud_env: Option<UnitEnv> = None;
+    if cloud_meta.is_none() {
+        let legacy_spec = UnitSpec::state_legacy(unit, &ctx.root);
+        let legacy_segments = unit_segments(&legacy_spec, unit)?;
+        let legacy_path = as_refs(&legacy_segments);
+        if let Some(meta) = fetch_cloud_meta(
+            client,
+            rep,
+            unit,
+            &legacy_path,
+            &Kind::State,
+            legacy_spec.scope.core(),
+        )? {
+            require_layout(client, rep)?;
+            if !options.force {
+                return Ok(Outcome::conflict(
+                    "pull",
+                    ErrorKind::StateFormat,
+                    legacy_state_detail(),
+                    None,
+                ));
+            }
+            rep.warn("正在从旧版本路径导入即时存档（--force）");
+            cloud_env = Some(UnitEnv::for_spec(legacy_spec, unit, config)?);
+            cloud_meta = Some(meta);
+        }
+    }
+    let Some(cloud_meta) = cloud_meta else {
         rep.info("云端没有该单元的 meta.json");
         return Ok(Outcome::noop("pull", "云端无此游戏存档"));
     };
@@ -1413,6 +1485,7 @@ fn run_pull(
         &env,
         client,
         &cloud_meta,
+        cloud_env.as_ref(),
         &scan,
         &hashed,
         local_dirty,
@@ -1575,6 +1648,7 @@ fn run_pull_multi(
         &env,
         client,
         &cloud_meta,
+        None,
         &scan,
         &hashed,
         local_dirty,
@@ -1763,6 +1837,11 @@ struct UnitSnapshot {
     present: bool,
     aggregate: String,
     cloud: Option<Meta>,
+    /// Where the cloud meta came from when it is a legacy unversioned lane.
+    cloud_env: Option<UnitEnv>,
+    /// Cloud content is a pre-token state lane that must be imported/treated
+    /// explicitly, not auto-pulled.
+    legacy: bool,
     cache: Option<Cache>,
     decision: Decision,
 }
@@ -1833,10 +1912,80 @@ impl UnitSnapshot {
     }
 }
 
+/// One cache entry of the same game/remote written under a different state
+/// scope (an older core build). Used to stop a build switch from silently
+/// relabelling the previous build's local state as the new build's.
+fn other_state_cache_match(
+    root: &Path,
+    unit: &Unit,
+    spec: &UnitSpec,
+    remote: &RemoteRef,
+    aggregate: &str,
+) -> Result<Option<Cache>> {
+    let dir = cache::cache_dir(root);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(fs_error(format!("无法读取缓存目录 {}", dir.display()), err)),
+    };
+    let mut matches = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(cached) = serde_json::from_slice::<Cache>(&bytes) else {
+            continue;
+        };
+        if cached.kind != Kind::State || cached.unit.game != unit.game {
+            continue;
+        }
+        if cached.core.as_deref() == spec.scope.core() {
+            continue;
+        }
+        if !cached.unit.matches(unit) || !cached.remote_matches(remote) {
+            continue;
+        }
+        if !hash::digest_eq(&cached.aggregate_hash, aggregate) {
+            continue;
+        }
+        matches.push(cached);
+    }
+    matches.sort_by(|left, right| right.synced_at.cmp(&left.synced_at));
+    Ok(matches.into_iter().next())
+}
+
+fn provenance_detail(old: &Cache, current: &crate::state_format::StateFormat) -> String {
+    let old_desc = match &old.state_format {
+        Some(format) => format.describe(),
+        None => match &old.core {
+            Some(core) => format!("{core}（旧格式，无构建标识）"),
+            None => "旧构建（无标识）".to_string(),
+        },
+    };
+    format!(
+        "本机即时存档上次由 {old_desc} 同步，当前是 {}；不会自动写入当前身份的云端 lane。请先在游戏内重新保存一次，或用 --resolve state=upload 迁移（会先备份）",
+        current.describe()
+    )
+}
+
+/// User-facing explanation for a legacy (pre core-build-token) state lane.
+fn legacy_state_detail() -> String {
+    "云端只有旧版本路径的即时存档（没有核心构建信息）；请选择方向：\
+     --resolve state=download 导入旧存档（先备份），\
+     --resolve state=upload 把本机存档写入当前构建的云端 lane，\
+     或 --only sav 只同步电池存档"
+        .to_string()
+}
+
 /// Read one unit's local snapshot, cloud meta and cache, then decide.
 ///
 /// Any error here (unreadable file, corrupt meta, wrong kind) aborts the whole
-/// sync before a single byte is transferred.
+/// sync before a single byte is transferred (`core-required` is the one
+/// per-unit error the orchestrator turns into a result instead).
 #[allow(clippy::too_many_arguments)]
 fn prepare_unit(
     ctx: &Ctx,
@@ -1846,6 +1995,7 @@ fn prepare_unit(
     client: &dyn Storage,
     layout_done: &mut bool,
     recover: bool,
+    enforce_identity: bool,
     rep: &mut Reporter,
 ) -> Result<UnitSnapshot> {
     let spec = UnitSpec::for_kind(kind.clone(), unit, &ctx.root);
@@ -1912,10 +2062,50 @@ fn prepare_unit(
         }
     };
 
-    let cloud = fetch_cloud_meta(client, rep, unit, &unit_path, &kind, spec.scope.core())?;
+    let mut cloud = fetch_cloud_meta(client, rep, unit, &unit_path, &kind, spec.scope.core())?;
+    // Save states written before core build tokens lived at the unversioned
+    // scope (`state/<core>/`). Never mix them into the versioned lane
+    // silently: report them as a `state-format` conflict so the user can
+    // import or adopt explicitly.
+    let mut cloud_env: Option<UnitEnv> = None;
+    let mut legacy = false;
+    if kind == Kind::State
+        && unit.state_format.is_some()
+        && cloud.is_none()
+        && !crate::layout::is_single_state()
+    {
+        let legacy_spec = UnitSpec::state_legacy(unit, &ctx.root);
+        let legacy_segments = unit_segments(&legacy_spec, unit)?;
+        let legacy_path = as_refs(&legacy_segments);
+        if let Some(meta) = fetch_cloud_meta(
+            client,
+            rep,
+            unit,
+            &legacy_path,
+            &kind,
+            legacy_spec.scope.core(),
+        )? {
+            legacy = true;
+            cloud_env = Some(UnitEnv::for_spec(legacy_spec, unit, config)?);
+            cloud = Some(meta);
+        }
+    }
     if cloud.is_some() && !*layout_done {
         require_layout(client, rep)?;
         *layout_done = true;
+    }
+
+    // A state transfer without any caller identity is refused. The
+    // battery save is independent and never reaches this check.
+    if kind == Kind::State
+        && enforce_identity
+        && unit.state_format.is_none()
+        && (present || cloud.is_some())
+    {
+        return Err(LinkError::new(
+            ErrorKind::CoreRequired,
+            "同步即时存档需要核心构建或调用方标识：请传 --core-build（共享）或 --caller（私有）；只同步电池存档可用 --only sav",
+        ));
     }
 
     // A single-file unit's cloud name depends on the layout marker; the
@@ -1959,7 +2149,59 @@ fn prepare_unit(
     // "deleted local save" conflict. A same-name cache whose local file is gone
     // stays a conflict (matrix row 4: never silently restore a deletion).
     let cache = cache.filter(|cache| cache.unit.game == unit.game);
-    let decision = decide_unit(present, &aggregate, cloud.as_ref(), cache.as_ref());
+
+    // After a legacy import, the cache already describes the current lane and
+    // matches the local files. Do not ask the same legacy question again: the
+    // next sync creates the versioned lane with a normal push.
+    if legacy && present {
+        if let Some(cached) = &cache {
+            let same_content = hash::digest_eq(&cached.aggregate_hash, &aggregate);
+            let same_scope = cached.core.as_deref() == spec.scope.core();
+            let same_format = match (cached.state_format.as_ref(), unit.state_format.as_ref()) {
+                (Some(left), Some(right)) => left.compatible_with(right),
+                (None, None) => true,
+                _ => false,
+            };
+            if same_content && same_scope && same_format {
+                legacy = false;
+                cloud = None;
+                cloud_env = None;
+            }
+        }
+    }
+
+    // A build switch on one card keeps the same local state directory. If the
+    // local bytes still match a cache of another build, they are that build's
+    // state: never relabel them as the current build automatically.
+    let provenance = if kind == Kind::State && unit.state_format.is_some() && present && !legacy {
+        let current_matches = cache
+            .as_ref()
+            .is_some_and(|cached| hash::digest_eq(&aggregate, &cached.aggregate_hash));
+        if current_matches {
+            None
+        } else {
+            other_state_cache_match(&ctx.root, unit, &spec, &remote, &aggregate)?
+        }
+    } else {
+        None
+    };
+
+    let decision = if legacy {
+        Decision::Conflict {
+            kind: ErrorKind::StateFormat,
+            detail: legacy_state_detail(),
+        }
+    } else if let Some(old) = &provenance {
+        Decision::Conflict {
+            kind: ErrorKind::StateFormat,
+            detail: provenance_detail(
+                old,
+                unit.state_format.as_ref().expect("state format checked"),
+            ),
+        }
+    } else {
+        decide_unit(present, &aggregate, cloud.as_ref(), cache.as_ref())
+    };
 
     let (state, file) = match (&cloud_name, spec.transfer) {
         (Some(name), _) => (
@@ -1989,6 +2231,8 @@ fn prepare_unit(
         present,
         aggregate,
         cloud,
+        cloud_env,
+        legacy,
         cache,
         decision,
     })
@@ -2070,21 +2314,31 @@ fn execute_unit(
 
     let env = snap.state.as_ref().expect("state env");
     match direction {
-        Direction::Upload => execute_upload(
-            ctx,
-            config,
-            unit,
-            env,
-            client,
-            snap.scan.as_ref().expect("state scan"),
-            &snap.hashed,
-            device_id,
-            snap.cloud.as_ref(),
-            forced,
-            full,
-            "sync",
-            rep,
-        ),
+        Direction::Upload => {
+            // A legacy cloud copy lives at a different scope; uploading the
+            // local state creates the versioned lane, so the legacy meta must
+            // not be used for planning or backup.
+            let cloud = if snap.legacy {
+                None
+            } else {
+                snap.cloud.as_ref()
+            };
+            execute_upload(
+                ctx,
+                config,
+                unit,
+                env,
+                client,
+                snap.scan.as_ref().expect("state scan"),
+                &snap.hashed,
+                device_id,
+                cloud,
+                forced,
+                full,
+                "sync",
+                rep,
+            )
+        }
         Direction::Download => {
             let cloud = snap.cloud.as_ref().ok_or_else(|| {
                 LinkError::new(
@@ -2098,6 +2352,7 @@ fn execute_unit(
                 env,
                 client,
                 cloud,
+                snap.cloud_env.as_ref(),
                 snap.scan.as_ref().expect("state scan"),
                 &snap.hashed,
                 snap.local_dirty(),
@@ -2256,8 +2511,9 @@ fn run_sync_all(
     let device_id = config::device_id(&ctx.root, config);
     let mut layout_done = false;
     let mut snapshots = Vec::new();
+    let mut early: Vec<UnitResult> = Vec::new();
     for kind in &enabled {
-        let snapshot = prepare_unit(
+        match prepare_unit(
             ctx,
             config,
             unit,
@@ -2265,9 +2521,16 @@ fn run_sync_all(
             client,
             &mut layout_done,
             true,
+            true,
             rep,
-        )?;
-        snapshots.push(snapshot);
+        ) {
+            Ok(snapshot) => snapshots.push(snapshot),
+            Err(err) if err.kind() == ErrorKind::CoreRequired => {
+                rep.warn(err.detail());
+                early.push(UnitResult::error(kind.clone(), &err));
+            }
+            Err(err) => return Err(err),
+        }
     }
 
     for snapshot in &snapshots {
@@ -2286,7 +2549,7 @@ fn run_sync_all(
         }
     }
 
-    let mut results: Vec<UnitResult> = Vec::new();
+    let mut results: Vec<UnitResult> = early;
     for snapshot in &mut snapshots {
         let kind = snapshot.kind.clone();
         let decision = snapshot.decision.clone();
@@ -2472,6 +2735,8 @@ fn run_status(ctx: &Ctx, config: &Config, unit: &Unit, rep: &mut Reporter) -> Re
     let mut layout_done = false;
     let mut units = Vec::new();
     let mut state_dirty = false;
+    let mut state_legacy = false;
+    let mut cloud_state_format = None;
     for kind in Kind::all() {
         let snap = prepare_unit(
             ctx,
@@ -2480,6 +2745,7 @@ fn run_status(ctx: &Ctx, config: &Config, unit: &Unit, rep: &mut Reporter) -> Re
             kind.clone(),
             client,
             &mut layout_done,
+            false,
             false,
             rep,
         )?;
@@ -2490,6 +2756,11 @@ fn run_status(ctx: &Ctx, config: &Config, unit: &Unit, rep: &mut Reporter) -> Re
         };
         if kind == Kind::State {
             state_dirty = snap.local_dirty();
+            state_legacy = snap.legacy;
+            cloud_state_format = snap
+                .cloud
+                .as_ref()
+                .and_then(|meta| meta.state_format.clone());
         }
         let (cloud, local) = unit_sides(&snap, result, None, version, &device_id);
         units.push(UnitOutcome {
@@ -2529,7 +2800,22 @@ fn run_status(ctx: &Ctx, config: &Config, unit: &Unit, rep: &mut Reporter) -> Re
     } else {
         Outcome::noop("status", detail)
     };
-    Ok(outcome.with_units(units))
+    let state_format = unit.state_format.as_ref().map(|format| format.as_json());
+    let cloud_state_format_json = cloud_state_format.as_ref().map(|format| format.as_json());
+    let compatible = match (&unit.state_format, &cloud_state_format) {
+        (Some(local), Some(cloud)) => local.compatible_with(cloud),
+        _ => false,
+    };
+    let data = serde_json::json!({
+        "state": {
+            "syncable": unit.state_format.is_some(),
+            "legacy_cloud": state_legacy,
+            "compatible": compatible,
+            "state_format": state_format,
+            "cloud_state_format": cloud_state_format_json,
+        },
+    });
+    Ok(outcome.with_units(units).with_data(data))
 }
 
 // ---------------------------------------------------------------------------
@@ -2637,6 +2923,12 @@ fn run_push_file(
     options: PushOptions,
     rep: &mut Reporter,
 ) -> Result<Outcome> {
+    if kind == Kind::State && unit.state_format.is_none() {
+        return Err(LinkError::new(
+            ErrorKind::CoreRequired,
+            "推送即时存档需要核心构建或调用方标识：请传 --core-build（共享）或 --caller（私有）；只同步电池存档可用 --only sav",
+        ));
+    }
     let _lock = UnitLock::acquire(&ctx.root)?;
 
     // Locate the single local file before any network round: no local file
@@ -2700,6 +2992,32 @@ fn run_push_file(
         require_layout(client, rep)?;
     }
     let cache = load_cache(&ctx.root, &env.spec, unit, &env.remote, rep)?;
+
+    if kind == Kind::State && !options.force {
+        let current_matches = cache
+            .as_ref()
+            .is_some_and(|cached| hash::digest_eq(&aggregate_local, &cached.aggregate_hash));
+        if !current_matches {
+            if let Some(old) =
+                other_state_cache_match(&ctx.root, unit, &env.spec, &env.remote, &aggregate_local)?
+            {
+                let detail = provenance_detail(
+                    &old,
+                    unit.state_format.as_ref().expect("state format checked"),
+                );
+                let info = build_sav_conflict_info(
+                    cloud_meta.as_ref(),
+                    cache.as_ref(),
+                    Some(&local_path),
+                    &device_id,
+                );
+                return Ok(
+                    Outcome::conflict("push", ErrorKind::StateFormat, detail, None)
+                        .with_conflict_info(info),
+                );
+            }
+        }
+    }
 
     let decision = decide_push(
         cloud_meta.as_ref(),
@@ -2801,6 +3119,12 @@ fn run_pull_file(
     options: PullOptions,
     rep: &mut Reporter,
 ) -> Result<Outcome> {
+    if kind == Kind::State && unit.state_format.is_none() {
+        return Err(LinkError::new(
+            ErrorKind::CoreRequired,
+            "拉取即时存档需要核心构建或调用方标识：请传 --core-build（共享）或 --caller（私有）；只同步电池存档可用 --only sav",
+        ));
+    }
     let _lock = UnitLock::acquire(&ctx.root)?;
 
     let storage = crate::storage::open(config, rep)?;

@@ -75,7 +75,17 @@ fn first_push_uploads_files_meta_and_cache() {
     assert_eq!(ring.count, 2);
     assert_eq!(ring.max, 10);
     assert_eq!(meta.kind, linksave::unit::Kind::State);
-    assert_eq!(meta.core.as_deref(), Some("mgba"));
+    assert_eq!(
+        meta.core.as_deref(),
+        linksave::unit::state_core(&unit).as_deref()
+    );
+    assert_eq!(
+        meta.state_format
+            .as_ref()
+            .expect("state meta carries the writer token")
+            .core,
+        "mgba"
+    );
     assert!(meta.aggregate_hash.starts_with("sha256:"));
     assert_eq!(meta.files.len(), 4);
     assert!(meta.previous_version.is_none());
@@ -810,7 +820,7 @@ fn first_push_writes_the_layout_marker_before_the_unit() {
         .expect("layout PUT missing");
     let first_unit_put = requests
         .iter()
-        .position(|record| record.method == "PUT" && record.path.contains("/state/mgba/"))
+        .position(|record| record.method == "PUT" && record.path.contains("/state/"))
         .expect("unit upload missing");
     assert!(layout_put < first_unit_put, "layout must be written first");
 }

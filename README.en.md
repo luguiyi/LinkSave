@@ -50,6 +50,8 @@ cargo build --release --features tls-rustls
 
 For a linkSlot card, add `--profile linkslot --data-dir linkSlot` to the commands above. A profile whose `units.state.scope = "core"` also requires `--emulator`.
 
+Save states are kept in per-identity cloud lanes: pass `--core-build <build-token>` for shared mode (same build syncs directly); without it the CLI uses a private lane per `<profile>` (devices of the same frontend share it by default); use `--caller <ID>` to split or name it explicitly. Battery saves are unaffected; use `--only sav` to sync only the battery save. See [docs/PROTOCOL.md](docs/PROTOCOL.md).
+
 ## Units and identity
 
 A sync unit is identified by:
@@ -57,6 +59,8 @@ A sync unit is identified by:
 ```text
 platform + (emulator|scope) + game + full-file SHA-256 of the ROM
 ```
+
+Save states additionally carry a core-build/caller lane in the cloud path (`--core-build` or a private caller). It only selects the cloud lane; local paths and battery saves are unchanged.
 
 - The ROM is passed with `--rom`. If omitted, LinkSave looks for a unique ROM whose stem matches `--game` under `<root>/<games-root>/<platform>/`.
 - If the frontend already has the identity, `--rom-sha256 <64 hex chars>` skips hashing the whole file.
@@ -94,6 +98,8 @@ Common options:
 | `--rom-sha256 <hex>` | Supply the ROM identity directly |
 | `--log-file` / `--log-level` | Diagnostic log path and level |
 | `--scope <label>` | Slot name when `units.state.scope = "label"` |
+| `--core-build <TOKEN>` | Shared save-state mode: core build/version compatibility token |
+| `--caller <ID>` | Private save-state mode; defaults to `<profile>`; reuse it to share, override it to split |
 
 Run `linksave --help` for the full list.
 
@@ -166,10 +172,11 @@ Select it with `linksave sync --storage http ...`; without `--storage`, the
 `active` entry is used. See [server/README.en.md](server/README.en.md).
 
 The server also ships a built-in web console: open `http://127.0.0.1:8788/` to
-inspect games/unit versions, download saves and delete whole games. The page
-assets are embedded into the binary at build time and queries use a
-runtime-generated pure-Go SQLite index. For fnOS (Feiniu) NAS deployments,
-`server/build/fnos/` builds a `.fpk` containing both x86 and arm binaries.
+inspect games/unit versions, preview thumbnails, download saves, and delete one
+save unit or a whole game. The page assets are embedded into the binary at build
+time and queries use a runtime-generated pure-Go SQLite index. For fnOS (Feiniu)
+NAS deployments, `server/build/fnos/` builds a `.fpk` containing both x86 and
+arm binaries.
 
 - The password may come from `LINKSAVE_WEBDAV_PASSWORD` (legacy: `LINKSLOT_WEBDAV_PASSWORD`) or `config set --password-stdin`.
 - Every deployment sharing one cloud root must use the same `app`; when different frontends share a cloud, their `platforms[].cloud` values and game names must also agree.

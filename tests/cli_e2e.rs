@@ -148,8 +148,7 @@ fn cli_push_game_name_with_spaces_and_chinese() {
         .expect("resume.state upload missing");
     let hash = unit.rom_sha256.clone().unwrap();
     assert!(
-        put.raw_path
-            .contains(&format!("/GBA/{hash}/state/mgba/resume.state")),
+        put.raw_path.contains(&format!("/GBA/{hash}/state/")),
         "raw path: {}",
         put.raw_path
     );
@@ -456,7 +455,13 @@ fn cli_push_names_the_cloud_unit_by_rom_sha256() {
     let game_dir = harness.remote_game_dir(&unit);
     let remote_dir = harness.remote_unit_dir(&unit);
     assert!(game_dir.ends_with(&digest), "game dir: {game_dir}");
-    assert_eq!(remote_dir, format!("{game_dir}/state/mgba"));
+    assert_eq!(
+        remote_dir,
+        format!(
+            "{game_dir}/state/{}",
+            linksave::unit::state_core(&unit).expect("versioned state scope")
+        )
+    );
     assert!(!remote_dir.contains(GAME), "remote dir: {remote_dir}");
     assert!(harness
         .dav
@@ -666,6 +671,8 @@ fn cli_explicit_rom_option_is_hashed_and_overrides_discovery() {
     std::fs::write(&rom, OTHER_ROM).unwrap();
     let digest = hash::sha256_hex(OTHER_ROM);
     let unit = Unit::new("GBA", "mgba", game)
+        .unwrap()
+        .with_state_format("test-build")
         .unwrap()
         .with_rom_sha256(&digest)
         .unwrap();

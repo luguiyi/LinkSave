@@ -701,7 +701,7 @@ fn sync_resolve_upload_backs_up_cloud_then_overwrites() {
     // Hash-identified units are per-segment encoded plain ASCII in the URL.
     let hash = unit.rom_sha256.clone().unwrap();
     assert!(
-        conflict.contains(&format!("/GBA/{hash}/state/mgba/.conflict.")),
+        conflict.contains(&format!("/GBA/{hash}/state/")),
         "backup URL should point below the hash unit dir: {conflict}"
     );
     assert!(
@@ -880,6 +880,8 @@ fn cli_sync_first_push_and_noop_roundtrip() {
         "GBA",
         "--emulator",
         "mgba",
+        "--core-build",
+        "test-build",
         "--game",
         GAME,
     ]);
@@ -901,6 +903,8 @@ fn cli_sync_first_push_and_noop_roundtrip() {
         "GBA",
         "--emulator",
         "mgba",
+        "--core-build",
+        "test-build",
         "--game",
         GAME,
     ]);
@@ -928,6 +932,8 @@ fn cli_sync_conflict_exits_2_and_resolve_upload_works() {
         "GBA",
         "--emulator",
         "mgba",
+        "--core-build",
+        "test-build",
         "--game",
         GAME,
     ]);
@@ -948,6 +954,8 @@ fn cli_sync_conflict_exits_2_and_resolve_upload_works() {
         "GBA",
         "--emulator",
         "mgba",
+        "--core-build",
+        "test-build",
         "--game",
         GAME,
         "--resolve",
