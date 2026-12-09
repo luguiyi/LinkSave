@@ -49,6 +49,7 @@ Endpoints:
 | POST | `/v1/web/sav?platform=&sha=` | upload/replace a battery save (raw `.sav`) |
 | POST | `/v1/web/state?platform=&sha=&scope=&template=` | upload/replace a save state (`.state` or ring zip) |
 | GET | `/v1/web/trash` | list trash entries |
+| GET | `/v1/web/trash/download?name=` | download a trash entry as a zip |
 | DELETE | `/v1/web/trash?name=` | permanently purge a trash entry (requires `X-LinkSave-Web: 1`) |
 | DELETE | `/v1/web/unit?platform=&sha=&unit=&scope=` | move one save unit to trash (requires `X-LinkSave-Web: 1`) |
 | DELETE | `/v1/web/game?platform=&sha=` | move one whole game to trash (requires `X-LinkSave-Web: 1`) |
@@ -65,7 +66,7 @@ Open `http://127.0.0.1:8788/` (or the actual `-listen` address):
 
 - **Overview**: game/unit/file counts, storage usage, platform breakdown, recent updates and server information.
 - **Saves**: filter by platform, search by game name or SHA; inspect each game's `state`/`sav`/extra units with versions, devices, timestamps and file lists; preview thumbnails when present; download individual files; upload/replace battery saves and save states; add a missing `sav` or a state from an existing state-lane template; delete one save unit or a whole game after typing its name to confirm. Deletes move to the trash.
-- **Trash**: web deletes move to the backend's hidden `.linksave-trash/` directory, which LinkSave ignores; entries can be permanently purged there.
+- **Trash**: web deletes move to the backend's hidden `.linksave-trash/` directory, which LinkSave ignores; entries can be downloaded or permanently purged there.
 - **Files**: read-only browse of the local backend tree with per-file downloads; when WebDAV backends are configured this page still shows the local `-root`.
 - **About**: server version, storage root, authentication state and API list.
 

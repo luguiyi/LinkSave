@@ -107,6 +107,7 @@ LinkSave 用它作为 `probe()`。
 | POST | `/v1/web/sav?platform=GBA&sha=...` | 上传/替换电池存档（原始 `.sav`） |
 | POST | `/v1/web/state?platform=GBA&sha=...&scope=...` | 上传/替换即时存档（单文件 `.state` 或环状 zip） |
 | GET | `/v1/web/trash` | 回收站列表 |
+| GET | `/v1/web/trash/download?name=...` | 把回收站条目打包为 zip 下载 |
 | DELETE | `/v1/web/trash?name=...` | 永久删除回收站条目 |
 | DELETE | `/v1/web/unit?platform=GBA&sha=...&unit=state&scope=...` | 删除指定单元到回收站 |
 | DELETE | `/v1/web/game?platform=GBA&sha=...` | 删除整游戏到回收站 |

@@ -38,6 +38,7 @@
 | POST | `/v1/web/sav?platform=&sha=` | 上传/替换电池存档（原始 `.sav`） |
 | POST | `/v1/web/state?platform=&sha=&scope=&template=` | 上传/替换即时存档（`.state` 或环状 zip） |
 | GET | `/v1/web/trash` | 回收站列表 |
+| GET | `/v1/web/trash/download?name=` | 把回收站条目打包为 zip 下载 |
 | DELETE | `/v1/web/trash?name=` | 永久删除回收站条目（需 `X-LinkSave-Web: 1`） |
 | DELETE | `/v1/web/unit?platform=&sha=&unit=&scope=` | 删除指定存档单元到回收站（需 `X-LinkSave-Web: 1`） |
 | DELETE | `/v1/web/game?platform=&sha=` | 删除整游戏到回收站（需 `X-LinkSave-Web: 1`） |
@@ -52,7 +53,7 @@ Web 管理页接口可用 `backend=<id>` 选择后端；不传时使用第一个
 
 - **概览**：游戏/单元/文件数量、占用空间、平台分布、最近更新、服务信息。
 - **存档库**：按平台筛选、按游戏名/SHA 搜索；查看每个游戏的 `state`/`sav`/附加单元版本、设备、更新时间与文件列表；有缩略图时直接预览；下载单个文件；上传/替换电池存档和即时存档；在已有游戏下补 `sav`，或从已有 state lane 模板补即时存档；删除指定存档单元或整游戏（需输入游戏名确认，删除会进入回收站）。
-- **回收站**：网页删除的单元/整游戏先移到后端根目录的 `.linksave-trash/`，不参与 LinkSave 同步；可在此永久删除。
+- **回收站**：网页删除的单元/整游戏先移到后端根目录的 `.linksave-trash/`，不参与 LinkSave 同步；可在此下载或永久删除。
 - **文件**：只读浏览本地后端的目录树，逐层进入并下载文件；配置 WebDAV 后端时该页仍只显示本地 `-root`。
 - **关于**：服务端版本、存储根、认证状态和 API 列表。
 

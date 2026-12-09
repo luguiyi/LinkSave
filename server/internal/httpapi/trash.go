@@ -1,9 +1,13 @@
 package httpapi
 
 import (
+	"archive/zip"
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"mime"
 	"net/http"
 	"path"
 	"strings"
@@ -53,6 +57,100 @@ func (s *Server) moveToTrash(backend *webBackendState, rel string) (string, *sto
 		_, _ = backend.cfg.Backend.Put(path.Join(base, "trash.json"), record)
 	}
 	return destination, nil
+}
+
+func validTrashName(id string) bool {
+	return id != "" && id != "." && id != ".." &&
+		!strings.ContainsAny(id, `/\`) && !strings.ContainsAny(id, "\x00\r\n")
+}
+
+type trashDownloadFile struct {
+	name string
+	data []byte
+}
+
+func (s *Server) handleWebTrashDownload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		methodNotAllowed(w, "GET, HEAD")
+		return
+	}
+	backend, ok := s.selectWebBackend(w, r)
+	if !ok {
+		return
+	}
+	id := strings.TrimSpace(r.URL.Query().Get("name"))
+	if !validTrashName(id) {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid trash entry")
+		return
+	}
+	rootPath := path.Join(trashRoot, id)
+	files := make([]trashDownloadFile, 0, 8)
+	var total int64
+	const maxDownload = 256 << 20
+	var walk func(string) *storage.Error
+	walk = func(rel string) *storage.Error {
+		entries, err := backend.cfg.Backend.List(rel)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			child := path.Join(rel, entry.Name)
+			if entry.IsDir {
+				if walkErr := walk(child); walkErr != nil {
+					return walkErr
+				}
+				continue
+			}
+			data, getErr := backend.cfg.Backend.Get(child)
+			if getErr != nil {
+				return getErr
+			}
+			if int64(len(data)) > maxDownload-total {
+				return &storage.Error{Status: 413, Code: "body_too_large", Message: "trash entry is too large to download"}
+			}
+			total += int64(len(data))
+			name := strings.TrimPrefix(strings.TrimPrefix(child, rootPath), "/")
+			if name == "" || strings.Contains(name, "..") {
+				continue
+			}
+			files = append(files, trashDownloadFile{name: name, data: data})
+		}
+		return nil
+	}
+	if err := walk(rootPath); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	var buffer bytes.Buffer
+	zipWriter := zip.NewWriter(&buffer)
+	for _, file := range files {
+		entry, err := zipWriter.Create(file.name)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "io", err.Error())
+			return
+		}
+		if _, err := entry.Write(file.data); err != nil {
+			writeError(w, http.StatusInternalServerError, "io", err.Error())
+			return
+		}
+	}
+	if err := zipWriter.Close(); err != nil {
+		writeError(w, http.StatusInternalServerError, "io", err.Error())
+		return
+	}
+	filename := fmt.Sprintf("linksave-trash-%s.zip", id)
+	disposition := mime.FormatMediaType("attachment", map[string]string{"filename": filename})
+	if disposition == "" {
+		disposition = "attachment"
+	}
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", disposition)
+	w.Header().Set("Content-Length", fmt.Sprintf("%d", buffer.Len()))
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(buffer.Bytes())
+	}
 }
 
 func (s *Server) handleWebTrash(w http.ResponseWriter, r *http.Request) {
@@ -120,7 +218,7 @@ func (s *Server) handleWebTrashDelete(w http.ResponseWriter, r *http.Request, ba
 		return
 	}
 	id := strings.TrimSpace(r.URL.Query().Get("name"))
-	if id == "" || id == "." || id == ".." || strings.ContainsAny(id, `/\`) || strings.ContainsAny(id, "\x00\r\n") {
+	if !validTrashName(id) {
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid trash entry")
 		return
 	}

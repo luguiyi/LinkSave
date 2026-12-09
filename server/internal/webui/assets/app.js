@@ -18,6 +18,7 @@
     sav: '/v1/web/sav',
     state: '/v1/web/state',
     trash: '/v1/web/trash',
+    trashDownload: '/v1/web/trash/download',
     unit: '/v1/web/unit',
     download: '/v1/web/download',
     preview: '/v1/web/preview',
@@ -140,6 +141,11 @@
       method: 'GET',
       path: '/v1/web/trash',
       desc: '列出当前后端的回收站条目。'
+    },
+    {
+      method: 'GET',
+      path: '/v1/web/trash/download?name=…',
+      desc: '把回收站条目打包成 zip 下载。'
     },
     {
       method: 'DELETE',
@@ -470,6 +476,10 @@
 
   function previewHref(path) {
     return `${API.preview}?${new URLSearchParams(backendQuery({ path })).toString()}`;
+  }
+
+  function trashDownloadHref(name) {
+    return `${API.trashDownload}?${new URLSearchParams(backendQuery({ name })).toString()}`;
   }
 
   function formatMetaValue(value) {
@@ -2049,15 +2059,22 @@
             text: deletedAt ? `删除于 ${formatDateTime(deletedAt)}` : '删除时间未知'
           })
         ),
-        readOnly
-          ? h('span', { class: 'badge badge-neutral', text: '只读' })
-          : h('button', {
-            class: 'btn btn-danger btn-sm',
-            type: 'button',
-            'data-action': 'purge-trash',
-            'data-name': entry.id,
-            text: '永久删除'
-          })
+        h('div', { class: 'trash-item-actions' },
+          h('a', {
+            class: 'btn btn-sm',
+            href: trashDownloadHref(entry.id),
+            text: '下载'
+          }),
+          readOnly
+            ? h('span', { class: 'badge badge-neutral', text: '只读' })
+            : h('button', {
+              class: 'btn btn-danger btn-sm',
+              type: 'button',
+              'data-action': 'purge-trash',
+              'data-name': entry.id,
+              text: '永久删除'
+            })
+        )
       );
     });
     return fragment(
@@ -2295,6 +2312,18 @@
     );
   }
 
+  function stateUploadSupported(unit) {
+    const files = asArray(unit && unit.files);
+    if (!files.length) {
+      return false;
+    }
+    return files.every((file) => {
+      const name = file && typeof file.name === 'string' ? file.name : '';
+      return name === 'resume.state'
+        || /^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}\.(state|png)$/.test(name);
+    });
+  }
+
   function previewFile(unit) {
     const files = asArray(unit && unit.files).filter((file) => {
       return file && typeof file.name === 'string' && /\.(png|jpe?g|webp|gif)$/i.test(file.name);
@@ -2395,7 +2424,8 @@
           text: '删除此存档'
         })
         : null);
-    const uploadButton = (rawUnit === 'sav' || rawUnit === 'state') && !backendReadOnly()
+    const uploadButton = (rawUnit === 'sav' || (rawUnit === 'state' && stateUploadSupported(data)))
+      && !backendReadOnly()
       ? h('button', {
         class: 'btn btn-sm',
         type: 'button',
@@ -2851,7 +2881,8 @@
         return;
       }
       gameUnits(item).forEach((unit) => {
-        if (unit && unit.unit === 'state' && typeof unit.path === 'string' && unit.path !== '') {
+        if (unit && unit.unit === 'state' && typeof unit.path === 'string' && unit.path !== ''
+          && stateUploadSupported(unit)) {
           templates.push({ game: item, unit });
         }
       });

@@ -121,6 +121,7 @@ JSON. The indexes are derived and rebuild automatically.
 | POST | `/v1/web/sav?platform=GBA&sha=...` | upload/replace a battery save (raw `.sav`) |
 | POST | `/v1/web/state?platform=GBA&sha=...&scope=...` | upload/replace a state (`.state` or ring zip) |
 | GET | `/v1/web/trash` | list trash entries |
+| GET | `/v1/web/trash/download?name=...` | download a trash entry as a zip |
 | DELETE | `/v1/web/trash?name=...` | permanently purge a trash entry |
 | DELETE | `/v1/web/unit?platform=GBA&sha=...&unit=state&scope=...` | move a unit to trash |
 | DELETE | `/v1/web/game?platform=GBA&sha=...` | move a whole game to trash |

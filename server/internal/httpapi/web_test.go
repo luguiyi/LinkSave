@@ -814,6 +814,28 @@ func TestWebTrashListAndPurge(t *testing.T) {
 	}
 	name := entry["id"].(string)
 
+	// The trash entry can be downloaded as a zip before purging.
+	resp = request(t, http.MethodGet,
+		server.URL+"/v1/web/trash/download?name="+url.QueryEscape(name), nil, "", "")
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("trash download status=%d", resp.StatusCode)
+	}
+	zipReader, err := zip.NewReader(bytes.NewReader(body), int64(len(body)))
+	if err != nil {
+		t.Fatalf("trash zip: %v", err)
+	}
+	found := false
+	for _, file := range zipReader.File {
+		if strings.HasSuffix(file.Name, "/sav/合金弹头.sav") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("trash zip does not contain the sav: %+v", zipReader.File)
+	}
+
 	// Purging requires the CSRF header.
 	resp = request(t, http.MethodDelete, server.URL+"/v1/web/trash?name="+url.QueryEscape(name), nil, "", "")
 	resp.Body.Close()

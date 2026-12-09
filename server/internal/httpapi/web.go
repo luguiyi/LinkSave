@@ -35,6 +35,7 @@ func (s *Server) registerWebRoutes() {
 	s.mux.HandleFunc("/v1/web/sav", s.auth(s.handleWebSavUpload))
 	s.mux.HandleFunc("/v1/web/state", s.auth(s.handleWebStateUpload))
 	s.mux.HandleFunc("/v1/web/trash", s.auth(s.handleWebTrash))
+	s.mux.HandleFunc("/v1/web/trash/download", s.auth(s.handleWebTrashDownload))
 	s.mux.HandleFunc("/v1/web/unit", s.auth(s.handleWebUnit))
 	s.mux.HandleFunc("/v1/web/download", s.auth(s.handleWebDownload))
 	s.mux.HandleFunc("/v1/web/preview", s.auth(s.handleWebPreview))
