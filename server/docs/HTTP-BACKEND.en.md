@@ -48,7 +48,7 @@ only suitable for a loopback development server. LinkSave sends the configured
 Returns `200` and:
 
 ```json
-{"ok":true,"service":"linksave-server","api":1,"version":"0.3.0"}
+{"ok":true,"service":"linksave-server","api":1,"version":"0.3.1"}
 ```
 
 Used as the LinkSave `probe()`.

@@ -176,7 +176,7 @@ linksave sync --storage http ...
 
 ## 版本
 
-服务端二进制有独立的 `Version`（`internal/httpapi.Version`，当前 `0.3.0`）和发布节奏。它**不会**修改 LinkSave CLI 的 `schema` / `protocol`，也不会修改 V2 云端 `layout` 或 `meta.json` schema。
+服务端二进制有独立的 `Version`（`internal/httpapi.Version`，当前 `0.3.1`）和发布节奏。它**不会**修改 LinkSave CLI 的 `schema` / `protocol`，也不会修改 V2 云端 `layout` 或 `meta.json` schema。
 
 ## 文档
 

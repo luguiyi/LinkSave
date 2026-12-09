@@ -19,7 +19,7 @@ import (
 // Version is the server's own version; it is independent of LinkSave's CLI
 // protocol and cloud layout versions. Release builds override it with
 // -ldflags "-X .../internal/httpapi.Version=<version>".
-var Version = "0.3.0"
+var Version = "0.3.1"
 
 // Config is the immutable HTTP server configuration.
 type Config struct {
