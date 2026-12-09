@@ -2,11 +2,11 @@
 
 [中文](README.md) | [English](README.en.md)
 
-`linksave-server` 是 LinkSave 的**可选 HTTP 后端**。它是一个自包含的 Go 对象服务，只负责文件级对象 I/O；V2 云端布局、版本仲裁、缓存和冲突处理仍然由 LinkSave 客户端负责。
+`linksave-server` 是 LinkSave 的**可选 HTTP 后端**。它主要是一个自包含的 Go 对象服务，负责文件级对象 I/O；V2 云端布局、版本仲裁、缓存和冲突处理仍由 LinkSave 客户端负责。
 
-它还内置一个 **Web 管理页**（`http://host:port/`），用于浏览、下载和删除云端存档。HTML/CSS/JS 在编译期用 `//go:embed` 嵌入二进制，查询走运行时生成的纯 Go SQLite 索引；部署时仍只有一个可执行文件，不需要附带静态资源目录。
+它还内置一个 **Web 管理页**（`http://host:port/`），用于浏览、下载、上传/替换和删除云端存档；配置 `-backends backends.json` 后还可以作为 WebDAV 管理客户端管理多个 WebDAV 云端。HTML/CSS/JS 在编译期用 `//go:embed` 嵌入二进制，查询走运行时生成的纯 Go SQLite 索引；部署时仍只有一个可执行文件，不需要附带静态资源目录。
 
-它不是 WebDAV 服务端，也不会替代现有 WebDAV 部署。LinkSave 的默认后端仍然是 `kind = "webdav"`，HTTP 是显式可选项。
+它不是 WebDAV 服务端，也不会替代现有 WebDAV 部署。LinkSave 的默认后端仍然是 `kind = "webdav"`，HTTP 是显式可选项；Web 管理页的 WebDAV 支持是只读/管理客户端，不改变客户端的同步路径。
 
 ## API
 

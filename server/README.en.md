@@ -7,12 +7,16 @@ self-contained Go object server; LinkSave remains responsible for the V2 cloud
 layout, version arbitration, caching and conflict handling.
 
 It also ships a built-in **web console** (`http://host:port/`) for browsing,
-downloading and deleting cloud saves. HTML/CSS/JS are embedded into the binary
-with `//go:embed`, and queries use a runtime-generated pure-Go SQLite index, so
+downloading, uploading/replacing and deleting cloud saves. With
+`-backends backends.json` it can also act as a WebDAV management client for
+multiple WebDAV clouds. HTML/CSS/JS are embedded into the binary with
+`//go:embed`, and queries use a runtime-generated pure-Go SQLite index, so
 deployment is still a single executable with no runtime asset directory.
 
 It is **not** a WebDAV server and it does not replace a WebDAV provider for
-existing deployments. The default LinkSave backend remains `kind = "webdav"`.
+existing deployments. The default LinkSave backend remains `kind = "webdav"`;
+the console's WebDAV support is a management client and does not change the
+client sync path.
 
 ## API
 
