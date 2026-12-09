@@ -1,0 +1,214 @@
+# LinkSave
+
+[中文](README.md) | [English](README.en.md)
+
+[![CI](https://github.com/luguiyi/LinkSave/actions/workflows/ci.yml/badge.svg)](https://github.com/luguiyi/LinkSave/actions/workflows/ci.yml)
+
+LinkSave is a **frontend-agnostic WebDAV save-sync CLI**. It keeps a game's save files in sync, in both directions, between a local directory and a WebDAV remote, with version arbitration. When local and remote have both changed, the conflict is handed back to the caller instead of being guessed.
+
+The project started as the cloud-save CLI inside linkSlot, but it is no longer tied to that frontend. Platforms, cores, save layouts, local roots, and cloud naming are all described by a **profile**. The default is the neutral `generic` profile and the `linksave` private namespace; a linkSlot card simply selects `linkslot` explicitly.
+
+- Quick start: [docs/QUICKSTART.md](docs/QUICKSTART.md)
+- Machine interface: [docs/PROTOCOL.md](docs/PROTOCOL.md)
+- Configuration: [docs/CONFIG.md](docs/CONFIG.md)
+- Downloads: <https://github.com/luguiyi/LinkSave/releases>
+
+> The linked protocol, configuration, and quick-start documents are currently written in Chinese.
+
+## Design
+
+- **Profile-driven**: `platforms`, `cores`, `roots`, and `units` come from a profile. Built-in `generic` and `linkslot` profiles are available, and a `linksave/profile/1` JSON file can be loaded too.
+- **Dynamic units**: beyond `state` and `sav`, a profile may declare arbitrary extra units. Single-file units sync as one file; directory units collect files matching `files.match`.
+- **Neutral defaults**: `generic` profile, `<root>/linksave` private directory, cloud `app = "linksave"`, and UA `linksave/<version>`. A linkSlot deployment opts back into the legacy layout explicitly.
+- **Replaceable storage**: the sync engine talks to the remote through a `Storage` trait. WebDAV is implemented today; S3/HTTP are left for a future release.
+- **Safe transfers**: three-way version arbitration, temp files plus atomic replacement, journaling, pre-overwrite backups, recovery from interrupted pulls, and a per-unit lock.
+- **Machine interface**: `--json` emits NDJSON (event stream plus one final `result`), so a frontend never has to parse human-readable text.
+
+## Quick start
+
+```bash
+cargo build --release --features tls-rustls
+./target/release/linksave version --json
+
+# Generate a config template (defaults to <root>/linksave/Config/config.toml)
+./target/release/linksave config init --root /path/to/sd
+
+# Point it at a WebDAV target
+./target/release/linksave config set \
+  --url https://dav.example.com/dav \
+  --remote-root /linksave \
+  --user alice --root /path/to/sd
+
+# Show the resolved unit and local/remote paths
+./target/release/linksave resolve \
+  --platform GBA --game "Metal Slug" --rom /path/to/run.gba --json
+
+# Bidirectional sync
+./target/release/linksave sync \
+  --platform GBA --game "Metal Slug" --rom /path/to/run.gba --json
+```
+
+For a linkSlot card, add `--profile linkslot --data-dir linkSlot` to the commands above. A profile whose `units.state.scope = "core"` also requires `--emulator`.
+
+## Units and identity
+
+A sync unit is identified by:
+
+```text
+platform + (emulator|scope) + game + full-file SHA-256 of the ROM
+```
+
+- The ROM is passed with `--rom`. If omitted, LinkSave looks for a unique ROM whose stem matches `--game` under `<root>/<games-root>/<platform>/`.
+- If the frontend already has the identity, `--rom-sha256 <64 hex chars>` skips hashing the whole file.
+- `state`: emulator state. The default `generic` profile uses a single `<game>.state`; `linkslot` uses a directory ring filtered by `files.match`.
+- `sav`: battery save, a single file.
+- Extra units: for example `cheats`/`notes`. They may be a single file or a directory filtered by `files.match`; the cloud path is `<platform>/<sha>/<unit>[/<scope>]`.
+
+## Commands
+
+| Command | Purpose |
+|---|---|
+| `linksave version [--json]` | Version, protocol number, and `features` capability list |
+| `linksave resolve … [--json]` | Resolve identity, local paths, and remote paths; no network, no writes |
+| `linksave status … [--offline] [--json]` | Read-only local/remote comparison; `--offline` reads only the cache |
+| `linksave sync … [--json]` | Smart bidirectional sync; exit code 2 on conflict |
+| `linksave push` / `pull … [--json]` | One direction; `state` by default, `--only <unit>` selects a unit |
+| `linksave config init\|show\|set …` | Create, inspect, or edit configuration |
+| `linksave profile show\|validate …` | Show the active profile or validate a profile file |
+| `linksave cache query [--json]` | Read the local sync cache (library view) |
+| `linksave migrate [--dry-run] [--json]` | Migrate cloud layout 1 → 2 |
+| `linksave remote batch` | NDJSON remote I/O for extensions; includes `caps` |
+
+Common options:
+
+| Option | Purpose |
+|---|---|
+| `--profile <name\|file>` | Select a profile; defaults to `generic`, also `LINKSAVE_PROFILE` |
+| `--data-dir <dir>` | Private data directory; defaults to `<root>/linksave` |
+| `--only <unit>` | Restrict `sync`/`push`/`pull` to one unit |
+| `--resolve [unit=]upload\|download` | Force a direction for all units or one unit |
+| `--expect state=N,sav=N` | Validate remote versions before committing |
+| `--full` | Ignore deltas and transfer the whole unit |
+| `--force` | Force `push`/`pull` after backing up the overwritten side |
+| `--rom-sha256 <hex>` | Supply the ROM identity directly |
+| `--log-file` / `--log-level` | Diagnostic log path and level |
+| `--scope <label>` | Slot name when `units.state.scope = "label"` |
+
+Run `linksave --help` for the full list.
+
+## Examples
+
+```bash
+# linkSlot card: use the linkslot profile and the legacy private directory
+linksave resolve --profile linkslot --data-dir linkSlot \
+  --platform GBA --emulator mgba --game "Metal Slug" --rom run.gba --json
+
+# Neutral profile: a state unit without a core dimension
+linksave sync --profile generic \
+  --platform XYZ --game Demo --rom demo.xyz --json
+
+# Sync only an extra unit and read NDJSON output
+linksave push --only notes --platform XYZ --game Demo --rom demo.xyz --json
+```
+
+`resolve --json` lists every unit declared by the active profile:
+
+```json
+{"schema":"linksave/v1","protocol":1,"event":"result","action":"resolve","ok":true,
+ "data":{"unit":{"platform":"GBA","emulator":"mgba","game":"Metal Slug","rom_sha256":"a06b…"},
+         "local":{"state_dir":"…/States/GBA/mgba/Metal Slug","sav_path":"…/Saves/GBA/Metal Slug.sav"},
+         "remote":{"game_dir":"GBA/a06b…","state_dir":"GBA/a06b…/state/mgba","sav_dir":"GBA/a06b…/sav"},
+         "units":[{"kind":"state","local":"…","remote":"…"},{"kind":"sav","local":"…","remote":"…"}]}}
+```
+
+On conflict the exit code is `2`, `result` is `conflict`, and `conflict_units` lists the conflicting units. **Without `--resolve`, LinkSave writes neither the local nor the remote side.**
+
+## Configuration
+
+`config init` generates the current template (`active` plus `[[storage]]`, while the legacy `[webdav]` section remains compatible):
+
+```toml
+active = "default"
+
+[[storage]]
+id = "default"
+name = "Default"
+kind = "webdav"
+app = "linksave"          # linkSlot deployments use "linkSlot"
+url = "https://dav.example.com/dav"
+remote_root = "/linksave"
+username = "user"
+password = ""
+
+[device]
+id = ""                   # empty: generated from the device model
+
+[sync]
+timeout_secs = 20
+retries = 2
+keep_remote = false
+```
+
+- The password may come from `LINKSAVE_WEBDAV_PASSWORD` (legacy: `LINKSLOT_WEBDAV_PASSWORD`) or `config set --password-stdin`.
+- Every deployment sharing one cloud root must use the same `app`; when different frontends share a cloud, their `platforms[].cloud` values and game names must also agree.
+- `config set` supports `--url`, `--user`, `--remote-root`, `--app`, `--ca-cert`, `--insecure`, `--active`, `--timeout-secs`, `--retries`, `--default-profile`, `--identity-user-agent`, and more. See [docs/CONFIG.md](docs/CONFIG.md) for every field.
+
+## JSON contract and exit codes
+
+- One JSON object per event line: `schema: "linksave/v1"`, `protocol: 1`.
+- The final line is `event: "result"` with `action`, `ok`, `result`, and `error`; optional fields include `data`, `conflict_units`, and `units`.
+- Exit codes: `0` success or no update, `1` network/WebDAV, `2` conflict, `3` configuration, `4` local file or verification failure.
+- Full contract: [docs/PROTOCOL.md](docs/PROTOCOL.md).
+
+## Build
+
+```bash
+# Default: HTTP only, no C toolchain required
+cargo build --release
+
+# Distribution build: enable HTTPS
+cargo build --release --features tls-rustls
+
+# Handheld (aarch64, glibc)
+cargo build --release --features tls-rustls \
+  --profile linkslot --target aarch64-unknown-linux-gnu
+```
+
+Offline cross-build (Docker image must contain an aarch64 GNU toolchain):
+
+```bash
+build/cross-aarch64.sh linkslot-brick-build:latest
+# Output: target-brick/aarch64-unknown-linux-gnu/linkslot/linksave
+```
+
+Optional features:
+
+| Feature | Purpose |
+|---|---|
+| `tls-rustls` | HTTPS via rustls + webpki-roots, with optional `ca_cert` |
+
+> A default build rejects `https://` URLs with exit code 3 instead of silently falling back.
+
+## Device deployment
+
+A FAT32 card has no executable bit, so launch the binary through `/bin/sh`:
+
+```text
+System/linkSlot/bin/linkslot_sync      ← linksave binary
+System/linkSlot/shell/linkslot.sh      ← launcher (exec /lib/ld-linux-aarch64.so.1 …)
+linksave/Config/config.toml            ← config (linkSlot cards use --data-dir linkSlot)
+```
+
+`linkslot.sh` only sets `SLOT_ROOT` and execs the binary. A linkSlot card also needs `--profile linkslot --data-dir linkSlot`. Hosts must pass each argument as a separate argv entry, never by concatenating shell strings.
+
+## Tests
+
+```bash
+cargo test
+```
+
+`tests/support/` contains an in-process mock WebDAV server covering push, pull, conflicts, interrupted-pull recovery, profiles/extra units, and the JSON contract. `tests/conformance.rs` pins the protocol numbers, layout version, and built-in profile shapes.
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).

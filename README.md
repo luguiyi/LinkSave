@@ -1,96 +1,178 @@
 # LinkSave
 
-WebDAV 存档同步 CLI。把一个游戏的一组存档文件在**本地目录**与**远端 WebDAV** 之间做带版本仲裁的双向同步；冲突时把决定权交回调用方。
+[中文](README.md) | [English](README.en.md)
 
-它从 linkSlot 的云存档 CLI 中拆分而来，只保留云存档相关能力。
+[![CI](https://github.com/luguiyi/LinkSave/actions/workflows/ci.yml/badge.svg)](https://github.com/luguiyi/LinkSave/actions/workflows/ci.yml)
+
+LinkSave 是一个**前端无关的 WebDAV 存档同步 CLI**。它把一组游戏存档在本地目录与 WebDAV 之间做带版本仲裁的双向同步，并把冲突决定权交回调用方。
+
+它最初从 linkSlot 的云存档能力中拆分而来，但现在不绑定任何前端：平台、核心、存档形态、本地目录和云端口径都由 **profile** 声明。默认使用中性的 `generic` profile 和 `linksave` 私有命名空间；linkSlot 卡只需显式选择 `linkslot` profile。
 
 - 快速接入：[docs/QUICKSTART.md](docs/QUICKSTART.md)
 - 机器接口：[docs/PROTOCOL.md](docs/PROTOCOL.md)
 - 配置说明：[docs/CONFIG.md](docs/CONFIG.md)
+- 下载：<https://github.com/luguiyi/LinkSave/releases>
+
+## 设计要点
+
+- **Profile 驱动**：`platforms`、`cores`、`roots`、`units` 由 profile 描述；内置 `generic` 与 `linkslot`，也可加载 `linksave/profile/1` JSON 文件。
+- **动态单元**：除 `state`、`sav` 外，profile 可声明任意附加 unit；单文件 unit 直接同步，目录型 unit 按 `files.match` 收集多文件。
+- **中性默认值**：默认 `generic` profile、`<root>/linksave` 私有目录、云端 `app = "linksave"`、UA `linksave/<version>`；linkSlot 部署显式保留旧布局。
+- **可替换存储**：同步引擎通过 `Storage` trait 访问远端；目前提供 WebDAV 适配器，S3/HTTP 留待后续版本。
+- **安全同步**：三方版本仲裁、临时文件 + 原子替换、journal、覆盖前备份、残留恢复、单元锁。
+- **机器接口**：`--json` 输出 NDJSON（事件流 + 一条 `result`），前端不需要解析人类可读文本。
+
+## 快速开始
 
 ```bash
-cargo build --release
+cargo build --release --features tls-rustls
 ./target/release/linksave version --json
+
+# 生成配置模板（默认写到 <root>/linksave/Config/config.toml）
+./target/release/linksave config init --root /path/to/sd
+
+# 写入 WebDAV 目标
+./target/release/linksave config set \
+  --url https://dav.example.com/dav \
+  --remote-root /linksave \
+  --user alice --root /path/to/sd
+
+# 查看解析出的单元与路径
+./target/release/linksave resolve \
+  --platform GBA --game "合金弹头" --rom /path/to/run.gba --json
+
+# 双向同步
+./target/release/linksave sync \
+  --platform GBA --game "合金弹头" --rom /path/to/run.gba --json
 ```
 
-## 能力
+linkSlot 卡在以上命令中加 `--profile linkslot --data-dir linkSlot`；`units.state.scope = "core"` 的 profile 还需要 `--emulator`。
 
-- 单元身份：`platform` + `emulator` + `game` + ROM 全文 SHA-256
-- 两个同步单元：`state`（即时存档，多文件）与 `sav`（电池存档，单文件）
-- 三方版本仲裁：本地 / 云端 / 上次同步缓存 → 推送、拉取、无操作或冲突
-- 传输一致性：临时文件 + 原子替换、journal、覆盖前备份、残留恢复、单元锁
-- 冲突呈现：云端/本地版本、设备、时间、文件数、备份路径
-- 机器接口：`--json`（NDJSON：事件流 + 一条结果）
+## 单元与身份
 
-不包含：mods（Lua 运行时）、成就同步、游戏时长合并。
+一个同步单元由以下信息确定：
+
+```text
+platform + (emulator|scope) + game + ROM 全文件 SHA-256
+```
+
+- ROM 由 `--rom` 指定；省略时在 `<root>/<games-root>/<platform>/` 下按 `--game` 自动查找唯一 ROM。
+- 前端若已有 identity，可用 `--rom-sha256 <64 位 hex>` 跳过全文哈希。
+- `state`：即时存档。默认 `generic` 为单文件 `<game>.state`；`linkslot` 为目录 + 时间戳环，按 `files.match` 收集。
+- `sav`：电池存档，单文件。
+- 附加 unit：例如 `cheats`/`notes`，可以是单文件，也可以是按 `files.match` 收集的目录，云端位于 `<platform>/<sha>/<unit>[/<scope>]`。
 
 ## 命令
 
 | 命令 | 说明 |
 |---|---|
-| `linksave version [--json]` | 版本与能力探测 |
-| `linksave resolve --platform … --emulator … --game … [--rom FILE] [--json]` | 解析单元身份（不联网、不写盘） |
-| `linksave status --platform … --emulator … --game … [--offline] [--json]` | 只读对比；`--offline` 只读缓存 |
-| `linksave sync … [--json]` | 智能双向同步 |
-| `linksave push` / `linksave pull … [--json]` | 单方向 |
+| `linksave version [--json]` | 版本、协议号与 `features` 能力列表 |
+| `linksave resolve … [--json]` | 解析单元身份、本地路径与云端路径；不联网、不写盘 |
+| `linksave status … [--offline] [--json]` | 只读对比本地/云端；`--offline` 只读缓存 |
+| `linksave sync … [--json]` | 智能双向同步；冲突时退出码 2 |
+| `linksave push` / `pull … [--json]` | 单方向；默认 `state`，可用 `--only <unit>` 指定单元 |
 | `linksave config init\|show\|set …` | 生成/查看/修改配置 |
-| `linksave cache query [--json]` | 本地缓存列表（库视图） |
+| `linksave profile show\|validate …` | 查看当前 profile 或校验 profile 文件 |
+| `linksave cache query [--json]` | 读取本地同步缓存（库视图） |
 | `linksave migrate [--dry-run] [--json]` | layout 1 → 2 云端迁移 |
-| `linksave remote batch` | 扩展用 NDJSON 远程读写 |
+| `linksave remote batch` | 扩展用 NDJSON 远程读写；新增 `caps` |
 
-高级参数：`--profile`（前端档案：平台/核心/本地存档形态；缺省 `generic`，linkSlot 卡用 `linkslot`）、`--models-file`（自定义机种/核心表）、`--layout`（本地目录布局）、`--data-dir`（私有数据目录，默认 `<root>/linksave`）、`--log-file` / `--log-level`（日志路径与级别）、`--user-agent`（WebDAV 身份）；对应的 `LINKSAVE_*` 环境变量见 [docs/PROTOCOL.md](docs/PROTOCOL.md) 与 [docs/CONFIG.md](docs/CONFIG.md)。
+常用参数：
+
+| 参数 | 作用 |
+|---|---|
+| `--profile <name\|file>` | 选择 profile；缺省 `generic`，也可用 `LINKSAVE_PROFILE` |
+| `--data-dir <dir>` | 私有数据目录；默认 `<root>/linksave` |
+| `--only <unit>` | `sync`/`push`/`pull` 只处理指定单元 |
+| `--resolve [unit=]upload\|download` | 冲突时强制方向，可覆盖全部或单个单元 |
+| `--expect state=N,sav=N` | 提交前校验云端版本 |
+| `--full` | 忽略差量，整单元重传/重下 |
+| `--force` | `push`/`pull` 强制覆盖（先备份） |
+| `--rom-sha256 <hex>` | 直接提供 ROM 身份 |
+| `--log-file` / `--log-level` | 诊断日志路径与级别 |
+| `--scope <label>` | `units.state.scope = "label"` 时的槽位名 |
 
 完整参数见 `linksave --help`。
 
-## 用法示例
-
-拿到单元身份与路径（linkSlot 卡需 `--profile linkslot`；不带 profile 时使用中性 `generic`）：
+## 示例
 
 ```bash
-linksave resolve --profile linkslot --platform GBA --emulator mgba --game "合金弹头" --rom run.gba --json
+# linkSlot 卡：显式使用 linkslot profile 与旧私有目录
+linksave resolve --profile linkslot --data-dir linkSlot \
+  --platform GBA --emulator mgba --game "合金弹头" --rom run.gba --json
+
+# 中性 profile：无核心的 state 单元
+linksave sync --profile generic \
+  --platform XYZ --game Demo --rom demo.xyz --json
+
+# 只同步附加 unit，并读取 NDJSON 结果
+linksave push --only notes --platform XYZ --game Demo --rom demo.xyz --json
 ```
+
+`resolve` 的 `--json` 结果会列出当前 profile 的全部单元：
 
 ```json
 {"schema":"linksave/v1","protocol":1,"event":"result","action":"resolve","ok":true,
  "data":{"unit":{"platform":"GBA","emulator":"mgba","game":"合金弹头","rom_sha256":"a06b…"},
          "local":{"state_dir":"…/States/GBA/mgba/合金弹头","sav_path":"…/Saves/GBA/合金弹头.sav"},
-         "remote":{"game_dir":"GBA/a06b…","state_dir":"GBA/a06b…/state/mgba","sav_dir":"GBA/a06b…/sav"}}}
-```
-
-同步并读取结果：
-
-```bash
-linksave sync --profile linkslot --platform GBA --emulator mgba --game "合金弹头" --json
-```
-
-```json
-{"schema":"linksave/v1","protocol":1,"event":"stage","stage":"net"}
-{"schema":"linksave/v1","protocol":1,"event":"direction","direction":"upload"}
-{"schema":"linksave/v1","protocol":1,"event":"result","action":"sync","ok":true,
- "result":"ok","error":"none","direction":"upload","version":8}
+         "remote":{"game_dir":"GBA/a06b…","state_dir":"GBA/a06b…/state/mgba","sav_dir":"GBA/a06b…/sav"},
+         "units":[{"kind":"state","local":"…","remote":"…"},{"kind":"sav","local":"…","remote":"…"}]}}
 ```
 
 冲突时退出码为 `2`，`result` 为 `conflict`，`conflict_units` 列出冲突单元；**未给 `--resolve` 时本地与云端都不会被写入一个字节**。
 
-```bash
-# 用户选择"覆盖云端"后
-linksave sync … --resolve upload --json
+## 配置
+
+`config init` 会生成当前模板（`active` + `[[storage]]`，同时兼容旧 `[webdav]` 段）：
+
+```toml
+active = "default"
+
+[[storage]]
+id = "default"
+name = "默认"
+kind = "webdav"
+app = "linksave"          # linkSlot 部署写 "linkSlot"
+url = "https://dav.example.com/dav"
+remote_root = "/linksave"
+username = "user"
+password = ""
+
+[device]
+id = ""                   # 留空则按设备型号自动生成
+
+[sync]
+timeout_secs = 20
+retries = 2
+keep_remote = false
 ```
+
+- 密码可来自 `LINKSAVE_WEBDAV_PASSWORD`（旧名 `LINKSLOT_WEBDAV_PASSWORD`）或 `config set --password-stdin`。
+- 同一云端的部署必须使用相同 `app`；不同前端共享云端时还要保持 `platforms[].cloud` 与游戏名一致。
+- `config set` 支持 `--url`、`--user`、`--remote-root`、`--app`、`--ca-cert`、`--insecure`、`--active`、`--timeout-secs`、`--retries`、`--default-profile`、`--identity-user-agent` 等；完整字段见 [docs/CONFIG.md](docs/CONFIG.md)。
+
+## JSON 契约与退出码
+
+- 每条事件一行 JSON：`schema: "linksave/v1"`、`protocol: 1`。
+- 最后一行是 `event: "result"`，包含 `action`、`ok`、`result`、`error`；可选 `data`、`conflict_units`、`units`。
+- 退出码：`0` 成功或无更新、`1` 网络/WebDAV、`2` 冲突、`3` 配置、`4` 本地文件或校验。
+- 契约细节见 [docs/PROTOCOL.md](docs/PROTOCOL.md)。
 
 ## 构建
 
 ```bash
-# 默认：HTTP only，无 C 工具链即可编译（Windows/macOS/Linux）
+# 默认：仅 HTTP，无 C 工具链要求
 cargo build --release
 
-# 发行版：必须启用 TLS
+# 发行版：启用 HTTPS
 cargo build --release --features tls-rustls
 
-# 掌机（aarch64, glibc）：
-cargo build --release --features tls-rustls --profile linkslot --target aarch64-unknown-linux-gnu
+# 掌机（aarch64, glibc）
+cargo build --release --features tls-rustls \
+  --profile linkslot --target aarch64-unknown-linux-gnu
 ```
 
-离线交叉编译（aarch64，本机 Docker，镜像里需带 aarch64 GNU 工具链）：
+离线交叉编译（Docker，镜像内需有 aarch64 GNU 工具链）：
 
 ```bash
 build/cross-aarch64.sh linkslot-brick-build:latest
@@ -101,46 +183,21 @@ build/cross-aarch64.sh linkslot-brick-build:latest
 
 | feature | 作用 |
 |---|---|
-| `tls-rustls` | HTTPS（rustls + webpki-roots，可选 `ca_cert`） |
+| `tls-rustls` | HTTPS（rustls + webpki-roots，支持可选 `ca_cert`） |
 
-
-> 默认构建遇到 `https://` 会明确报配置错误（退出码 3），不会静默降级。
+> 默认构建遇到 `https://` 会以退出码 3 明确拒绝，不会静默降级。
 
 ## 设备部署
 
-FAT32 卡没有可执行位，必须经 `/bin/sh` 启动。卡内结构：
+FAT32 卡没有可执行位，必须经 `/bin/sh` 启动：
 
-```
+```text
 System/linkSlot/bin/linkslot_sync      ← linksave 二进制
 System/linkSlot/shell/linkslot.sh      ← 启动包装（exec /lib/ld-linux-aarch64.so.1 …）
 linksave/Config/config.toml            ← 配置（linkSlot 卡用 --data-dir linkSlot）
 ```
 
-`linkslot.sh` 只做一件事：设置 `SLOT_ROOT` 并 exec 二进制；linkSlot 卡还需传 `--data-dir linkSlot`。宿主调用时把每个参数作为独立 argv 传入，不要拼 shell 字符串。
-
-## 配置
-
-`linksave/Config/config.toml`（`linksave config init` 生成；`--data-dir` 可换整个私有目录，完整字段、默认值、校验与 `storages.toml` 见 [docs/CONFIG.md](docs/CONFIG.md)）：
-
-```toml
-[webdav]
-url = "https://dav.example.com/dav"
-remote_root = "/linkSlot"
-username = "user"
-password = ""
-
-[device]
-id = ""          # 留空则按设备型号自动生成
-
-[sync]
-timeout_secs = 20
-retries = 2
-keep_remote = false
-```
-
-密码也可以用环境变量 `LINKSLOT_WEBDAV_PASSWORD` 提供，避免明文落卡。
-
-云端根必须属于同一 `app`（默认 `"linksave"`；linkSlot 部署显式写 `app = "linkSlot"`）。多人共用一台 WebDAV 服务器时，各自配置不同的 `remote_root`。
+`linkslot.sh` 只负责设置 `SLOT_ROOT` 并 exec 二进制；linkSlot 卡还需要传 `--profile linkslot --data-dir linkSlot`。宿主调用时把每个参数作为独立 argv 传入，不要拼接 shell 字符串。
 
 ## 测试
 
@@ -148,7 +205,7 @@ keep_remote = false
 cargo test
 ```
 
-`tests/support/` 里是一个进程内 mock WebDAV 服务器，覆盖推送、拉取、冲突、断电恢复、JSON 契约等场景。
+`tests/support/` 提供进程内 mock WebDAV 服务器，覆盖推送、拉取、冲突、断电恢复、profile/extra-unit、JSON 契约等场景；`tests/conformance.rs` 固定协议号、布局版本与内置 profile 形状。
 
 ## 许可
 
