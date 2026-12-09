@@ -65,6 +65,21 @@ impl Default for LocalLayout {
 
 thread_local! {
     static LAYOUT: RefCell<LocalLayout> = RefCell::new(LocalLayout::default());
+    static APP: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Default cloud `layout.json` app name (neutral build default).
+pub const DEFAULT_APP: &str = "linksave";
+
+/// Install (or clear) the cloud `app` name for this invocation.
+pub fn install_app(app: Option<String>) {
+    APP.with(|cell| *cell.borrow_mut() = app);
+}
+
+/// The cloud `app` name this invocation accepts and writes.
+pub fn app() -> String {
+    APP.with(|cell| cell.borrow().clone())
+        .unwrap_or_else(|| DEFAULT_APP.to_string())
 }
 
 /// Install a layout for the current thread.
@@ -154,7 +169,7 @@ impl LocalLayout {
     }
 }
 
-fn validate_root(root: &str) -> std::result::Result<(), String> {
+pub(crate) fn validate_root(root: &str) -> std::result::Result<(), String> {
     if root.trim().is_empty() {
         return Err("不能为空".to_string());
     }

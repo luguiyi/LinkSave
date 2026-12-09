@@ -1,8 +1,10 @@
 //! `config.toml` loading, validation, template generation and device identity.
 //!
-//! Location: `<root>/linkSlot/Config/config.toml`. The password is taken from
-//! `LINKSLOT_WEBDAV_PASSWORD` when the variable is set (even to an empty
-//! string), which keeps secrets off the FAT card when desired.
+//! Location: `<root>/linksave/Config/config.toml` by default, or
+//! `<data-dir>/Config/config.toml` after `--data-dir` (an explicit `--config`
+//! still wins). The password is taken from `LINKSLOT_WEBDAV_PASSWORD` when the
+//! variable is set (even to an empty string), which keeps secrets off the FAT
+//! card when desired.
 //!
 //! A missing config is a configuration error (exit 3) that points at
 //! `linksave config init`; the CLI never silently creates a config that could
@@ -15,19 +17,22 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{fs_error, LinkError, Result};
 use crate::hash;
+use crate::paths;
 use crate::store;
 use crate::webdav::Endpoint;
 
-pub const CONFIG_DIR_REL: &str = "linkSlot/Config";
-pub const CONFIG_REL: &str = "linkSlot/Config/config.toml";
 pub const STORAGES_FILE: &str = "storages.toml";
-pub const DEVICE_FILE_REL: &str = "linkSlot/Config/device.txt";
+/// Password environment override, legacy linkSlot name.
 pub const PASSWORD_ENV: &str = "LINKSLOT_WEBDAV_PASSWORD";
+/// Password environment override, neutral name (wins over [`PASSWORD_ENV`]).
+pub const PASSWORD_ENV_NEUTRAL: &str = "LINKSAVE_WEBDAV_PASSWORD";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WebDavConfig {
     pub url: String,
+    /// Cloud `layout.json` app name; empty = build default.
+    pub app: String,
     pub remote_root: String,
     pub username: String,
     pub password: String,
@@ -39,6 +44,7 @@ impl Default for WebDavConfig {
     fn default() -> Self {
         WebDavConfig {
             url: String::new(),
+            app: String::new(),
             remote_root: "/linkSlot".to_string(),
             username: String::new(),
             password: String::new(),
@@ -61,6 +67,8 @@ pub struct StorageConfig {
     pub id: String,
     pub name: String,
     pub kind: String,
+    /// Cloud `layout.json` app name; empty = build default.
+    pub app: String,
     pub url: String,
     pub remote_root: String,
     pub username: String,
@@ -73,6 +81,33 @@ pub struct StorageConfig {
 #[serde(default)]
 pub struct DeviceConfig {
     pub id: String,
+}
+
+/// `[profile]`: which frontend profile the CLI should use by default.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProfileConfig {
+    /// Built-in name (`linkslot`/`generic`) or a profile file path.
+    pub default: String,
+    /// Profile file path; wins over `default` when set.
+    pub path: String,
+}
+
+/// `[identity]`: optional User-Agent override.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IdentityConfig {
+    pub user_agent: String,
+}
+
+/// `[log]`: persistent log file/level (CLI flags and environment still win).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LogConfig {
+    /// Log file path; relative paths are resolved against `<data-dir>`.
+    pub file: String,
+    /// `error`/`warn`/`info`/`debug`; empty means "legacy default".
+    pub level: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -93,33 +128,62 @@ impl Default for SyncConfig {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
-pub struct WifiConfig {
-    pub manage: bool,
-    pub ssid: String,
-    pub psk: String,
-    pub timeout_secs: u64,
-}
-
-impl Default for WifiConfig {
-    fn default() -> Self {
-        WifiConfig {
-            manage: true,
-            ssid: String::new(),
-            psk: String::new(),
-            timeout_secs: 30,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ConfigFile {
     pub webdav: WebDavConfig,
+    /// Explicit sync methods in the main config (`[[storage]]`).
+    pub storage: Vec<StorageConfig>,
+    /// Id of the entry in `storage` to use; empty when only `[webdav]` exists.
+    pub active: String,
     pub device: DeviceConfig,
     pub sync: SyncConfig,
-    pub wifi: WifiConfig,
+    pub profile: ProfileConfig,
+    pub identity: IdentityConfig,
+    pub log: LogConfig,
+}
+
+/// Partial view used before the full config is loaded (reporters, the
+/// pre-parse profile lookup). Unknown keys are ignored and a broken file is
+/// treated as empty; the command that actually needs the config reports it.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct ConfigSections {
+    pub profile: ProfileConfig,
+    pub identity: IdentityConfig,
+    pub log: LogConfig,
+}
+
+impl ConfigSections {
+    /// Effective profile spec: `[profile] path` (resolved against the config
+    /// directory) wins over `[profile] default`.
+    pub fn profile_spec(&self, config_dir: &Path) -> Option<String> {
+        let path = self.profile.path.trim();
+        if !path.is_empty() {
+            let path = Path::new(path);
+            let resolved = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                config_dir.join(path)
+            };
+            return Some(resolved.to_string_lossy().into_owned());
+        }
+        let default = self.profile.default.trim();
+        (!default.is_empty()).then(|| default.to_string())
+    }
+}
+
+/// Read only the optional frontend sections (`[profile]`, `[identity]`,
+/// `[log]`) without validating the WebDAV part.
+pub fn read_sections(root: &Path, explicit: Option<&Path>) -> ConfigSections {
+    let path = match explicit {
+        Some(path) => path.to_path_buf(),
+        None => paths::config_file(root),
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return ConfigSections::default();
+    };
+    toml::from_str(&text).unwrap_or_default()
 }
 
 /// Loaded + validated configuration, remembering where it came from.
@@ -135,16 +199,40 @@ impl Config {
         &self.file.webdav
     }
 
+    /// Effective cloud `layout.json` app name (empty config = build default).
+    pub fn app(&self) -> String {
+        let app = self.file.webdav.app.trim();
+        if app.is_empty() {
+            crate::layout::DEFAULT_APP.to_string()
+        } else {
+            app.to_string()
+        }
+    }
+
     pub fn sync_cfg(&self) -> &SyncConfig {
         &self.file.sync
     }
 
-    pub fn wifi(&self) -> &WifiConfig {
-        &self.file.wifi
-    }
-
     pub fn device(&self) -> &DeviceConfig {
         &self.file.device
+    }
+
+    pub fn profile_cfg(&self) -> &ProfileConfig {
+        &self.file.profile
+    }
+
+    pub fn identity_cfg(&self) -> &IdentityConfig {
+        &self.file.identity
+    }
+
+    pub fn log_cfg(&self) -> &LogConfig {
+        &self.file.log
+    }
+
+    /// Configured User-Agent, if any (trimmed, empty = not set).
+    pub fn config_user_agent(&self) -> Option<String> {
+        let value = self.file.identity.user_agent.trim();
+        (!value.is_empty()).then(|| value.to_string())
     }
 
     pub fn endpoint(&self) -> &Endpoint {
@@ -162,22 +250,19 @@ impl Config {
         )
     }
 
-    /// Every configured sync method (`storages.toml`), not filtered or
-    /// validated: callers decide which `kind`s they handle.
+    /// Every configured sync method, not filtered or validated: callers decide
+    /// which `kind`s they handle.
     ///
     /// The active entry always reflects `self.file.webdav` (which already
-    /// includes the environment password override); the other entries keep the
-    /// sidecar values verbatim.  Without a usable sidecar this is a single
+    /// includes the environment password override); the other entries keep
+    /// their configured values. Without a storage list this is a single
     /// synthetic `default` entry built from the legacy `[webdav]` section.
     pub fn all_storages(&self) -> Vec<StorageConfig> {
-        let Some(storage) = self.read_storage_file() else {
-            return vec![self.default_storage()];
-        };
-        let active = storage.active.trim();
-        if active.is_empty() || !storage.storage.iter().any(|entry| entry.id == active) {
+        if self.file.storage.is_empty() {
             return vec![self.default_storage()];
         }
-        storage
+        let active = self.file.active.trim();
+        self.file
             .storage
             .iter()
             .map(|entry| {
@@ -196,35 +281,21 @@ impl Config {
             .collect()
     }
 
-    /// Id of the active sync method (`default` when no sidecar is present).
+    /// Id of the active sync method (`default` when no storage list is present).
     pub fn active_storage_id(&self) -> String {
-        if let Some(storage) = self.read_storage_file() {
-            let active = storage.active.trim();
-            if !active.is_empty() && storage.storage.iter().any(|entry| entry.id == active) {
-                return active.to_string();
-            }
+        if self.file.storage.is_empty() {
+            "default".to_string()
+        } else {
+            self.file.active.clone()
         }
-        "default".to_string()
     }
 
-    /// Where the optional named-profile sidecar lives (next to `config.toml`).
+    /// Where the legacy named-profile sidecar lives (next to `config.toml`).
     pub fn storages_path(&self) -> PathBuf {
         self.path
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join(STORAGES_FILE)
-    }
-
-    fn read_storage_file(&self) -> Option<StorageFile> {
-        let text = std::fs::read_to_string(self.storages_path()).ok()?;
-        if text.trim().is_empty() {
-            return None;
-        }
-        let storage: StorageFile = toml::from_str(&text).ok()?;
-        if storage.storage.is_empty() {
-            return None;
-        }
-        Some(storage)
     }
 
     fn default_storage(&self) -> StorageConfig {
@@ -233,6 +304,7 @@ impl Config {
             id: "default".to_string(),
             name: "默认".to_string(),
             kind: "webdav".to_string(),
+            app: webdav.app.clone(),
             url: webdav.url.clone(),
             remote_root: webdav.remote_root.clone(),
             username: webdav.username.clone(),
@@ -254,11 +326,11 @@ impl Config {
         out
     }
 
-    /// Load and validate `<root>/linkSlot/Config/config.toml` (or `explicit`).
+    /// Load and validate `<data-dir>/Config/config.toml` (or `explicit`).
     pub fn load(root: &Path, explicit: Option<&Path>) -> Result<Config> {
         let path = match explicit {
             Some(path) => path.to_path_buf(),
-            None => root.join(CONFIG_REL),
+            None => paths::config_file(root),
         };
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
@@ -282,6 +354,7 @@ impl Config {
             endpoint: Endpoint::parse("http://placeholder.invalid").expect("placeholder url"),
         };
         config.validate()?;
+        crate::identity::install_config_user_agent(config.config_user_agent());
         Ok(config)
     }
 
@@ -294,7 +367,7 @@ impl Config {
     pub fn load_for_mods(root: &Path, explicit: Option<&Path>) -> Result<Config> {
         let path = match explicit {
             Some(path) => path.to_path_buf(),
-            None => root.join(CONFIG_REL),
+            None => paths::config_file(root),
         };
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
@@ -316,6 +389,7 @@ impl Config {
             endpoint: Endpoint::parse("http://placeholder.invalid").expect("placeholder url"),
         };
         config.validate_for_mods()?;
+        crate::identity::install_config_user_agent(config.config_user_agent());
         Ok(config)
     }
 
@@ -338,7 +412,10 @@ impl Config {
             return Err(LinkError::config("配置错误：webdav.url 不能为空"));
         }
         self.apply_webdav_endpoint(&url)?;
-        self.validate_limits_and_ca()
+        self.validate_preferences()?;
+        self.validate_limits_and_ca()?;
+        crate::layout::install_app(Some(self.app()));
+        Ok(())
     }
 
     /// Lenient variant used by `mods run`: an empty/missing `[webdav]` is fine
@@ -348,7 +425,42 @@ impl Config {
         if !url.is_empty() {
             self.apply_webdav_endpoint(&url)?;
         }
+        self.validate_preferences()?;
         self.validate_limits_and_ca()
+    }
+
+    /// Validate the optional frontend sections; they never affect sync safety.
+    fn validate_preferences(&self) -> Result<()> {
+        let level = self.file.log.level.trim();
+        if !level.is_empty() && crate::output::LogLevel::parse(level).is_none() {
+            return Err(LinkError::config(
+                "配置错误：log.level 必须是 error/warn/info/debug",
+            ));
+        }
+        let file = self.file.log.file.trim();
+        if file.chars().any(char::is_control) {
+            return Err(LinkError::config("配置错误：log.file 含控制字符"));
+        }
+        let user_agent = self.file.identity.user_agent.trim();
+        if user_agent.chars().any(char::is_control) {
+            return Err(LinkError::config(
+                "配置错误：identity.user_agent 含控制字符",
+            ));
+        }
+        if !valid_layout_app(self.file.webdav.app.trim()) {
+            return Err(LinkError::config(
+                "配置错误：webdav.app 必须是 1–64 个非控制字符",
+            ));
+        }
+        for (label, value) in [
+            ("profile.default", self.file.profile.default.trim()),
+            ("profile.path", self.file.profile.path.trim()),
+        ] {
+            if value.chars().any(char::is_control) {
+                return Err(LinkError::config(format!("配置错误：{label} 含控制字符")));
+            }
+        }
+        Ok(())
     }
 
     fn apply_webdav_endpoint(&mut self, url: &str) -> Result<()> {
@@ -386,12 +498,6 @@ impl Config {
                 "配置错误：sync.retries 必须在 0..=5 之间",
             ));
         }
-        let wifi_timeout = self.file.wifi.timeout_secs;
-        if wifi_timeout == 0 || wifi_timeout > 300 {
-            return Err(LinkError::config(
-                "配置错误：wifi.timeout_secs 必须在 1..=300 之间",
-            ));
-        }
         let ca_cert = self.file.webdav.ca_cert.trim();
         if !ca_cert.is_empty() && !self.file.webdav.insecure {
             let path = Path::new(ca_cert);
@@ -415,70 +521,49 @@ impl Config {
     }
 }
 
-/// Apply the optional named-profile sidecar.  The sidecar is authoritative for
-/// the active WebDAV; an absent/empty sidecar keeps the legacy `[webdav]`.
+/// Resolve the named storage list.
+///
+/// `[[storage]]` in the main config wins over the legacy `storages.toml`
+/// sidecar (which is merged into `file.storage` so `all_storages` has a single
+/// source). An absent/empty list keeps the legacy `[webdav]` section.
 fn apply_storage_file(file: &mut ConfigFile, config_path: &Path) -> Result<()> {
-    let path = config_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(STORAGES_FILE);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => {
-            return Err(LinkError::config(format!(
-                "无法读取同步方式配置 {}：{err}",
-                path.display()
-            )));
+    let mut source = "config.toml 的 [[storage]]".to_string();
+    if file.storage.is_empty() {
+        let path = config_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(STORAGES_FILE);
+        match std::fs::read_to_string(&path) {
+            Ok(text) if !text.trim().is_empty() => {
+                let storage: StorageFile = toml::from_str(&text).map_err(|err| {
+                    LinkError::config(format!("同步方式配置 {} 解析失败：{err}", path.display()))
+                })?;
+                if !storage.storage.is_empty() {
+                    file.storage = storage.storage;
+                    file.active = storage.active;
+                    source = path.display().to_string();
+                }
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(LinkError::config(format!(
+                    "无法读取同步方式配置 {}：{err}",
+                    path.display()
+                )));
+            }
         }
-    };
-    if text.trim().is_empty() {
+    }
+    if file.storage.is_empty() {
         return Ok(());
     }
-    let storage: StorageFile = toml::from_str(&text).map_err(|err| {
-        LinkError::config(format!("同步方式配置 {} 解析失败：{err}", path.display()))
-    })?;
-    if storage.storage.is_empty() {
-        return Ok(());
-    }
-    let mut ids = std::collections::HashSet::new();
-    let mut names = std::collections::HashSet::new();
-    for entry in &storage.storage {
-        if !valid_storage_id(&entry.id) {
-            return Err(LinkError::config(format!(
-                "同步方式 id「{}」无效",
-                entry.id
-            )));
-        }
-        if !ids.insert(entry.id.as_str()) {
-            return Err(LinkError::config(format!(
-                "同步方式 id「{}」重复",
-                entry.id
-            )));
-        }
-        if entry.name.trim().is_empty() || entry.name.chars().count() > 64 {
-            return Err(LinkError::config(format!(
-                "同步方式「{}」名称必须为 1–64 个字符",
-                entry.id
-            )));
-        }
-        if !names.insert(entry.name.as_str()) {
-            return Err(LinkError::config(format!(
-                "同步方式名称「{}」重复",
-                entry.name
-            )));
-        }
-    }
-    let active = storage
+    validate_storage_entries(&file.storage, &source)?;
+    let active = file
         .storage
         .iter()
-        .find(|entry| entry.id == storage.active)
+        .find(|entry| entry.id == file.active)
         .ok_or_else(|| {
-            LinkError::config(format!(
-                "{} 的 active=\"{}\" 不存在",
-                path.display(),
-                storage.active
-            ))
+            LinkError::config(format!("{source} 的 active=\"{}\" 不存在", file.active))
         })?;
     if active.kind != "webdav" {
         return Err(LinkError::config(format!(
@@ -488,6 +573,7 @@ fn apply_storage_file(file: &mut ConfigFile, config_path: &Path) -> Result<()> {
     }
     file.webdav = WebDavConfig {
         url: active.url.clone(),
+        app: active.app.clone(),
         remote_root: if active.remote_root.trim().is_empty() {
             "/linkSlot".to_string()
         } else {
@@ -499,6 +585,49 @@ fn apply_storage_file(file: &mut ConfigFile, config_path: &Path) -> Result<()> {
         insecure: active.insecure,
     };
     Ok(())
+}
+
+fn validate_storage_entries(entries: &[StorageConfig], source: &str) -> Result<()> {
+    let mut ids = std::collections::HashSet::new();
+    let mut names = std::collections::HashSet::new();
+    for entry in entries {
+        if !valid_storage_id(&entry.id) {
+            return Err(LinkError::config(format!(
+                "{source} 里的同步方式 id「{}」无效",
+                entry.id
+            )));
+        }
+        if !ids.insert(entry.id.as_str()) {
+            return Err(LinkError::config(format!(
+                "{source} 里的同步方式 id「{}」重复",
+                entry.id
+            )));
+        }
+        if entry.name.trim().is_empty() || entry.name.chars().count() > 64 {
+            return Err(LinkError::config(format!(
+                "{source} 里的同步方式「{}」名称必须为 1–64 个字符",
+                entry.id
+            )));
+        }
+        if !names.insert(entry.name.as_str()) {
+            return Err(LinkError::config(format!(
+                "{source} 里的同步方式名称「{}」重复",
+                entry.name
+            )));
+        }
+        if !valid_layout_app(entry.app.trim()) {
+            return Err(LinkError::config(format!(
+                "{source} 里的同步方式「{}」的 app 必须是 1–64 个非控制字符",
+                entry.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Empty means "build default"; otherwise 1–64 printable characters.
+fn valid_layout_app(app: &str) -> bool {
+    app.is_empty() || (app.chars().count() <= 64 && !app.chars().any(char::is_control))
 }
 
 fn valid_storage_id(id: &str) -> bool {
@@ -515,11 +644,14 @@ fn valid_storage_id(id: &str) -> bool {
 
 /// Apply the password environment override. Exposed with an injected getter so
 /// tests do not have to touch process-global environment variables.
+///
+/// `LINKSAVE_WEBDAV_PASSWORD` wins; `LINKSLOT_WEBDAV_PASSWORD` is kept for the
+/// existing card shell scripts.
 pub fn apply_env_overrides<F>(file: &mut ConfigFile, get_env: F)
 where
     F: Fn(&str) -> Option<String>,
 {
-    if let Some(password) = get_env(PASSWORD_ENV) {
+    if let Some(password) = get_env(PASSWORD_ENV_NEUTRAL).or_else(|| get_env(PASSWORD_ENV)) {
         file.webdav.password = password;
     }
 }
@@ -532,9 +664,27 @@ pub struct ConfigPatch {
     pub username: Option<String>,
     pub password: Option<String>,
     pub remote_root: Option<String>,
+    /// Cloud `layout.json` app name.
+    pub app: Option<String>,
+    /// Private CA PEM path.
+    pub ca_cert: Option<String>,
+    /// Disable TLS certificate verification (debug only).
+    pub insecure: Option<bool>,
     pub active: Option<String>,
     pub timeout_secs: Option<u64>,
     pub retries: Option<u32>,
+    /// `[profile] default`.
+    pub profile_default: Option<String>,
+    /// `[profile] path`.
+    pub profile_path: Option<String>,
+    /// `[device] id`.
+    pub device_id: Option<String>,
+    /// `[identity] user_agent`.
+    pub identity_user_agent: Option<String>,
+    /// `[log] file`.
+    pub log_file: Option<String>,
+    /// `[log] level`.
+    pub log_level: Option<String>,
 }
 
 pub struct PatchReport {
@@ -548,9 +698,18 @@ impl ConfigPatch {
             && self.username.is_none()
             && self.password.is_none()
             && self.remote_root.is_none()
+            && self.app.is_none()
+            && self.ca_cert.is_none()
+            && self.insecure.is_none()
             && self.active.is_none()
             && self.timeout_secs.is_none()
             && self.retries.is_none()
+            && self.profile_default.is_none()
+            && self.profile_path.is_none()
+            && self.device_id.is_none()
+            && self.identity_user_agent.is_none()
+            && self.log_file.is_none()
+            && self.log_level.is_none()
     }
 
     /// Validate and apply the patch, leaving comments and unknown keys intact.
@@ -561,7 +720,7 @@ impl ConfigPatch {
     ) -> std::result::Result<PatchReport, LinkError> {
         let config_path = match explicit {
             Some(path) => path.to_path_buf(),
-            None => root.join(CONFIG_REL),
+            None => paths::config_file(root),
         };
         let text = std::fs::read_to_string(&config_path).map_err(|error| {
             LinkError::config(format!(
@@ -573,27 +732,94 @@ impl ConfigPatch {
         let mut edited = text.clone();
         let mut changed = Vec::new();
 
+        // `[[storage]]` in the main config owns the WebDAV fields; otherwise the
+        // legacy `[webdav]` section does (and `--active` edits the sidecar).
+        if let Some(active) = &self.active {
+            if active.trim().is_empty() {
+                return Err(LinkError::config("--active 不能为空"));
+            }
+        }
+        let in_config_storage = has_storage_table(&text);
+        let parsed: Option<ConfigFile> = if in_config_storage {
+            Some(toml::from_str(&text).map_err(|error| {
+                LinkError::config(format!(
+                    "配置文件 {} 解析失败：{error}",
+                    config_path.display()
+                ))
+            })?)
+        } else {
+            None
+        };
+        let storage_active = if let Some(parsed) = &parsed {
+            let requested = self.active.as_deref().map(str::trim);
+            let active = requested.unwrap_or(parsed.active.trim());
+            if active.is_empty() || !parsed.storage.iter().any(|entry| entry.id == active) {
+                return Err(LinkError::config(format!(
+                    "{} 的 [[storage]] active=\"{}\" 无效，无法修改同步方式",
+                    config_path.display(),
+                    active
+                )));
+            }
+            Some(active.to_string())
+        } else {
+            None
+        };
+        let active_storage = storage_active.as_deref();
+
         if let Some(url) = &self.url {
             let url = url.trim();
             if !url.is_empty() {
                 crate::webdav::Endpoint::parse(url)?;
             }
-            edited = set_toml_value(&edited, "webdav", "url", &toml_string(url));
+            edited = set_webdav_value(&edited, active_storage, "url", &toml_string(url))?;
             changed.push("url".to_string());
         }
         if let Some(username) = &self.username {
-            edited = set_toml_value(&edited, "webdav", "username", &toml_string(username.trim()));
+            edited = set_webdav_value(
+                &edited,
+                active_storage,
+                "username",
+                &toml_string(username.trim()),
+            )?;
             changed.push("username".to_string());
         }
         if let Some(password) = &self.password {
-            edited = set_toml_value(&edited, "webdav", "password", &toml_string(password));
+            edited = set_webdav_value(&edited, active_storage, "password", &toml_string(password))?;
             changed.push("password".to_string());
         }
         if let Some(remote_root) = &self.remote_root {
             let normalised = normalize_remote_root(remote_root)
                 .map_err(|detail| LinkError::config(format!("remote_root 无效：{detail}")))?;
-            edited = set_toml_value(&edited, "webdav", "remote_root", &toml_string(&normalised));
+            edited = set_webdav_value(
+                &edited,
+                active_storage,
+                "remote_root",
+                &toml_string(&normalised),
+            )?;
             changed.push("remote_root".to_string());
+        }
+        if let Some(app) = &self.app {
+            let app = app.trim();
+            if !valid_layout_app(app) {
+                return Err(LinkError::config("app 必须为空或 1–64 个非控制字符"));
+            }
+            edited = set_webdav_value(&edited, active_storage, "app", &toml_string(app))?;
+            changed.push("app".to_string());
+        }
+        if let Some(ca_cert) = &self.ca_cert {
+            let ca_cert = ca_cert.trim();
+            ensure_no_control(ca_cert, "ca_cert")?;
+            edited = set_webdav_value(&edited, active_storage, "ca_cert", &toml_string(ca_cert))?;
+            changed.push("ca_cert".to_string());
+        }
+        if let Some(insecure) = self.insecure {
+            edited = set_webdav_value(
+                &edited,
+                active_storage,
+                "insecure",
+                if insecure { "true" } else { "false" },
+            )?;
+            changed.push("insecure".to_string());
         }
         if let Some(timeout_secs) = self.timeout_secs {
             if !(1..=600).contains(&timeout_secs) {
@@ -609,25 +835,77 @@ impl ConfigPatch {
             edited = set_toml_value(&edited, "sync", "retries", &retries.to_string());
             changed.push("retries".to_string());
         }
+        if let Some(value) = &self.profile_default {
+            let value = value.trim();
+            ensure_no_control(value, "profile.default")?;
+            edited = set_toml_value(&edited, "profile", "default", &toml_string(value));
+            changed.push("profile.default".to_string());
+        }
+        if let Some(value) = &self.profile_path {
+            let value = value.trim();
+            ensure_no_control(value, "profile.path")?;
+            edited = set_toml_value(&edited, "profile", "path", &toml_string(value));
+            changed.push("profile.path".to_string());
+        }
+        if let Some(value) = &self.device_id {
+            let value = value.trim();
+            ensure_no_control(value, "device.id")?;
+            edited = set_toml_value(&edited, "device", "id", &toml_string(value));
+            changed.push("device.id".to_string());
+        }
+        if let Some(value) = &self.identity_user_agent {
+            let value = value.trim();
+            ensure_no_control(value, "identity.user_agent")?;
+            edited = set_toml_value(&edited, "identity", "user_agent", &toml_string(value));
+            changed.push("identity.user_agent".to_string());
+        }
+        if let Some(value) = &self.log_file {
+            let value = value.trim();
+            ensure_no_control(value, "log.file")?;
+            edited = set_toml_value(&edited, "log", "file", &toml_string(value));
+            changed.push("log.file".to_string());
+        }
+        if let Some(value) = &self.log_level {
+            let value = value.trim();
+            if !value.is_empty() && crate::output::LogLevel::parse(value).is_none() {
+                return Err(LinkError::config(
+                    "log.level 必须是 error/warn/info/debug 或空串",
+                ));
+            }
+            edited = set_toml_value(&edited, "log", "level", &toml_string(value));
+            changed.push("log.level".to_string());
+        }
         if let Some(active) = &self.active {
             let active = active.trim();
             if active.is_empty() {
                 return Err(LinkError::config("--active 不能为空"));
             }
-            let storages_path = config_path
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join(STORAGES_FILE);
-            let storages_text = std::fs::read_to_string(&storages_path).map_err(|error| {
-                LinkError::config(format!(
-                    "没有 {}，无法切换同步方式（{error}）",
-                    storages_path.display()
-                ))
-            })?;
-            let storages_edited =
-                set_top_level_value(&storages_text, "active", &toml_string(active));
-            crate::store::atomic_write(&storages_path, storages_edited.as_bytes())?;
-            changed.push("active".to_string());
+            if in_config_storage {
+                let parsed: ConfigFile = toml::from_str(&edited)
+                    .map_err(|error| LinkError::config(format!("配置文件解析失败：{error}")))?;
+                if !parsed.storage.iter().any(|entry| entry.id == active) {
+                    return Err(LinkError::config(format!(
+                        "配置里没有 id=\"{active}\" 的 [[storage]] 条目"
+                    )));
+                }
+                edited = set_top_level_value(&edited, "active", &toml_string(active));
+                changed.push("active".to_string());
+            } else {
+                let storages_path = config_path
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join(STORAGES_FILE);
+                let storages_text = std::fs::read_to_string(&storages_path).map_err(|error| {
+                    LinkError::config(format!(
+                        "没有 {}，无法切换同步方式（{error}）",
+                        storages_path.display()
+                    ))
+                })?;
+                let storages_edited =
+                    set_top_level_value(&storages_text, "active", &toml_string(active));
+                crate::store::atomic_write(&storages_path, storages_edited.as_bytes())?;
+                changed.push("active".to_string());
+            }
         }
 
         if !changed.is_empty() && edited != text {
@@ -642,6 +920,87 @@ impl ConfigPatch {
 
 fn toml_string(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// True when the config uses the new `[[storage]]` array-of-tables.
+fn has_storage_table(text: &str) -> bool {
+    text.lines().any(|line| line.trim() == "[[storage]]")
+}
+
+fn set_webdav_value(
+    text: &str,
+    active: Option<&str>,
+    key: &str,
+    rendered: &str,
+) -> std::result::Result<String, LinkError> {
+    match active {
+        Some(id) => set_storage_value(text, id, key, rendered).map_err(LinkError::config),
+        None => Ok(set_toml_value(text, "webdav", key, rendered)),
+    }
+}
+
+/// Replace (or insert) `key` inside the `[[storage]]` block whose `id` matches.
+fn set_storage_value(
+    text: &str,
+    id: &str,
+    key: &str,
+    rendered: &str,
+) -> std::result::Result<String, String> {
+    let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
+    let mut blocks = Vec::new();
+    let mut start = None;
+    for (index, line) in lines.iter().enumerate() {
+        if line.trim() == "[[storage]]" {
+            if let Some(previous) = start.replace(index) {
+                blocks.push((previous, index));
+            }
+        }
+    }
+    if let Some(previous) = start {
+        blocks.push((previous, lines.len()));
+    }
+    for (start, end) in blocks {
+        let id_index = (start + 1..end).find(|&index| {
+            let trimmed = lines[index].trim_start();
+            trimmed.split_once('=').is_some_and(|(name, value)| {
+                name.trim() == "id" && value.trim().trim_matches('"') == id
+            })
+        });
+        let Some(id_index) = id_index else {
+            continue;
+        };
+        for index in start + 1..end {
+            let trimmed = lines[index].trim_start();
+            let Some((name, _)) = trimmed.split_once('=') else {
+                continue;
+            };
+            if name.trim() != key {
+                continue;
+            }
+            let indent = lines[index][..lines[index].len() - trimmed.len()].to_string();
+            let ending = if lines[index].ends_with('\n') {
+                "\n"
+            } else {
+                ""
+            };
+            lines[index] = format!("{indent}{key} = {rendered}{ending}");
+            return Ok(lines.concat());
+        }
+        // Insert after the `id` line, keeping it on its own line.
+        if !lines[id_index].ends_with('\n') {
+            lines[id_index].push('\n');
+        }
+        lines.insert(id_index + 1, format!("{key} = {rendered}\n"));
+        return Ok(lines.concat());
+    }
+    Err(format!("配置里没有 id=\"{id}\" 的 [[storage]] 条目"))
+}
+
+fn ensure_no_control(value: &str, label: &str) -> std::result::Result<(), LinkError> {
+    if value.chars().any(char::is_control) {
+        return Err(LinkError::config(format!("{label} 不能包含控制字符")));
+    }
+    Ok(())
 }
 
 /// Replace `key` inside `[section]`, or add it there, preserving every other line.
@@ -760,7 +1119,7 @@ pub enum InitResult {
 }
 
 pub fn config_path(root: &Path) -> PathBuf {
-    root.join(CONFIG_REL)
+    paths::config_file(root)
 }
 
 /// Create the template config unless it already exists (unless `force`).
@@ -778,7 +1137,7 @@ pub fn init(root: &Path, force: bool) -> Result<InitResult> {
     if path.exists() && !force {
         return Ok(InitResult::Existing(path));
     }
-    let dir = root.join(CONFIG_DIR_REL);
+    let dir = paths::config_dir(root);
     std::fs::create_dir_all(&dir)
         .map_err(|err| fs_error(format!("无法创建目录 {}", dir.display()), err))?;
     store::atomic_write(&path, TEMPLATE.as_bytes())?;
@@ -804,7 +1163,7 @@ pub fn device_id_with(root: &Path, config: &Config, device: &DeviceInfo) -> Stri
     if !configured.is_empty() {
         return configured.to_string();
     }
-    let path = root.join(DEVICE_FILE_REL);
+    let path = paths::device_file(root);
     if let Ok(text) = std::fs::read_to_string(&path) {
         let text = text.trim();
         if valid_id(text, &prefix) {
@@ -842,7 +1201,7 @@ pub fn device_id_readonly(root: &Path, config: Option<&Config>) -> String {
             return configured.to_string();
         }
     }
-    let path = root.join(DEVICE_FILE_REL);
+    let path = paths::device_file(root);
     if let Ok(text) = std::fs::read_to_string(&path) {
         let text = text.trim();
         if valid_id(text, &prefix) {
@@ -889,17 +1248,26 @@ fn read_machine_id() -> Option<String> {
 /// The template written by `linksave config init` (same shape as the project book
 /// v0.5 §4.5). No password is ever pre-filled.
 pub const TEMPLATE: &str = r#"# LinkSave 配置文件（FAT32 上无法设置 600 权限；密码建议用环境变量
-# LINKSLOT_WEBDAV_PASSWORD 注入，本文件留空即可）。
+# LINKSAVE_WEBDAV_PASSWORD 注入（旧名 LINKSLOT_WEBDAV_PASSWORD 也可），本文件留空即可）。
 #
 # 首次使用：编辑本文件后运行 `linksave push|pull --platform ... --game ...`。
 
-[webdav]
+# 当前同步方式（对应下面 [[storage]] 的 id）
+active = "default"
+
+[[storage]]
+id = "default"
+name = "默认"
+kind = "webdav"
+# 云端 layout.json 的 app；同一云端的所有前端必须写同一个值。
+# linkSlot 部署请改成 "linkSlot"。
+app = "linksave"
 # WebDAV 端点：scheme + host + base path，不要包含 query/fragment。
 url = "https://nas.example.com/dav"
 # 云端根目录，拼在 url 之后；LinkSave 会逐段做百分号编码。
 remote_root = "/linkSlot"
 username = "rg34xx"
-# 建议留空，使用环境变量 LINKSLOT_WEBDAV_PASSWORD。
+# 建议留空，使用环境变量 LINKSAVE_WEBDAV_PASSWORD。
 password = ""
 # 自签证书/私有 CA 的 PEM 文件路径（可选；留空表示使用内置根证书）。
 ca_cert = ""
@@ -918,14 +1286,21 @@ retries = 2
 # false：push 成功后 best-effort 清理云端已不在新 meta 中的旧数据文件。
 keep_remote = false
 
-[wifi]
-# true：网络不可用时由 LinkSave 按需执行 wpa_supplicant + udhcpc；
-# false：只探测，由外部负责联网。
-manage = true
-ssid = ""
-psk = ""
-# 联网总超时（秒）。
-timeout_secs = 30
+[profile]
+# 留空 = 内置 linkslot（旧行为）；也可写 linkslot / generic / 一个 profile JSON 路径。
+default = ""
+# 指定默认 profile 文件时优先于 default。
+path = ""
+
+[identity]
+# 留空 = linksave/<版本>；前端可写入自己的 User-Agent。
+user_agent = ""
+
+[log]
+# 留空 = <data-dir>/Logs/linksave.log；相对路径按 <data-dir> 解析。
+file = ""
+# 留空 = 读 <data-dir>/Config/log_level.txt，再缺省 info。
+level = ""
 "#;
 
 #[cfg(test)]
@@ -955,6 +1330,28 @@ username = "u"
 password = "p"
 "#;
 
+    const MAIN_STORAGES: &str = r#"
+active = "work"
+
+[[storage]]
+id = "home"
+name = "家里"
+kind = "webdav"
+url = "http://home/dav"
+remote_root = "/home"
+username = "u1"
+password = "p1"
+
+[[storage]]
+id = "work"
+name = "公司"
+kind = "webdav"
+url = "http://work/dav"
+remote_root = "/work"
+username = "u2"
+password = "p2"
+"#;
+
     #[test]
     fn loads_minimal_config_and_normalizes_root() {
         let root = temp_root("min");
@@ -965,7 +1362,7 @@ password = "p"
         assert!(!cfg.endpoint().tls);
         assert_eq!(cfg.file.sync.timeout_secs, 20);
         assert_eq!(cfg.file.sync.retries, 2);
-        assert!(cfg.file.wifi.manage);
+        assert!(cfg.file.sync.retries <= 5);
         // http is a debug-only warning; https+insecure is a real warning
         assert!(cfg.warnings().iter().any(|w| w.contains("HTTPS")));
         let _ = std::fs::remove_dir_all(&root);
@@ -986,7 +1383,7 @@ password = "p"
         let cfg = Config::load_for_mods(&root, None).unwrap();
         assert!(cfg.webdav().url.is_empty());
         assert_eq!(cfg.sync_cfg().timeout_secs, 20);
-        assert!(cfg.wifi().manage);
+        assert!(cfg.file.sync.timeout_secs >= 1);
         let _ = std::fs::remove_dir_all(&root);
 
         let root = temp_root("mods-empty");
@@ -1031,11 +1428,29 @@ password = "p"
     }
 
     #[test]
+    fn layout_app_is_configurable_and_installed() {
+        let root = temp_root("layout-app");
+        write_config(
+            &root,
+            "[webdav]\nurl = \"http://127.0.0.1:8080/dav\"\napp = \"myApp\"\n",
+        );
+        let config = Config::load(&root, None).unwrap();
+        assert_eq!(config.app(), "myApp");
+        assert_eq!(crate::unit::Layout::current().app, "myApp");
+        crate::layout::install_app(None);
+        assert_eq!(
+            crate::unit::Layout::current().app,
+            crate::layout::DEFAULT_APP
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn named_storages_select_the_active_webdav() {
         let root = temp_root("storages");
         write_config(&root, MINIMAL);
         std::fs::write(
-            root.join(CONFIG_DIR_REL).join(STORAGES_FILE),
+            paths::config_dir(&root).join(STORAGES_FILE),
             r#"active = "work"
 
 [[storage]]
@@ -1067,10 +1482,65 @@ password = "p2"
     }
 
     #[test]
+    fn storage_array_in_the_main_config_wins_over_the_sidecar() {
+        let root = temp_root("in-config-storages");
+        write_config(&root, MAIN_STORAGES);
+        // A sidecar must be ignored once the main config has [[storage]].
+        std::fs::write(
+            paths::config_dir(&root).join(STORAGES_FILE),
+            r#"active = "home"
+
+[[storage]]
+id = "home"
+name = "家里"
+kind = "webdav"
+url = "http://home/dav"
+"#,
+        )
+        .unwrap();
+        let cfg = Config::load(&root, None).unwrap();
+        assert_eq!(cfg.active_storage_id(), "work");
+        assert_eq!(cfg.webdav().url, "http://work/dav");
+        assert_eq!(cfg.webdav().remote_root, "/work");
+        let storages = cfg.all_storages();
+        assert_eq!(storages.len(), 2);
+        assert!(storages
+            .iter()
+            .any(|entry| entry.id == "work" && entry.url == "http://work/dav"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn patch_routes_webdav_fields_to_the_active_storage_entry() {
+        let root = temp_root("patch-in-config-storages");
+        write_config(&root, MAIN_STORAGES);
+        let patch = ConfigPatch {
+            url: Some("http://new/dav".to_string()),
+            active: Some("work".to_string()),
+            ..ConfigPatch::default()
+        };
+        let report = patch.apply(&root, None).unwrap();
+        assert!(report.changed.iter().any(|name| name == "url"));
+        assert!(report.changed.iter().any(|name| name == "active"));
+        let text = std::fs::read_to_string(config_path(&root)).unwrap();
+        assert!(!text.contains("[webdav]"), "{text}");
+        assert!(text.contains("[[storage]]"), "{text}");
+        let cfg = Config::load(&root, None).unwrap();
+        assert_eq!(cfg.active_storage_id(), "work");
+        assert_eq!(cfg.webdav().url, "http://new/dav");
+        // The non-active entry was not touched.
+        assert!(cfg
+            .all_storages()
+            .iter()
+            .any(|entry| entry.id == "home" && entry.url == "http://home/dav"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn named_storages_reject_missing_active_and_unsupported_kind() {
         let root = temp_root("storages-bad");
         write_config(&root, MINIMAL);
-        let dir = root.join(CONFIG_DIR_REL);
+        let dir = paths::config_dir(&root);
         std::fs::write(
             dir.join(STORAGES_FILE),
             r#"active = "missing"
@@ -1109,7 +1579,7 @@ url = "http://home/dav"
     fn named_storages_reject_duplicate_ids_and_names() {
         let root = temp_root("storages-dup");
         write_config(&root, MINIMAL);
-        let dir = root.join(CONFIG_DIR_REL);
+        let dir = paths::config_dir(&root);
         std::fs::write(
             dir.join(STORAGES_FILE),
             r#"active = "a"
@@ -1142,9 +1612,106 @@ url = "http://b/dav"
         });
         assert_eq!(file.webdav.password, "from-env");
 
+        // The neutral name wins over the legacy one when both are set.
+        let mut file = ConfigFile::default();
+        apply_env_overrides(&mut file, |name| match name {
+            PASSWORD_ENV_NEUTRAL => Some("neutral".to_string()),
+            PASSWORD_ENV => Some("legacy".to_string()),
+            _ => None,
+        });
+        assert_eq!(file.webdav.password, "neutral");
+
         let mut file = ConfigFile::default();
         apply_env_overrides(&mut file, |_| None);
         assert_eq!(file.webdav.password, "");
+    }
+
+    #[test]
+    fn optional_frontend_sections_are_loaded_and_validated() {
+        let root = temp_root("sections");
+        write_config(
+            &root,
+            &format!(
+                "{MINIMAL}
+[profile]
+default = \"generic\"
+[identity]
+user_agent = \"App/1\"
+[log]
+file = \"logs/x.log\"
+level = \"debug\"
+"
+            ),
+        );
+        let cfg = Config::load(&root, None).unwrap();
+        assert_eq!(cfg.profile_cfg().default, "generic");
+        assert_eq!(cfg.identity_cfg().user_agent, "App/1");
+        assert_eq!(cfg.log_cfg().file, "logs/x.log");
+        assert_eq!(cfg.log_cfg().level, "debug");
+        assert_eq!(cfg.config_user_agent().as_deref(), Some("App/1"));
+
+        let sections = read_sections(&root, None);
+        assert_eq!(sections.profile_spec(&root), Some("generic".to_string()));
+
+        write_config(&root, &format!("{MINIMAL}\n[log]\nlevel = \"loud\"\n"));
+        let err = Config::load(&root, None).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Config);
+        assert!(err.message().contains("log.level"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn profile_path_wins_over_the_default_name() {
+        let sections: ConfigSections =
+            toml::from_str("[profile]\ndefault = \"generic\"\npath = \"p.json\"\n").unwrap();
+        let dir = Path::new("cfg");
+        assert_eq!(
+            sections.profile_spec(dir),
+            Some(dir.join("p.json").to_string_lossy().into_owned())
+        );
+    }
+
+    #[test]
+    fn patch_updates_the_frontend_sections() {
+        let root = temp_root("patch-frontend");
+        write_config(&root, MINIMAL);
+        let patch = ConfigPatch {
+            profile_default: Some("generic".to_string()),
+            profile_path: Some("p.json".to_string()),
+            device_id: Some("dev-1".to_string()),
+            identity_user_agent: Some("App/2".to_string()),
+            log_file: Some("Logs/x.log".to_string()),
+            log_level: Some("debug".to_string()),
+            ..ConfigPatch::default()
+        };
+        let report = patch.apply(&root, None).unwrap();
+        for expected in [
+            "profile.default",
+            "profile.path",
+            "device.id",
+            "identity.user_agent",
+            "log.file",
+            "log.level",
+        ] {
+            assert!(
+                report.changed.iter().any(|name| name == expected),
+                "{expected}"
+            );
+        }
+        let cfg = Config::load(&root, None).unwrap();
+        assert_eq!(cfg.profile_cfg().default, "generic");
+        assert_eq!(cfg.device().id, "dev-1");
+        assert_eq!(cfg.identity_cfg().user_agent, "App/2");
+        assert_eq!(cfg.log_cfg().level, "debug");
+
+        // A bad level is rejected before touching the file.
+        let bad = ConfigPatch {
+            log_level: Some("loud".to_string()),
+            ..ConfigPatch::default()
+        };
+        assert!(bad.apply(&root, None).is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1219,7 +1786,8 @@ url = "http://b/dav"
         };
         assert!(path.exists());
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("[webdav]"));
+        assert!(text.contains("[[storage]]"));
+        assert!(text.contains("active = \"default\""));
         assert!(text.contains("remote_root"));
         // No pre-filled password.
         assert!(text.contains("password = \"\""));
@@ -1268,7 +1836,7 @@ url = "http://b/dav"
         write_config(&root, MINIMAL);
         let mut cfg = Config::load(&root, None).unwrap();
         cfg.file.device.id.clear();
-        let path = root.join(DEVICE_FILE_REL);
+        let path = paths::device_file(&root);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "rg34xx-deadbeef\n").unwrap();
 
@@ -1323,7 +1891,7 @@ url = "http://b/dav"
         let root = temp_root("all-storages-active");
         write_config(&root, MINIMAL);
         std::fs::write(
-            root.join(CONFIG_DIR_REL).join(STORAGES_FILE),
+            paths::config_dir(&root).join(STORAGES_FILE),
             r#"active = "work"
 
 [[storage]]
@@ -1384,9 +1952,9 @@ insecure = true
         file.webdav.url = "http://legacy.example/dav".to_string();
         file.webdav.remote_root = "/legacy".to_string();
         file.webdav.username = "legacy-user".to_string();
-        let cfg = Config::from_file(file, root.join(CONFIG_REL)).unwrap();
+        let cfg = Config::from_file(file, paths::config_file(&root)).unwrap();
         std::fs::write(
-            root.join(CONFIG_DIR_REL).join(STORAGES_FILE),
+            paths::config_dir(&root).join(STORAGES_FILE),
             r#"active = "ghost"
 
 [[storage]]
@@ -1407,7 +1975,7 @@ url = "http://home.example/dav"
         assert_eq!(cfg.active_storage_id(), "default");
 
         // A corrupt/empty sidecar also falls back instead of panicking.
-        std::fs::write(root.join(CONFIG_DIR_REL).join(STORAGES_FILE), "not toml").unwrap();
+        std::fs::write(paths::config_dir(&root).join(STORAGES_FILE), "not toml").unwrap();
         assert_eq!(cfg.all_storages().len(), 1);
         assert_eq!(cfg.active_storage_id(), "default");
         let _ = std::fs::remove_dir_all(&root);

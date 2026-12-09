@@ -1,9 +1,10 @@
 //! Stdout/stderr contract and logging.
 //!
-//! The Slot frontend parses stdout only. Every command ends with a fixed-order
+//! The host frontend parses stdout only. Every command ends with a fixed-order
 //! block of `LINKSLOT_*` key/value lines; `LINKSLOT_STAGE=` lines may appear
 //! before it while work progresses. Human readable text goes to stderr, and a
-//! copy is appended to `<root>/Logs/linkSlot.log`.
+//! copy is appended to the log file (`<data-dir>/Logs/linksave.log` by default,
+//! `--log-file` / `LINKSAVE_LOG_FILE` can move or disable it).
 //!
 //! Contract (project book v0.7 §4.4):
 //! 1. `LINKSLOT_ACTION=sync|push|pull|resolve|status|net|config`  (always)
@@ -62,11 +63,15 @@ pub const FEATURES: &[&str] = &[
     "remote-batch",
     "custom-models",
     "custom-layout",
+    "data-dir",
+    "log-control",
+    "user-agent",
+    "profile",
+    "storage-trait",
+    "config-owned",
+    "rom-sha256",
+    "hash-cache",
 ];
-
-pub const LOG_REL: &str = "linkSlot/Logs/linkSlot.log";
-/// One-line log level shared by the CLI and the Slot Web settings page.
-pub const LOG_LEVEL_REL: &str = "linkSlot/Config/log_level.txt";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LogLevel {
@@ -108,10 +113,111 @@ impl LogLevel {
 }
 
 pub fn read_log_level(root: &Path) -> LogLevel {
-    std::fs::read_to_string(root.join(LOG_LEVEL_REL))
+    std::fs::read_to_string(crate::paths::log_level_file(root))
         .ok()
         .and_then(|text| LogLevel::parse(&text))
         .unwrap_or(LogLevel::Info)
+}
+
+/// Environment variable that overrides the log file path.
+pub const LOG_FILE_ENV: &str = "LINKSAVE_LOG_FILE";
+/// Environment variable that overrides the log level.
+pub const LOG_LEVEL_ENV: &str = "LINKSAVE_LOG_LEVEL";
+
+/// Where the diagnostic log goes and how verbose it is.
+///
+/// The defaults reproduce the historical behavior (the linkSlot UI reads both
+/// the log and the level file), but a frontend can pass its own values:
+///
+/// - `--log-file <FILE>` / `LINKSAVE_LOG_FILE` moves or disables the file;
+/// - `--log-level <error|warn|info|debug>` / `LINKSAVE_LOG_LEVEL` picks the level;
+/// - the legacy `log_level.txt` is only consulted when neither is given.
+///
+/// Relative file paths are resolved against `<root>`, like `--data-dir`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogSettings {
+    /// `None` disables the log file sink (stderr output is unaffected).
+    pub file: Option<PathBuf>,
+    pub level: LogLevel,
+}
+
+impl LogSettings {
+    /// Default log: `<data-dir>/Logs/linksave.log` and the
+    /// `<data-dir>/Config/log_level.txt` file.
+    pub fn legacy(root: &Path) -> LogSettings {
+        LogSettings {
+            file: Some(crate::paths::log_file(root)),
+            level: read_log_level(root),
+        }
+    }
+
+    /// Merge the CLI arguments, environment, `[log]` config section and the
+    /// legacy defaults.
+    ///
+    /// `file` / `level` are the values already parsed from argv. An invalid
+    /// `LINKSAVE_LOG_LEVEL` is a configuration error instead of a silent
+    /// fallback, so a frontend never logs at a different level than asked. A
+    /// broken `[log]` section is ignored here (the full config load reports it
+    /// when the command actually needs the config); this keeps `version` usable
+    /// with a malformed config.
+    pub fn resolve(
+        root: &Path,
+        config: &crate::config::ConfigSections,
+        file: Option<&str>,
+        level: Option<LogLevel>,
+    ) -> crate::error::Result<LogSettings> {
+        let config_file = config.log.file.trim();
+        let file = if let Some(value) = file {
+            resolve_log_option(root, value, false)
+        } else if let Some(value) = env_value(LOG_FILE_ENV) {
+            resolve_log_option(root, &value, false)
+        } else if !config_file.is_empty() {
+            resolve_log_option(root, config_file, true)
+        } else {
+            Some(crate::paths::log_file(root))
+        };
+        let level = match level {
+            Some(level) => level,
+            None => match env_value(LOG_LEVEL_ENV) {
+                Some(value) => LogLevel::parse(&value).ok_or_else(|| {
+                    LinkError::config(format!(
+                        "{LOG_LEVEL_ENV} 取值必须是 error/warn/info/debug，收到 {value:?}"
+                    ))
+                })?,
+                None => {
+                    LogLevel::parse(config.log.level.trim()).unwrap_or_else(|| read_log_level(root))
+                }
+            },
+        };
+        Ok(LogSettings { file, level })
+    }
+}
+
+fn env_value(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+/// Resolve one log-file setting: `None` when disabled, otherwise a path.
+/// CLI/env paths are `<root>`-relative; `[log].file` is `<data-dir>`-relative.
+fn resolve_log_option(root: &Path, value: &str, from_config: bool) -> Option<PathBuf> {
+    if disables_log_file(value) {
+        return None;
+    }
+    let path = PathBuf::from(value.trim());
+    if path.is_absolute() {
+        return Some(path);
+    }
+    Some(if from_config {
+        crate::paths::data_dir(root).join(path)
+    } else {
+        root.join(path)
+    })
+}
+
+/// Values that turn the file sink off: empty, `none`, `off`, `-`.
+fn disables_log_file(value: &str) -> bool {
+    let value = value.trim();
+    value.is_empty() || matches!(value, "none" | "off" | "-")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -295,10 +401,11 @@ impl UnitOutcome {
         Value::Object(object)
     }
 
-    pub fn prefix(&self) -> &'static str {
-        match self.kind {
-            Kind::State => "STATE",
-            Kind::Sav => "SAV",
+    pub fn prefix(&self) -> String {
+        match &self.kind {
+            Kind::State => "STATE".to_string(),
+            Kind::Sav => "SAV".to_string(),
+            Kind::Other(name) => name.to_ascii_uppercase(),
         }
     }
 }
@@ -617,10 +724,10 @@ impl Outcome {
                 )?;
             }
             if let Some(side) = &unit.cloud {
-                write_side(out, prefix, "CLOUD", side)?;
+                write_side(out, &prefix, "CLOUD", side)?;
             }
             if let Some(side) = &unit.local {
-                write_side(out, prefix, "LOCAL", side)?;
+                write_side(out, &prefix, "LOCAL", side)?;
             }
         }
         for unit in &self.units {
@@ -701,21 +808,32 @@ pub struct Reporter<'a> {
     verbose: bool,
     level: LogLevel,
     log: Option<File>,
-    log_path: PathBuf,
+    log_path: Option<PathBuf>,
     last_stage: Option<Stage>,
     /// When true, stdout carries newline-delimited JSON (`--json`).
     json: bool,
 }
 
 impl<'a> Reporter<'a> {
+    /// Historical configuration: the legacy linkSlot log path and level file.
     pub fn new(root: &Path, verbose: bool, out: &'a mut dyn Write, err: &'a mut dyn Write) -> Self {
-        let log_path = root.join(LOG_REL);
-        let log = open_log(&log_path);
+        Reporter::new_with_log(LogSettings::legacy(root), verbose, out, err)
+    }
+
+    /// Explicit log configuration (`--log-file` / `--log-level` / env).
+    pub fn new_with_log(
+        settings: LogSettings,
+        verbose: bool,
+        out: &'a mut dyn Write,
+        err: &'a mut dyn Write,
+    ) -> Self {
+        let log_path = settings.file.clone();
+        let log = log_path.as_deref().and_then(open_log);
         Reporter {
             out,
             err,
             verbose,
-            level: read_log_level(root),
+            level: settings.level,
             log,
             log_path,
             last_stage: None,
@@ -753,8 +871,8 @@ impl<'a> Reporter<'a> {
         self.level
     }
 
-    pub fn log_path(&self) -> &Path {
-        &self.log_path
+    pub fn log_path(&self) -> Option<&Path> {
+        self.log_path.as_deref()
     }
 
     /// Emit `LINKSLOT_STAGE=<stage>` when the stage changes; flushed at once so
@@ -1097,7 +1215,7 @@ mod tests {
     #[test]
     fn log_level_filters_debug_lines_but_keeps_warnings() {
         let root = std::env::temp_dir().join(format!("linkslot-out-{}", util::unique_suffix()));
-        std::fs::create_dir_all(root.join("linkSlot/Config")).unwrap();
+        std::fs::create_dir_all(root.join("linksave/Config")).unwrap();
         let mut out: Vec<u8> = Vec::new();
         let mut err: Vec<u8> = Vec::new();
         {
@@ -1106,17 +1224,17 @@ mod tests {
             rep.debug("wifi debug 细节");
             rep.warn("警告保留");
         }
-        let text = std::fs::read_to_string(root.join(LOG_REL)).unwrap();
+        let text = std::fs::read_to_string(crate::paths::log_file(&root)).unwrap();
         assert!(text.contains("[info] 普通信息"));
         assert!(!text.contains("wifi debug 细节"));
         assert!(text.contains("[warn] 警告保留"));
 
-        std::fs::write(root.join(LOG_LEVEL_REL), "debug\n").unwrap();
+        std::fs::write(crate::paths::log_level_file(&root), "debug\n").unwrap();
         {
             let mut rep = Reporter::new(&root, false, &mut out, &mut err);
             rep.debug("wifi debug 细节");
         }
-        let text = std::fs::read_to_string(root.join(LOG_REL)).unwrap();
+        let text = std::fs::read_to_string(crate::paths::log_file(&root)).unwrap();
         assert!(text.contains("[debug] wifi debug 细节"));
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1124,9 +1242,77 @@ mod tests {
     #[test]
     fn invalid_log_level_falls_back_to_info() {
         let root = std::env::temp_dir().join(format!("linkslot-out-{}", util::unique_suffix()));
-        std::fs::create_dir_all(root.join("linkSlot/Config")).unwrap();
-        std::fs::write(root.join(LOG_LEVEL_REL), "verbose-please\n").unwrap();
+        std::fs::create_dir_all(root.join("linksave/Config")).unwrap();
+        std::fs::write(crate::paths::log_level_file(&root), "verbose-please\n").unwrap();
         assert_eq!(read_log_level(&root), LogLevel::Info);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explicit_log_settings_resolve_relative_paths_against_the_root() {
+        let root = std::env::temp_dir().join(format!("linkslot-out-{}", util::unique_suffix()));
+        let settings = LogSettings::resolve(
+            &root,
+            &Default::default(),
+            Some("logs/custom.log"),
+            Some(LogLevel::Debug),
+        )
+        .unwrap();
+        assert_eq!(settings.file, Some(root.join("logs/custom.log")));
+        assert_eq!(settings.level, LogLevel::Debug);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explicit_log_settings_keep_absolute_paths() {
+        let root = std::env::temp_dir().join(format!("linkslot-out-{}", util::unique_suffix()));
+        let elsewhere =
+            std::env::temp_dir().join(format!("linkslot-log-{}", util::unique_suffix()));
+        let settings = LogSettings::resolve(
+            &root,
+            &Default::default(),
+            Some(elsewhere.to_str().unwrap()),
+            Some(LogLevel::Warn),
+        )
+        .unwrap();
+        assert_eq!(settings.file, Some(elsewhere));
+        assert_eq!(settings.level, LogLevel::Warn);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn log_file_can_be_disabled() {
+        for value in ["", "-", "none", "off"] {
+            let root = std::env::temp_dir().join(format!("linkslot-out-{}", util::unique_suffix()));
+            let settings = LogSettings::resolve(
+                &root,
+                &Default::default(),
+                Some(value),
+                Some(LogLevel::Info),
+            )
+            .unwrap();
+            assert_eq!(
+                settings.file, None,
+                "value {value:?} should disable the file"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reporter_without_a_log_file_still_reports_to_stderr() {
+        let root = std::env::temp_dir().join(format!("linkslot-out-{}", util::unique_suffix()));
+        let mut out: Vec<u8> = Vec::new();
+        let mut err: Vec<u8> = Vec::new();
+        {
+            let settings = LogSettings {
+                file: None,
+                level: LogLevel::Debug,
+            };
+            let mut rep = Reporter::new_with_log(settings, true, &mut out, &mut err);
+            rep.debug("无日志文件");
+        }
+        assert!(String::from_utf8(err).unwrap().contains("无日志文件"));
+        assert!(!crate::paths::log_file(&root).exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

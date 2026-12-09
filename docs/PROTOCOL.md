@@ -12,11 +12,31 @@
 
 - 通过 argv 数组调用，**不要拼 shell 字符串**（游戏名可能含中文和空格）。
 - 一次调用只做一件事，进程退出即结束；没有常驻服务。
-- 设备上 FAT32 卡没有执行位，需经 `/bin/sh System/linkSlot/shell/linkslot.sh` 启动；桌面直接执行。
-- 根目录：`--root <DIR>`，否则环境变量 `SLOT_ROOT`，否则 `/mnt/sdcard`。
-- 配置文件：`--config <FILE>`，默认 `<root>/linkSlot/Config/config.toml`。
-- WebDAV 密码可用环境变量 `LINKSLOT_WEBDAV_PASSWORD` 覆盖，避免写进明文配置。
+- 设备上 FAT32 卡没有执行位，需经 `/bin/sh System/linkSlot/shell/linkslot.sh` 启动；桌面直接执行（第三方前端可用自己的包装脚本）。
 - 除 `remote batch`（读 NDJSON 操作）与 `config set --password-stdin`（读密码）外，不读 stdin。
+- 下面所有"可注入项"**都是可选的**：一个都不传时使用中性默认值（`generic`、`linksave` app/UA、`linksave` 私有文件名）。
+
+| 项 | 开关 | 环境变量（优先级从高到低） | 缺省 |
+|---|---|---|---|
+| 卡根目录 | `--root <DIR>` | `LINKSAVE_ROOT` → `SLOT_ROOT` | `/mnt/sdcard` |
+| 私有数据目录 | `--data-dir <DIR>` | — | `<root>/linksave` |
+| 配置文件 | `--config <FILE>` | — | `<data-dir>/Config/config.toml` |
+| 日志文件 | `--log-file <FILE>` | `LINKSAVE_LOG_FILE` | `<data-dir>/Logs/linksave.log` |
+| 日志级别 | `--log-level <LEVEL>` | `LINKSAVE_LOG_LEVEL` | `<data-dir>/Config/log_level.txt` → `info` |
+| User-Agent | `--user-agent <STR>` | `LINKSAVE_USER_AGENT` | `linksave/<version>` |
+| WebDAV 密码 | `config set --password-stdin` | `LINKSAVE_WEBDAV_PASSWORD` → `LINKSLOT_WEBDAV_PASSWORD` | 配置文件 |
+| 机种/核心表 | `--models-file <FILE>` | `LINKSAVE_MODELS_FILE` | 内置表 |
+| 本地布局 | `--layout <linkslot\|FILE>` | `LINKSAVE_LAYOUT` | `linkslot` 预设 |
+| 前端 profile | `--profile <name\|FILE>` | `LINKSAVE_PROFILE` | 内置 `generic`（见 §5.7） |
+| 设备身份 | — | `LINKSAVE_DEVICE_TARGET`/`LINKSAVE_DEVICE_MODEL` → `LINKSLOT_DEVICE_*` | `/etc/baseos-release` |
+| `meta.json` 构建标记 | — | `LINKSAVE_META_BUILD`/`LINKSAVE_META_FORK` → `LINKSLOT_SLOT_BUILD`/`LINKSLOT_SLOT_FORK` | 不写 |
+
+- `--data-dir` 只搬私有书本账（配置、缓存、同步锁、电池工作区、设备号、默认日志）；公共存档目录由 profile 决定（`generic` 为 `states/`/`saves/`/`roms/`，`linkslot` 为 `States/`/`Saves/`/`Games/`）与云端布局**不受影响**。目录内的文件名与相对位置不变。
+- `--data-dir`、`--log-file` 的相对路径都按 `<root>` 解析；`--log-file` 取 `none` / `off` / `-` 时关闭文件日志（stderr 不受影响）。
+- `--user-agent` 拒绝空值与控制字符（CR/LF 会破坏 HTTP 头）；环境变量里的控制字符会被替换掉。
+- 联网由前端/主机负责；LinkSave 不再执行 Wi-Fi 脚本。
+
+> 换 `--data-dir` 等于换一份本地书本账：缓存、锁、设备号会重新生成。缓存缺失时 `push` 按 `no-cache` 拒绝覆盖云端，`pull` 先备份本地，都是既有安全语义。想保留旧书账就不要加这个参数。
 
 ### 退出码
 
@@ -98,7 +118,7 @@
 
 | 字段 | 出现条件 | 说明 |
 |---|---|---|
-| `action` | 总是 | `sync` `push` `pull` `status` `resolve` `cache` `migrate` `net` `config` `version`；`remote batch` 不套信封，见 §5 |
+| `action` | 总是 | `sync` `push` `pull` `status` `resolve` `cache` `migrate` `config` `version`；`remote batch` 不套信封，见 §5 |
 | `ok` | 总是 | `result` 为 `ok`/`noop` 时为 true |
 | `result` | 总是 | `ok` `noop` `partial` `conflict` `error` |
 | `error` | 总是 | 错误分类，见 §4 |
@@ -151,13 +171,13 @@
 
 ```json
 {"action":"version","ok":true,"result":"ok","error":"none",
- "version":"0.0.2",
- "features":["sync","status","resolve","state","sav","conflict-resolve","remote-batch","custom-models","custom-layout"]}
+ "version":"0.0.3",
+ "features":["sync","status","resolve","state","sav","conflict-resolve","remote-batch","custom-models","custom-layout","data-dir","log-control","user-agent","profile","storage-trait","config-owned","rom-sha256","hash-cache"]}
 ```
 
 **用 `features` 判断能力，不要比较版本号。** 行协议下输出 `linksave <version>`。
 
-### `linksave resolve --platform <P> --emulator <E> --game <G> [--rom <FILE>] [--json]`
+### `linksave resolve --platform <P> --emulator <E> --game <G> [--rom <FILE> | --rom-sha256 <HEX>] [--profile <name|FILE>] [--json]`
 
 把游戏解析成存档单元身份。**不联网、不写盘**，可以对每个列表项调用；配置存在时只读它的 `[device] id`。
 
@@ -165,15 +185,24 @@
 
 ```json
 {
-  "unit": {"platform":"GBA","emulator":"mgba","game":"合金弹头","rom_sha256":"a06b…"},
+  "unit": {"platform":"GBA","emulator":"mgba","scope":null,"game":"合金弹头","rom_sha256":"a06b…"},
   "models_source": "builtin",
+  "profile": "linkslot",
   "device_id": "rg34xx-a1b2c3d4",
   "local": {"state_dir":"/mnt/sdcard/States/GBA/mgba/合金弹头","sav_path":"/mnt/sdcard/Saves/GBA/合金弹头.sav"},
-  "remote": {"game_dir":"GBA/a06b…","state_dir":"GBA/a06b…/state/mgba","sav_dir":"GBA/a06b…/sav"}
+  "remote": {"game_dir":"GBA/a06b…","state_dir":"GBA/a06b…/state/mgba","sav_dir":"GBA/a06b…/sav"},
+  "units": [
+    {"kind":"state","local":"/mnt/sdcard/States/GBA/mgba/合金弹头","remote":"GBA/a06b…/state/mgba"},
+    {"kind":"sav","local":"/mnt/sdcard/Saves/GBA/合金弹头.sav","remote":"GBA/a06b…/sav"}
+  ]
 }
 ```
 
-`rom_sha256` 是云端身份；改名的 ROM 仍指向同一云端单元。省略 `--rom` 时在 `<root>/Games/<platform>/` 下按游戏名自动查找唯一 ROM。`device_id` 供扩展（如游戏时长按设备合并）复用，和同步使用的标识一致。
+`rom_sha256` 是云端身份；改名的 ROM 仍指向同一云端单元。省略 `--rom` 时在 `<root>/<games-root>/<platform>/` 下按游戏名自动查找唯一 ROM（`generic` 默认 `roms/`，`linkslot` 为 `Games/`）；前端已有 identity 时可用 `--rom-sha256 <64 位十六进制>` 直接给出，跳过全文哈希（信任边界与 `--rom` 相同，两者互斥）。未给 `--rom-sha256` 时，ROM 摘要缓存在 `<data-dir>/Config/cache/rom-hashes.json`，按路径+大小+mtime 复用；刚写入/改写的文件（FAT mtime 2 秒窗口内）会重新哈希；缓存损坏会被忽略。`device_id` 供扩展（如游戏时长按设备合并）复用，和同步使用的标识一致。`profile` 是当前生效的 profile id（缺省为 `generic`；示例中的 `linkslot` 路径需要显式 `--profile linkslot`）；`models_source` 仍报 `builtin`/`custom`，与 profile 互不影响。
+
+`units.state.scope = "none"` 的 profile 下：`--emulator` 可省略，`data.unit.emulator` 为空字符串，`data.remote.state_dir` 为 `<platform>/<sha>/state`（没有 core 段）。`scope = "label"` 时用 `--scope <槽位>` 指定槽位，`data.unit.scope` 是槽位名，云端路径为 `<platform>/<sha>/state/<槽位>`，`meta.core` 记录该槽位。
+
+`units` 是当前 profile 的全部 unit（`state`/`sav` 以及附加 unit），每项给出本地路径与云端目录，扩展可以直接按 `kind` 渲染。
 
 ### `linksave status --platform <P> --emulator <E> --game <G> [--offline] [--json]`
 
@@ -196,20 +225,14 @@
 
 | 参数 | 作用 |
 |---|---|
-| `--only state\|sav` | 只处理一个单元（仅 `sync`） |
+| `--only <unit>` | 只处理一个单元（`sync`/`push`/`pull`）：`state`/`sav` 或 profile 声明的附加 unit；`push`/`pull` 缺省只处理 state |
 | `--resolve upload\|download` | 冲突时强制方向 |
 | `--resolve state=upload,sav=download` | 按单元指定方向 |
 | `--expect state=12,sav=7` | 提交前校验云端版本，变化则 `changed-since` 中止 |
 | `--full` | 忽略差量，整单元重传/重下（修复外部损坏） |
 | `--force` | `push`/`pull` 强制覆盖，先备份被覆盖方 |
-| `--net-up` | 网络不可用时按需联网 |
-| `--timeout <秒>` | 联网等待上限 |
 
 冲突且未给 `--resolve` 时：**退出码 2，本地与云端都不写入任何字节。**
-
-### `linksave net status|test|up [--json]`
-
-设备侧 Wi-Fi 探测/拉起。`test` 会实际访问 WebDAV 根。非设备环境可能不支持。
 
 ### `linksave config init [--force] [--json]`
 
@@ -228,16 +251,19 @@
    "storages":[{"id":"default","name":"默认","kind":"webdav","url":"https://dav…",
                 "remote_root":"/linkSlot","username":"me","password_set":true,"active":true}],
    "active":"default",
+   "profile":{"default":"generic","path":"","effective":"generic"},
+   "identity":{"user_agent":"MyApp/1.0","user_agent_effective":"MyApp/1.0"},
+   "log":{"file":"Logs/x.log","level":"debug"},
    "sync":{"timeout_secs":20,"retries":2}}}
 ```
 
-`storages` 的顺序与 `storages.toml` 一致；没有任何 sidecar 时只有一条合成的 `default`。
+`storages` 的顺序与主配置 `[[storage]]`（或旧 `storages.toml`）一致；两者都没有时只有一条合成的 `default`。主配置的 `[[storage]]` 优先于旧 sidecar。`profile.effective` 是本次进程实际生效的 profile（可能来自 `--profile`/环境/`[profile]`）；`identity.user_agent_effective` 是 CLI/env/config 合并后的最终值。
 
 ### `linksave remote batch`
 
 给扩展二进制（例如 `linksave-ext`）的**存档存储层接口**：扩展不应自己实现存储协议，TLS、重试、CA、凭据与编解码都留在这里。
 
-定位：`path` 是**存储内的相对 key**，不是"WebDAV 路径"。目前后端只有 WebDAV；将来支持 HTTP/S3 等后端时，本协议**不变**，只换 LinkSave 内部的适配器。不同后端能力可能不同（例如朴素 HTTP 后端可能没有 `mkdir`），所以后续会以 `caps` 或 `error:"unsupported"` 表达"这个后端不支持该操作"；v1 尚未实现能力协商。
+定位：`path` 是**存储内的相对 key**，不是"WebDAV 路径"。目前后端只有 WebDAV；将来支持 HTTP/S3 等后端时，本协议**不变**，只换 LinkSave 内部的适配器。不同后端能力可能不同（例如朴素 HTTP 后端可能没有 `mkdir`），用 `{"op":"caps"}` 查询后端支持的操作，不支持的操作用 `error:"unsupported"` 表达（`move` 已如此）。
 
 - **输入**：stdin，一行一个 JSON 操作；
 - **输出**：stdout，一行一个 JSON 结果，**顺序与输入严格一致**；
@@ -253,6 +279,7 @@
 {"op":"stat","path":"GBA/<sha>/meta.json"}
 {"op":"move","from":"GBA/<sha>/achievements.json.tmp","to":"GBA/<sha>/achievements.json"}
 {"op":"delete","path":"GBA/<sha>/achievements.json.tmp"}
+{"op":"caps","storage":"default"}
 ```
 
 结果：
@@ -274,6 +301,7 @@
 {"op":"stat","ok":true,"missing":true}
 {"op":"move","ok":true,"outcome":"moved|unsupported|conflict"}
 {"op":"delete","ok":true,"deleted":true}
+{"op":"caps","ok":true,"caps":{"get":true,"put":true,"mkdir":true,"list":true,"stat":true,"delete":true,"rename":true}}
 ```
 
 请求字段：
@@ -287,12 +315,13 @@
 | `stat` | `path`（文件或目录） | `storage` |
 | `move` | `from`、`to` | `storage` |
 | `delete` | `path`（文件） | `storage` |
+| `caps` | 无 | `storage` |
 
 规则：
 
 | 规则 | 说明 |
 |---|---|
-| 操作集 | `get` `put` `mkdir` `list` `stat` `move` `delete`；未知 `op` 是该条错误（`config`），不中断整批 |
+| 操作集 | `get` `put` `mkdir` `list` `stat` `move` `delete` `caps`；未知 `op` 是该条错误（`config`），不中断整批 |
 | 路径 | **相对 `remote_root`**；拒绝绝对路径、`..`/`.`、空段、反斜杠、控制字符、超长段（200 字节） |
 | 父目录 | `put` 不会自动创建父目录；需要先 `mkdir`（与 WebDAV 服务器行为一致） |
 | 大小 | `get`/`put` 默认上限 4 MiB，`max_bytes` 可调但硬上限 16 MiB |
@@ -305,7 +334,7 @@
 
 ### `linksave cache query [--json]`
 
-读取 `<root>/linkSlot/Config/cache/*.json`，给前端渲染库视图用；需要可加载的配置（用于计算 `remote_match`）：
+读取 `<root>/linksave/Config/cache/*.json`，给前端渲染库视图用；需要可加载的配置（用于计算 `remote_match`）：
 
 ```json
 {"action":"cache","ok":true,"result":"ok","error":"none",
@@ -324,21 +353,78 @@
 
 损坏/无法解析的缓存文件会被跳过，不会让命令失败；按 `synced_at` 倒序。
 
-### `linksave config set [--url U] [--user U] [--password-stdin] [--remote-root R] [--active ID] [--timeout-secs N] [--retries N]`
+### `linksave config set [--url U] [--user U] [--password-stdin] [--remote-root R] [--app A] [--ca-cert F] [--insecure] [--active ID] [--timeout-secs N] [--retries N]`
 
-逐行修改 `config.toml`（以及 `storages.toml` 的 `active`），**保留注释与未涉及的键**。至少指定一项。
+逐行修改 `config.toml`（有 `[[storage]]` 时改当前 active 条目；没有时改旧 `[webdav]`，`--active` 则改旧 sidecar），**保留注释与未涉及的键**。至少指定一项。
 
 | 参数 | 作用 |
 |---|---|
-| `--url` | `[webdav] url`；空串表示禁用 |
-| `--user` | `[webdav] username` |
-| `--password-stdin` | 从 stdin 读密码写入 `[webdav] password`（不接受 argv，避免出现在进程列表里） |
-| `--remote-root` | `[webdav] remote_root`，归一化为 `/a/b` |
+| `--url` | 当前同步方式的 `url`；空串表示禁用 |
+| `--user` | 当前同步方式的 `username` |
+| `--password-stdin` | 从 stdin 读密码写入当前同步方式的 `password`（不接受 argv，避免出现在进程列表里） |
+| `--remote-root` | 当前同步方式的 `remote_root`，归一化为 `/a/b` |
+| `--app` | 当前同步方式的 `app`（`layout.json` 应用名；空 = `linksave`） |
+| `--ca-cert` | 当前同步方式的私有 CA PEM 路径 |
+| `--insecure` | 当前同步方式设 `insecure = true`（仅调试；置 false 需编辑文件） |
 | `--timeout-secs` | `[sync] timeout_secs`，1..=600 |
 | `--retries` | `[sync] retries`，0..=5 |
-| `--active` | `storages.toml` 的 `active`；没有 sidecar 时报 `config` 错误 |
+| `--active` | 主配置顶层 `active`（有 `[[storage]]` 时）或旧 `storages.toml` 的 `active` |
+| `--default-profile` | `[profile] default`（内置名或 profile 文件） |
+| `--profile-path` | `[profile] path`（默认 profile 文件，优先于 `default`） |
+| `--device-id` | `[device] id`（空串表示自动生成） |
+| `--identity-user-agent` | `[identity] user_agent` |
+| `--config-log-file` | `[log] file`（相对 `<data-dir>`） |
+| `--config-log-level` | `[log] level`（`error`/`warn`/`info`/`debug` 或空串） |
 
-成功时 `data` 为 `{"changed":["url",…],"config":"…/config.toml"}`。值先校验再落盘（URL 走 `Endpoint::parse`，`remote_root` 走同一归一化函数），不会写出把配置弄坏的文件。
+成功时 `data` 为 `{"changed":["url",…],"config":"…/config.toml"}`。值先校验再落盘（URL 走 `Endpoint::parse`，`remote_root` 走同一归一化函数，`log.level` 走 `LogLevel::parse`），不会写出把配置弄坏的文件。
+
+### `linksave profile show|validate [文件] [--json]`
+
+前端 profile：把「平台/核心/ROM 扩展名 + 本地目录与存档形态」从 LinkSave 内置表里拿出来，交给前端声明。加载顺序：`--profile` ＞ `LINKSAVE_PROFILE` ＞ `[profile] default` ＞ 内置 `generic`。内置名：`linkslot`（卡布局 + 环形即时存档）、`generic`（单文件即时存档）；也可以给一个 `linksave/profile/1` JSON 文件。若 profile 的 `units.state.scope` 是 `none`，state 单元没有核心维度，`--emulator` 可省略。
+
+- `profile show`：打印**当前生效**的 profile（无 `--profile` 时是内置 `linkslot`）。`data`：
+
+```json
+{"id":"demo","source":"/path/profile.json","schema":"linksave/profile/1",
+ "platforms":[{"dir":"XYZ","cloud":null,"rom_ext":["xyz"],"cores":["mycore"]}],
+ "roots":{"games":"roms","states":"states","saves":"saves"},
+ "units":{"state":{"scope":"core","local":"{states}/{platform}/{core}/{game}/","layout":"ring"},
+          "sav":{"scope":"none","local":"{saves}/{platform}/{game}.srm"}},
+ "state_layout":"ring"}
+```
+
+- `profile validate [文件]`：解析并校验，不安装、不读配置；文件参数优先，其次 `--profile` / `LINKSAVE_PROFILE` / 内置默认。成功返回 `result:"ok"`，失败是 `error:"config"`（退出码 3）。
+
+`linksave/profile/1` 的字段：
+
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| `schema` | 是 | 固定 `linksave/profile/1` |
+| `id` | 是 | `[a-z0-9][a-z0-9_-]*`，写入 `resolve` 的 `data.profile` |
+| `platforms[]` | 是 | `dir`（本地目录名）、`cloud`（云端段，缺省等于 `dir`，可不同）、`rom_ext`、`cores`（有 `scope:core` 单元时必填；全部 unit 都是 `none` 时可为空） |
+| `roots` | 否 | `games`/`states`/`saves`，相对 `<root>`；缺省 `roms`/`states`/`saves` |
+| `units.state` | 是 | `scope:"core"\|"none"\|"label"`、`layout:"ring"\|"plain"`、`local`（目录模板以 `/` 结尾） |
+| `units.sav` | 是 | `scope:"none"`、`local` 文件模板 |
+| `units.<extra>` | 否 | 附加单元（如 `cheats`/`notes`）：`layout:"plain"` = 单文件，`layout:"ring"` = 目录内按 `files.match` 收集多文件；`scope:"core"\|"none"\|"label"`；云目录固定为 `{platform}/{sha}/<unit>[/{scope}]` |
+| `units.*.cloud` | 是 | state：`core`/`label` 为 `{platform}/{sha}/state/{scope}`，`none` 为 `{platform}/{sha}/state`；sav：`{platform}/{sha}/sav`；附加单元：`{platform}/{sha}/<unit>[/{scope}]` |
+| `units.*.files` / `ring.max` | 否 | `files.match` 是 state 的本地/云端文件名白名单（glob `*`/`?`，必须覆盖 `resume.state`）；附加单元的 `files.match` 必填；`thumbnail` 只用于把缩略图排除出 ring 计数；`files.primary` 目前固定 `resume.state`。sav 仍按单文件路径处理。`ring.max` 固定 10 |
+
+当前边界（V2）：`units` 至少包含 `state`+`sav`，可以声明额外的 unit（`layout:"plain"` 单文件或 `layout:"ring"` 目录多文件）；state 的 scope 支持 `core`/`none`/`label`；sav 固定单文件（云端主文件 `<game>.sav`）；附加 unit 的 `layout:"ring"` 按 `files.match` 收集多文件；`platforms[].cloud` 与 `dir` 可以不同。`sav` 多文件与 `link`/`s3` 等其它后端属于 V3 候选；超出边界的字段会返回 `config` 错误。
+
+安装 profile 时同时生效的部分：
+
+| profile 字段 | 生效方式 |
+|---|---|
+| `platforms[].dir` / `cores` / `rom_ext` | 替代内置机种/核心表，用于 `--platform`/`--emulator` 校验与 ROM 自动发现 |
+| `platforms[].cloud` | 云端平台段；缺省等于 `dir`。两个前端本地目录可以不同（`gba` / `GBA`），只要 `cloud` 一致就是同一个云端单元 |
+| `roots` | 本地 `states/saves/games` 根目录 |
+| `units.state.scope` | `core`：云端 `state/<core>/`、`--emulator` 必填；`none`：云端 `state/`、`--emulator` 可省略；`label`：云端 `state/<label>/`、`--scope <label>` 必填 |
+| `units.state.layout` | `ring`（目录 + 时间戳环）或 `plain`（单文件 `<game>.state`） |
+| `units.state.local` / `units.sav.local` | 本地路径模板，变量 `{states}` `{saves}` `{games}` `{platform}` `{core}` `{label}` `{scope}` `{game}`；`scope:none` 的 state 模板不能含 scope 变量，`scope:label` 必须含 `{label}` 或 `{scope}` |
+| `units.state.files.match` / `thumbnail` | 覆盖 state 的本地扫描与 pull 可替换文件集合；不匹配的文件不会被上传/删除 |
+| `units.<extra>` | 进入 `layout.json` 的 `units` 与 `sync` 循环；`sync --only <unit>` 可单独同步；`layout:"plain"` 按本地文件名上传单文件，`layout:"ring"` 上传 `files.match` 匹配的多文件到 `<platform>/<sha>/<unit>[/<scope>]/` |
+
+`--profile` 与 `--models-file`/`--layout` 同时出现时 profile 优先；未给 `--profile` 时，显式 `--models-file`/`--layout` 保留 legacy 布局并优先于配置默认 profile，而配置默认 profile 又优先于内置 `generic`。
 
 ### `linksave migrate [--dry-run] [--json]`
 
@@ -393,7 +479,7 @@
 | 扩展名 | 带不带前导 `.` 均可，统一按小写比较 |
 | 报错 | 文件缺失、JSON 非法、条目重复或非法 → `config`（退出码 3） |
 
-`resolve --json` 的 `data.models_source` 会报 `"builtin"` 或 `"custom"`，方便调用方判断当前生效的是哪套表。
+`resolve --json` 的 `data.models_source` 会报 `"builtin"` 或 `"custom"`，方便调用方判断当前生效的是哪套表。若当前生效的是 profile（§5.7），平台/核心以 profile 为准，`models_source` 仍按 `--models-file` 是否激活报告；profile 优先于 `--models-file`。
 
 ---
 
@@ -438,13 +524,16 @@ Games/<platform>/                    # ROM 自动发现
 云端是**所有前端共享的格式**，由根目录的 `layout.json` 声明版本：
 
 ```json
-{"layout": 2, "app": "linkSlot", "units": ["state", "sav"]}
+{"layout": 2, "app": "linkSlot", "units": ["state", "sav", "cheats"]}
 ```
 
 | 单元 | 云端目录 | 数据文件 |
 |---|---|---|
-| 即时存档 | `<platform>/<rom sha256>/state/<core>/` | `resume.state` + 时间戳环（`<stamp>.state`/`.png`），外加 `meta.json` |
+| 即时存档 | `<platform>/<rom sha256>/state/[<core-or-label>/]` | `resume.state` + 时间戳环（`<stamp>.state`/`.png`），外加 `meta.json` |
 | 电池存档 | `<platform>/<rom sha256>/sav/` | **layout 2+：`<game>.sav`**；layout 1：`battery.sav`；外加 `meta.json` |
+| 附加单元 | `<platform>/<rom sha256>/<unit>[/<scope>/]` | 单文件：本地文件名原样上传；多文件：`files.match` 匹配的文件全部上传；外加 `meta.json` |
+
+`units` 取当前 profile 的 unit 名集合；读取时要求本 profile 的每个 unit 都在，额外 unit 被容忍（新前端加 unit 不会让老读者报错）。`app` 取当前配置的 `[storage].app` / `[webdav].app`（缺省为构建默认 `linksave`；linkSlot 部署写 `app = "linkSlot"`）；同一云端的部署必须写同一个值。
 
 规则：
 
@@ -460,7 +549,7 @@ Games/<platform>/                    # ROM 自动发现
 
 | 档 | 内容 |
 |---|---|
-| **稳定** | `schema`、`protocol`、事件名、命令名、参数名（含 `--models-file`）、退出码、`result`/`units` 字段与取值、`error` 取值集合（只增不减）、`remote batch` 的 `op` 名与请求/结果字段 |
+| **稳定** | `schema`、`protocol`、事件名、命令名、参数名（含 `--models-file`、`--layout`、`--data-dir`、`--log-file`、`--log-level`、`--user-agent`、`--scope`、`--rom-sha256`）、退出码、`result`/`units` 字段与取值、`error` 取值集合（只增不减）、`remote batch` 的 `op` 名与请求/结果字段 |
 | **实验** | `stage` 的取值集合、进度事件的有无/频率、`detail` 文本、`data` 中新增字段 |
 | **不承诺** | 人类可读文本、日志格式、`config.toml` / 缓存 / `meta.json` / `layout.json` 的内部结构 |
 

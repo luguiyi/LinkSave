@@ -2,8 +2,9 @@
 //!
 //! linkSlot used to call every machine `rg34xx-*`.  BaseOS already publishes
 //! the exact `BASEOS_TARGET` and the human `BASEOS_MODEL` in
-//! `/etc/baseos-release`; this small crate is shared by the Slot frontend and
-//! the linkSlot CLI so both use the same model id.
+//! `/etc/baseos-release`; LinkSave keeps that rule so device ids stay stable.
+//! A frontend can override both with `LINKSAVE_DEVICE_TARGET` /
+//! `LINKSAVE_DEVICE_MODEL` (the legacy `LINKSLOT_DEVICE_*` names still work).
 
 use std::path::Path;
 use std::sync::OnceLock;
@@ -11,8 +12,6 @@ use std::sync::OnceLock;
 const RELEASE_PATH: &str = "/etc/baseos-release";
 const CONF_PATH: &str = "/run/baseos.conf";
 const HOSTNAME_PATH: &str = "/etc/hostname";
-const TARGET_ENV: &str = "LINKSLOT_DEVICE_TARGET";
-const MODEL_ENV: &str = "LINKSLOT_DEVICE_MODEL";
 
 static CURRENT: OnceLock<DeviceInfo> = OnceLock::new();
 
@@ -92,9 +91,7 @@ impl DeviceInfo {
 }
 
 fn read_current() -> DeviceInfo {
-    let env_target = std::env::var(TARGET_ENV).ok();
-    let env_model = std::env::var(MODEL_ENV).ok();
-    if env_target.is_some() || env_model.is_some() {
+    if let Some((env_target, env_model)) = crate::identity::device_env() {
         let target = env_target.unwrap_or_else(|| "device".into());
         let model = env_model.unwrap_or_else(|| target.clone());
         return DeviceInfo::new(target, model);

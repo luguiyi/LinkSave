@@ -435,11 +435,11 @@ fn whitelists_and_stamps_stay_kind_specific() {
     assert_eq!(unit::png_stamp("resume.png"), None);
     // A sav unit owns both the legacy fixed name and the layout-2 game name;
     // the state unit only owns the state ring.
-    let sav = linksave::meta::kind_whitelist(Kind::Sav);
+    let sav = linksave::meta::kind_whitelist(&Kind::Sav);
     assert!(sav.allows("battery.sav"));
     assert!(sav.allows("合金弹头.sav"));
     assert!(!sav.allows("resume.state"));
-    let state = linksave::meta::kind_whitelist(Kind::State);
+    let state = linksave::meta::kind_whitelist(&Kind::State);
     assert!(state.allows("resume.state"));
     assert!(!state.allows("合金弹头.sav"));
 }

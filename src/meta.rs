@@ -51,7 +51,7 @@ pub struct MetaUnit {
 impl MetaUnit {
     pub fn from_unit(unit: &Unit) -> Self {
         MetaUnit {
-            platform: unit.platform.clone(),
+            platform: crate::profile::cloud_platform(&unit.platform),
             rom_sha256: unit.rom_sha256.clone().unwrap_or_default(),
             game: unit.game.clone(),
         }
@@ -59,11 +59,11 @@ impl MetaUnit {
 
     /// Whether this cloud/local unit record describes `unit`.
     ///
-    /// platform and the ROM hash must match; the game name never does. A
-    /// record without a ROM hash (written by a pre-v0.0.10 client) matches
-    /// nothing: schema 2 has no game-name identity.
+    /// platform (the **cloud** segment) and the ROM hash must match; the game
+    /// name never does. A record without a ROM hash (written by a pre-v0.0.10
+    /// client) matches nothing: schema 2 has no game-name identity.
     pub fn matches(&self, unit: &Unit) -> bool {
-        if self.platform != unit.platform {
+        if self.platform != crate::profile::cloud_platform(&unit.platform) {
             return false;
         }
         match &unit.rom_sha256 {
@@ -153,6 +153,18 @@ impl Meta {
         Meta::build_single(Kind::Sav, unit, version, device_id, battery, previous)
     }
 
+    /// Build a multi-file meta for a profile-declared unit (no ring metadata).
+    pub fn build_multi(
+        kind: Kind,
+        unit: &Unit,
+        version: u64,
+        device_id: &str,
+        hashed: &[(String, u64, String)],
+        previous: Option<&Meta>,
+    ) -> Meta {
+        Meta::build_kind(kind, unit, version, device_id, hashed, 0, previous)
+    }
+
     /// Build a meta for a unit stored as exactly one file: the battery save
     /// (`battery.sav` / `<game>.sav`) or a single-file save state
     /// (`resume.state` under `--layout generic`).
@@ -199,13 +211,26 @@ impl Meta {
                 .iter()
                 .map(|(name, file)| (name.as_str(), file.sha256.as_str())),
         );
+        let core = match &kind {
+            Kind::State => unit::state_core(unit),
+            Kind::Other(name) => match crate::profile::unit_scope(name).as_deref() {
+                Some("core") => Some(unit.emulator.clone()),
+                Some("label") => Some(unit.scope_value().to_string()),
+                _ => None,
+            },
+            Kind::Sav => None,
+        };
+        let ring = match &kind {
+            Kind::State => Some(RingInfo {
+                count: ring_count,
+                max: RING_MAX,
+            }),
+            Kind::Other(_) | Kind::Sav => None,
+        };
         Meta {
             schema: SCHEMA,
             kind,
-            core: match kind {
-                Kind::State => Some(unit.emulator.clone()),
-                Kind::Sav => None,
-            },
+            core,
             unit: MetaUnit::from_unit(unit),
             version,
             previous_version: previous.map(|meta| meta.version),
@@ -213,13 +238,7 @@ impl Meta {
             updated_at: util::now_iso8601(),
             files,
             aggregate_hash,
-            ring: match kind {
-                Kind::State => Some(RingInfo {
-                    count: ring_count,
-                    max: RING_MAX,
-                }),
-                Kind::Sav => None,
-            },
+            ring,
             slot: slot_info(),
         }
     }
@@ -241,12 +260,13 @@ impl Meta {
     /// Validate a save-state meta (the only kind the push/pull phases read in
     /// this milestone).
     pub fn validate(&self, unit: &Unit) -> Result<()> {
-        self.validate_kind(unit, Kind::State, Some(&unit.emulator))
+        let core = unit::state_core(unit);
+        self.validate_kind(unit, &Kind::State, core.as_deref())
     }
 
     /// Validate a battery-save meta: no core, no ring, exactly `battery.sav`.
     pub fn validate_sav(&self, unit: &Unit) -> Result<()> {
-        self.validate_kind(unit, Kind::Sav, None)
+        self.validate_kind(unit, &Kind::Sav, None)
     }
 
     /// Validate a meta as `kind` scoped to `core`.
@@ -254,7 +274,7 @@ impl Meta {
     /// The caller states what it expects, so a battery meta found where a
     /// state meta belongs (or vice versa) is always rejected instead of being
     /// silently accepted.
-    pub fn validate_kind(&self, unit: &Unit, kind: Kind, core: Option<&str>) -> Result<()> {
+    pub fn validate_kind(&self, unit: &Unit, kind: &Kind, core: Option<&str>) -> Result<()> {
         if self.schema != SCHEMA {
             return Err(LinkError::new(
                 ErrorKind::Server,
@@ -264,7 +284,7 @@ impl Meta {
                 ),
             ));
         }
-        if self.kind != kind {
+        if &self.kind != kind {
             return Err(LinkError::new(
                 ErrorKind::Server,
                 format!(
@@ -314,26 +334,31 @@ impl Meta {
         Ok(())
     }
 
-    /// `core` belongs to `state`; `sav` is core-free by design.
-    fn validate_scope(&self, kind: Kind, core: Option<&str>) -> Result<()> {
+    /// `core` belongs to scoped units; `sav` is core-free by design.
+    fn validate_scope(&self, kind: &Kind, core: Option<&str>) -> Result<()> {
         match kind {
-            Kind::State => {
-                let expected = core.ok_or_else(|| {
-                    LinkError::new(ErrorKind::Config, "save state 单元缺少 core 信息")
-                })?;
-                unit::validate_core(expected)?;
-                match self.core.as_deref() {
-                    Some(actual) if actual == expected => Ok(()),
-                    Some(actual) => Err(LinkError::new(
-                        ErrorKind::Server,
-                        format!("云端 meta.json 的 core 不匹配（{actual}，期望 {expected}）"),
-                    )),
-                    None => Err(LinkError::new(
-                        ErrorKind::Server,
-                        "云端 meta.json 缺少 core 字段",
-                    )),
+            Kind::State | Kind::Other(_) => match (core, self.core.as_deref()) {
+                (Some(expected), Some(actual)) => {
+                    unit::validate_core(expected)?;
+                    if actual == expected {
+                        Ok(())
+                    } else {
+                        Err(LinkError::new(
+                            ErrorKind::Server,
+                            format!("云端 meta.json 的 core 不匹配（{actual}，期望 {expected}）"),
+                        ))
+                    }
                 }
-            }
+                (Some(_), None) => Err(LinkError::new(
+                    ErrorKind::Server,
+                    "云端 meta.json 缺少 core 字段",
+                )),
+                (None, None) => Ok(()),
+                (None, Some(_)) => Err(LinkError::new(
+                    ErrorKind::Server,
+                    "无 core 的 save state 单元不应包含 core 字段",
+                )),
+            },
             Kind::Sav => {
                 if self.core.is_some() {
                     return Err(LinkError::new(
@@ -349,7 +374,7 @@ impl Meta {
         }
     }
 
-    fn validate_ring(&self, kind: Kind) -> Result<()> {
+    fn validate_ring(&self, kind: &Kind) -> Result<()> {
         match kind {
             Kind::State => {
                 if self.ring.is_none() {
@@ -369,10 +394,19 @@ impl Meta {
                 }
                 Ok(())
             }
+            Kind::Other(name) => {
+                if self.ring.is_some() {
+                    return Err(LinkError::new(
+                        ErrorKind::Server,
+                        format!("单元 {name} 的 meta.json 不应包含 ring 字段"),
+                    ));
+                }
+                Ok(())
+            }
         }
     }
 
-    fn validate_files(&self, kind: Kind) -> Result<()> {
+    fn validate_files(&self, kind: &Kind) -> Result<()> {
         if self.files.is_empty() {
             return Err(LinkError::new(
                 ErrorKind::Server,
@@ -443,6 +477,15 @@ impl Meta {
                 }
                 Ok(())
             }
+            Kind::Other(name) => {
+                if self.files.is_empty() {
+                    return Err(LinkError::new(
+                        ErrorKind::Server,
+                        format!("单元 {name} 的 meta.json 没有文件条目"),
+                    ));
+                }
+                Ok(())
+            }
         }
     }
 
@@ -456,17 +499,14 @@ impl Meta {
 }
 
 /// File-name whitelist of a unit kind.
-pub fn kind_whitelist(kind: Kind) -> unit::Whitelist {
-    match kind {
-        Kind::State => unit::Whitelist::StateRing,
-        Kind::Sav => unit::Whitelist::SingleSav,
-    }
+pub fn kind_whitelist(kind: &Kind) -> unit::Whitelist {
+    unit::whitelist_for(kind)
 }
 
 /// Optional build/fork marker from the environment; not part of arbitration.
 fn slot_info() -> Option<SlotInfo> {
-    let build = std::env::var("LINKSLOT_SLOT_BUILD").ok()?;
-    let fork = std::env::var("LINKSLOT_SLOT_FORK").unwrap_or_default();
+    let build = crate::identity::meta_build()?;
+    let fork = crate::identity::meta_fork().unwrap_or_default();
     if build.is_empty() && fork.is_empty() {
         return None;
     }
@@ -877,7 +917,7 @@ mod tests {
         assert!(bad.validate_sav(&unit).is_err());
 
         // Asking for a core-scoped battery unit is a caller error.
-        assert!(meta.validate_kind(&unit, Kind::Sav, Some("mgba")).is_err());
+        assert!(meta.validate_kind(&unit, &Kind::Sav, Some("mgba")).is_err());
 
         // A meta without its battery file is invalid.
         let mut bad = meta;

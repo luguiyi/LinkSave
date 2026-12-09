@@ -344,7 +344,7 @@ fn sync_overwrites_a_file_when_the_server_refuses_move_overwrite() {
             .dav
             .file_names()
             .iter()
-            .all(|path| !path.contains(".linkslot-tmp.")),
+            .all(|path| !path.contains(".linksave-tmp.")),
         "temporary files left behind: {:?}",
         harness.dav.file_names()
     );
@@ -1160,7 +1160,7 @@ fn sync_full_reuploads_whole_unit_when_pushing() {
     assert_eq!(puts.len(), 3, "resume + unchanged state + meta: {puts:?}");
     assert!(puts
         .iter()
-        .any(|path| path.contains(&format!("/{stamp1_state}.linkslot-tmp."))));
+        .any(|path| path.contains(&format!("/{stamp1_state}.linksave-tmp."))));
 }
 
 // ---------------------------------------------------------------------------

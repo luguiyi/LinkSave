@@ -300,3 +300,19 @@ fn move_reports_a_server_that_refuses_overwrite() {
     assert_eq!(results[3]["ok"], true, "{results:?}");
     assert_eq!(results[3]["outcome"], "conflict", "{results:?}");
 }
+
+#[test]
+fn caps_reports_the_backend_operations() {
+    let harness = Harness::new("batch-caps");
+    let (code, results, stderr) = run_ops(&harness, &[json!({"op":"caps"})]);
+    assert_eq!(code, 0, "{stderr}");
+    let caps = &results[0]["caps"];
+    for op in ["get", "put", "mkdir", "list", "stat", "delete", "rename"] {
+        assert_eq!(caps[op], true, "caps.{op}: {caps:?}");
+    }
+
+    let (code, results, _) = run_ops(&harness, &[json!({"op":"caps","storage":"missing"})]);
+    assert_eq!(code, 0);
+    assert_eq!(results[0]["ok"], false, "{results:?}");
+    assert_eq!(results[0]["error"], "config", "{results:?}");
+}

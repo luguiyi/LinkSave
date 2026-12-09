@@ -47,6 +47,9 @@ fn updates_values_and_keeps_comments() {
         "tester",
         "--remote-root",
         "/slot2/",
+        "--app",
+        "neutral",
+        "--insecure",
         "--timeout-secs",
         "42",
         "--retries",
@@ -64,6 +67,8 @@ fn updates_values_and_keeps_comments() {
         .collect();
     assert!(names.contains(&"url"), "{names:?}");
     assert!(names.contains(&"remote_root"), "{names:?}");
+    assert!(names.contains(&"app"), "{names:?}");
+    assert!(names.contains(&"insecure"), "{names:?}");
 
     let after = config_text(&harness);
     assert!(
@@ -73,6 +78,8 @@ fn updates_values_and_keeps_comments() {
     assert!(after.contains("url = \"http://127.0.0.1:9000/dav\""));
     assert!(after.contains("username = \"tester\""));
     assert!(after.contains("remote_root = \"/slot2\""));
+    assert!(after.contains("app = \"neutral\""));
+    assert!(after.contains("insecure = true"));
     assert!(after.contains("timeout_secs = 42"));
     assert!(after.contains("retries = 3"));
 
@@ -82,8 +89,35 @@ fn updates_values_and_keeps_comments() {
     let events = json_events(&stdout);
     let data = &last_result(&events)["data"];
     assert_eq!(data["webdav"]["url"], "http://127.0.0.1:9000/dav");
+    assert_eq!(data["app"], "neutral");
+    assert_eq!(data["webdav"]["insecure"], true);
     assert_eq!(data["sync"]["timeout_secs"], 42);
     assert_eq!(data["sync"]["retries"], 3);
+}
+
+#[test]
+fn ca_cert_path_can_be_set_through_config_set() {
+    let harness = Harness::new("config-set-ca");
+    let pem = harness.root.join("private-ca.pem");
+    std::fs::write(&pem, b"-----BEGIN CERTIFICATE-----\n").unwrap();
+    let (code, stdout, stderr) = harness.cli(&[
+        "config",
+        "set",
+        "--ca-cert",
+        pem.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let text = config_text(&harness);
+    assert!(text.contains("ca_cert = "), "{text}");
+    assert!(text.contains("private-ca.pem"), "{text}");
+    let (code, stdout, _) = harness.cli(&["config", "show", "--json"]);
+    assert_eq!(code, 0);
+    let events = json_events(&stdout);
+    assert_eq!(
+        last_result(&events)["data"]["webdav"]["ca_cert"],
+        pem.to_string_lossy().to_string()
+    );
 }
 
 #[test]
@@ -117,8 +151,7 @@ fn rejects_retries_above_config_limit() {
     let harness = Harness::new("config-set-retries");
     init(&harness);
     let before = config_text(&harness);
-    let (code, stdout, stderr) =
-        harness.cli(&["config", "set", "--retries", "6", "--json"]);
+    let (code, stdout, stderr) = harness.cli(&["config", "set", "--retries", "6", "--json"]);
     assert_eq!(code, 3, "{stdout} {stderr}");
     let events = json_events(&stdout);
     assert_eq!(last_result(&events)["error"], "config");
@@ -191,4 +224,64 @@ username = "u"
     let data = &last_result(&events)["data"];
     assert_eq!(data["active"], "other");
     assert_eq!(data["storages"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn updates_frontend_sections_and_show_reports_them() {
+    let harness = Harness::new("config-set-frontend");
+    init(&harness);
+    let (code, stdout, stderr) = harness.cli(&[
+        "config",
+        "set",
+        "--default-profile",
+        "generic",
+        "--device-id",
+        "dev-1",
+        "--identity-user-agent",
+        "App/2",
+        "--config-log-file",
+        "Logs/x.log",
+        "--config-log-level",
+        "debug",
+        "--json",
+    ]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let events = json_events(&stdout);
+    let changed = last_result(&events)["data"]["changed"].as_array().unwrap();
+    for name in [
+        "profile.default",
+        "device.id",
+        "identity.user_agent",
+        "log.file",
+        "log.level",
+    ] {
+        assert!(
+            changed.iter().any(|value| value == name),
+            "missing {name}: {changed:?}"
+        );
+    }
+    let text = config_text(&harness);
+    assert!(text.contains("[profile]"), "{text}");
+    assert!(text.contains("default = \"generic\""), "{text}");
+    assert!(text.contains("user_agent = \"App/2\""), "{text}");
+    assert!(text.contains("level = \"debug\""), "{text}");
+
+    let (code, stdout, stderr) = harness.cli(&["config", "show", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let data = last_result(&json_events(&stdout))["data"].clone();
+    assert_eq!(data["profile"]["default"], "generic");
+    assert_eq!(data["profile"]["effective"], "generic");
+    assert_eq!(data["device_id"], "dev-1");
+    assert_eq!(data["identity"]["user_agent"], "App/2");
+    assert_eq!(data["log"]["file"], "Logs/x.log");
+    assert_eq!(data["log"]["level"], "debug");
+}
+
+#[test]
+fn rejects_an_invalid_config_log_level() {
+    let harness = Harness::new("config-set-bad-level");
+    init(&harness);
+    let (code, stdout, _) = harness.cli(&["config", "set", "--config-log-level", "loud", "--json"]);
+    assert_eq!(code, 3, "{stdout}");
+    assert_eq!(last_result(&json_events(&stdout))["error"], "config");
 }

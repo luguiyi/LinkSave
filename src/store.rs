@@ -4,16 +4,16 @@
 //! FAT32 has no journaled rename, so every multi-file replacement is staged
 //! the project-book way:
 //!
-//! 1. download + verify into `.linkslot-tmp-<uuid>/` (same volume),
-//! 2. move the old whitelist into `.linkslot-backup-<uuid>/`,
-//! 3. write `.linkslot-journal` inside the backup directory listing the files
+//! 1. download + verify into `.linksave-tmp-<uuid>/` (same volume),
+//! 2. move the old whitelist into `.linksave-backup-<uuid>/`,
+//! 3. write `.linksave-journal` inside the backup directory listing the files
 //!    this pull may install (after the originals are safe, before any new file
 //!    is moved in),
 //! 4. move the verified files into place (and, for a file-level diff pull, move
 //!    the unchanged originals straight back),
 //! 5. delete the backup only after everything succeeded.
 //!
-//! A leftover `.linkslot-backup-*` means an interrupted pull; the next pull
+//! A leftover `.linksave-backup-*` means an interrupted pull; the next pull
 //! restores it before doing anything else. The journal lets the restore tell a
 //! half-installed new file (remove it) apart from an original that a crash left
 //! in the unit directory before it could be moved into the backup (keep it).
@@ -24,18 +24,15 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::{fs_error, ErrorKind, LinkError, Result};
+use crate::paths;
 use crate::util;
 
-pub const TMP_PREFIX: &str = ".linkslot-tmp-";
-pub const BACKUP_PREFIX: &str = ".linkslot-backup-";
+pub const TMP_PREFIX: &str = ".linksave-tmp-";
+pub const BACKUP_PREFIX: &str = ".linksave-backup-";
 /// Journal file inside a backup directory (never a whitelist file name).
-pub const JOURNAL_NAME: &str = ".linkslot-journal";
+pub const JOURNAL_NAME: &str = ".linksave-journal";
 pub const CONFLICT_MARKER: &str = ".conflict.";
-pub const LOCK_REL: &str = "linkSlot/Config/linkSlot.lock";
 pub const LOCK_STALE_SECS: u64 = 600;
-
-/// Private per-game work directory for the battery save (never `Saves/`).
-pub const SAV_WORK_DIR_REL: &str = "linkSlot/Config/work";
 pub const SAV_WORK_PREFIX: &str = "sav-";
 /// Downloaded battery file before its atomic rename into `Saves/`.
 pub const SAV_INCOMING: &str = "battery.sav.new";
@@ -248,7 +245,7 @@ fn read_journal(backup: &Path) -> HashSet<String> {
     names
 }
 
-/// Restore one `.linkslot-backup-*` directory into the unit directory.
+/// Restore one `.linksave-backup-*` directory into the unit directory.
 ///
 /// The journal written by [`BackupDir::write_journal`] lists the files this pull
 /// may have installed in the unit directory. Only backed-up originals are
@@ -300,7 +297,7 @@ fn restore_dir(unit_dir: &Path, backup: &Path) -> Result<()> {
     }
 }
 
-/// Recover every leftover `.linkslot-backup-*` in `unit_dir` (interrupted
+/// Recover every leftover `.linksave-backup-*` in `unit_dir` (interrupted
 /// pull). Returns the number of recovered directories.
 pub fn recover_residual_backups(unit_dir: &Path) -> Result<usize> {
     let entries = match std::fs::read_dir(unit_dir) {
@@ -330,7 +327,7 @@ pub fn recover_residual_backups(unit_dir: &Path) -> Result<usize> {
     Ok(dirs.len())
 }
 
-/// Remove stale `.linkslot-tmp-*` directories. Returns the number removed.
+/// Remove stale `.linksave-tmp-*` directories. Returns the number removed.
 pub fn cleanup_residual_temps(unit_dir: &Path) -> Result<usize> {
     let entries = match std::fs::read_dir(unit_dir) {
         Ok(entries) => entries,
@@ -412,7 +409,7 @@ fn conflict_copy_stamped(
 pub fn probe_writable(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)
         .map_err(|err| fs_error(format!("存储卡只读或不可写入（{}）", dir.display()), err))?;
-    let probe = dir.join(format!(".linkslot-write-test-{}", util::unique_suffix()));
+    let probe = dir.join(format!(".linksave-write-test-{}", util::unique_suffix()));
     let result = (|| -> std::io::Result<()> {
         let mut file = File::create(&probe)?;
         file.write_all(b"linkslot")?;
@@ -423,7 +420,7 @@ pub fn probe_writable(dir: &Path) -> Result<()> {
     result.map_err(|err| fs_error("存储卡只读或不可写入", err))
 }
 
-/// One linkSlot sync at a time (global, not per unit).
+/// One LinkSave sync at a time (global, not per unit).
 #[derive(Debug)]
 pub struct UnitLock {
     path: PathBuf,
@@ -432,7 +429,7 @@ pub struct UnitLock {
 
 impl UnitLock {
     pub fn acquire(root: &Path) -> Result<UnitLock> {
-        let path = root.join(LOCK_REL);
+        let path = paths::lock_file(root);
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)
                 .map_err(|err| fs_error(format!("无法创建目录 {}", dir.display()), err))?;
@@ -516,13 +513,12 @@ impl Drop for UnitLock {
 // games' save files. The battery unit is a single file, downloaded into a
 // private work directory and installed with one rename.
 
-/// `<root>/linkSlot/Config/work/sav-<rom_sha256>/`.
+/// `<data-dir>/Config/work/sav-<rom_sha256>/` (`<root>/linkSlot/...` by default).
 ///
 /// The ROM digest keeps different games apart and keeps Chinese names out of
 /// the path; the directory is only ever touched by that one unit.
 pub fn sav_work_dir(root: &Path, digest: &str) -> PathBuf {
-    root.join(SAV_WORK_DIR_REL)
-        .join(format!("{SAV_WORK_PREFIX}{digest}"))
+    paths::sav_work_dir(root).join(format!("{SAV_WORK_PREFIX}{digest}"))
 }
 
 /// Create the unit's work directory and drop leftovers of an interrupted
@@ -931,7 +927,7 @@ mod tests {
     #[test]
     fn stale_lock_is_reclaimed() {
         let root = temp_root("stale");
-        let path = root.join(LOCK_REL);
+        let path = paths::lock_file(&root);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, b"pid=1").unwrap();
         let old =
@@ -947,7 +943,7 @@ mod tests {
     #[test]
     fn lock_owner_is_parsed_from_content() {
         let root = temp_root("owner");
-        let path = root.join("linkSlot.lock");
+        let path = root.join("linksave.lock");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, b"pid=4242\nstarted=2026-10-20T10:00:00Z\n").unwrap();
         assert_eq!(lock_owner(&path), Some(4242));
@@ -962,7 +958,7 @@ mod tests {
     #[test]
     fn dead_pid_lock_is_reclaimed_immediately() {
         let root = temp_root("deadowner");
-        let path = root.join(LOCK_REL);
+        let path = paths::lock_file(&root);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         // 999999 is not a valid live PID on the device.
         std::fs::write(&path, b"pid=999999\nstarted=2026-10-20T10:00:00Z\n").unwrap();
@@ -980,7 +976,7 @@ mod tests {
         let dir = sav_work_dir(root, DIGEST);
         assert_eq!(
             dir,
-            PathBuf::from(format!("/mnt/sdcard/linkSlot/Config/work/sav-{DIGEST}"))
+            PathBuf::from(format!("/mnt/sdcard/linksave/Config/work/sav-{DIGEST}"))
         );
         assert!(!dir.to_string_lossy().contains("合金弹头"));
         // Another ROM gets its own directory.

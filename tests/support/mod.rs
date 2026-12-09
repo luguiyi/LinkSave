@@ -21,7 +21,6 @@ use linksave::cache::{self, Cache, RemoteRef};
 use linksave::config::Config;
 use linksave::hash;
 use linksave::meta::Meta;
-use linksave::net::NetMode;
 use linksave::output::{Outcome, Reporter};
 use linksave::sync::{self, Ctx, PullOptions, PushOptions, SyncOptions};
 use linksave::unit::{Layout, Unit, UnitSpec, LAYOUT_NAME};
@@ -95,6 +94,7 @@ pub struct RequestRecord {
     pub path: String,
     pub auth: Option<String>,
     pub destination: Option<String>,
+    pub user_agent: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -352,6 +352,7 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<Mutex<DavState>>) {
     let path = decode_target(&target);
     let auth = headers.get("authorization").cloned();
     let destination = headers.get("destination").map(|dest| decode_target(dest));
+    let user_agent = headers.get("user-agent").cloned();
 
     let mut state = state.lock().unwrap();
     state.requests.push(RequestRecord {
@@ -360,6 +361,7 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<Mutex<DavState>>) {
         path: path.clone(),
         auth: auth.clone(),
         destination: destination.clone(),
+        user_agent,
     });
 
     // Injected failures (retry tests).
@@ -742,12 +744,16 @@ impl Harness {
         let dir = TestDir::new(tag);
         let root = dir.path().join("sd");
         std::fs::create_dir_all(&root).unwrap();
+        // Existing fixtures keep the legacy linkSlot private namespace; the
+        // neutral default (`linksave`) is covered by dedicated CLI tests.
+        linksave::paths::install(Some(PathBuf::from("linkSlot")));
         let dav = MockDav::start();
         let config_path = root.join("linkSlot/Config/config.toml");
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         let text = format!(
             r#"[webdav]
 url = "{}"
+app = "linkSlot"
 remote_root = "/linkSlot"
 username = "user"
 password = "pass"
@@ -760,17 +766,14 @@ timeout_secs = 10
 retries = {retries}
 keep_remote = {keep_remote}
 
-[wifi]
-manage = false
-ssid = ""
-psk = ""
-timeout_secs = 5
+[profile]
+default = "linkslot"
 "#,
             dav.url()
         );
         std::fs::write(&config_path, text).unwrap();
         let config = Config::load(&root, None).unwrap();
-        let ctx = Ctx::new(root.clone()).with_net_mode(NetMode::Skip);
+        let ctx = Ctx::new(root.clone());
         // The card always has the fixed fixture ROM the CLI can auto-discover.
         let games = root.join("Games").join("GBA");
         std::fs::create_dir_all(&games).unwrap();
@@ -1331,6 +1334,8 @@ timeout_secs = 5
         let mut full: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
         full.push("--root".to_string());
         full.push(self.root.to_string_lossy().to_string());
+        full.push("--data-dir".to_string());
+        full.push("linkSlot".to_string());
         full.push("--config".to_string());
         full.push(self.config.path.to_string_lossy().to_string());
         let mut stdout: Vec<u8> = Vec::new();

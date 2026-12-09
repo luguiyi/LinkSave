@@ -2,7 +2,7 @@
 //!
 //! Locally a save-state unit is `<root>/States/<platform>/<core>/<game>/`; the
 //! whitelist is `resume.state` plus `<stamp>.state` / `<stamp>.png` pairs.
-//! Everything else (`resume-refused-*`, `.*.tmp`, `.linkslot-*`, unknown files)
+//! Everything else (`resume-refused-*`, `.*.tmp`, `.linksave-*`, unknown files)
 //! is local-only and must never be uploaded or deleted.
 //!
 //! The cloud identity is the *full-file SHA-256 of the ROM*:
@@ -78,7 +78,6 @@ pub const NO_SCOPE: &str = "-";
 /// Layout marker at the remote root; the first thing a client validates.
 pub const LAYOUT_NAME: &str = "layout.json";
 pub const LAYOUT_VERSION: u32 = 2;
-pub const LAYOUT_APP: &str = "linkSlot";
 
 const FAT_ILLEGAL: [char; 9] = ['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
 const GAME_MAX_BYTES: usize = 200;
@@ -95,20 +94,42 @@ pub struct Unit {
     pub platform: String,
     pub emulator: String,
     pub game: String,
+    /// `--label` for a `scope = "label"` profile (multi-slot state).
+    pub label: Option<String>,
     pub rom_sha256: Option<String>,
 }
 
 impl Unit {
     pub fn new(platform: &str, emulator: &str, game: &str) -> Result<Self> {
         validate_platform(platform)?;
-        validate_emulator(platform, emulator)?;
+        if crate::profile::requires_core() {
+            if emulator.is_empty() {
+                return Err(LinkError::config("缺少 --emulator 参数"));
+            }
+            validate_emulator(platform, emulator)?;
+        }
         validate_game(game)?;
         Ok(Unit {
             platform: platform.to_string(),
             emulator: emulator.to_string(),
             game: game.to_string(),
+            label: None,
             rom_sha256: None,
         })
+    }
+
+    /// Attach the `--label` scope value (only valid for `scope = "label"`).
+    pub fn with_label(mut self, label: Option<&str>) -> Result<Self> {
+        if let Some(label) = label {
+            validate_label(label)?;
+            self.label = Some(label.to_string());
+        }
+        Ok(self)
+    }
+
+    /// Value of the state unit's scope segment: label when present, else core.
+    pub fn scope_value(&self) -> &str {
+        self.label.as_deref().unwrap_or(&self.emulator)
     }
 
     /// Attach the ROM identity. Accepts `sha256:<hex>` or bare hex in any
@@ -138,8 +159,20 @@ impl Unit {
         }
     }
 
-    /// Local battery save Slot uses: `<root>/Saves/<platform>/<game>.sav`.
+    /// Local battery save path.
+    ///
+    /// A profile can point `units.sav.local` anywhere under the roots; without
+    /// one the historical `<root>/Saves/<platform>/<game>.sav` is used.
     pub fn local_sav_path(&self, root: &Path) -> PathBuf {
+        if let Some(template) = crate::profile::sav_local_template() {
+            return crate::profile::expand_local(
+                &template,
+                &self.platform,
+                self.scope_value(),
+                &self.game,
+                root,
+            );
+        }
         self.sav_dir(root)
             .join(format!("{}.{}", self.game, SAV_EXT))
     }
@@ -160,34 +193,79 @@ impl Unit {
     ///
     /// The game name is deliberately not part of it — v0.0.10 dropped the
     /// game-name identity, so a unit without a ROM SHA-256 has no id at all.
+    /// A core-less state profile renders the scope as `-`; a label profile
+    /// renders the label.
     pub fn id(&self) -> Result<String> {
+        let scope = if crate::profile::state_scope_is_none() {
+            NO_SCOPE
+        } else {
+            self.scope_value()
+        };
         Ok(format!(
             "{}/{}/{}",
-            self.platform,
-            self.emulator,
+            crate::profile::cloud_platform(&self.platform),
+            scope,
             self.require_rom_sha256()?
         ))
     }
 
-    /// Path under the card root: `<root>/States/<platform>/<emulator>/<game>`.
-    /// The local directory always uses the game name, even for hash units.
+    /// Directory of the ring state unit (`States/<platform>/<emulator>/<game>`
+    /// by default). A profile `units.state.local` ending in `/` overrides it.
     pub fn local_dir(&self, root: &Path) -> PathBuf {
+        if let Some(template) = crate::profile::state_local_template() {
+            if template.ends_with('/') {
+                return crate::profile::expand_local(
+                    &template,
+                    &self.platform,
+                    self.scope_value(),
+                    &self.game,
+                    root,
+                );
+            }
+        }
         root.join(crate::layout::states_root())
             .join(&self.platform)
             .join(&self.emulator)
             .join(&self.game)
     }
 
-    /// `<states_root>/<platform>/<game>.state` — the single-file layout.
+    /// `<states_root>/<platform>/<game>.state` by default; a profile
+    /// `units.state.local` that is a file path overrides it.
     pub fn local_state_file(&self, root: &Path) -> PathBuf {
+        if let Some(template) = crate::profile::state_local_template() {
+            if !template.ends_with('/') {
+                return crate::profile::expand_local(
+                    &template,
+                    &self.platform,
+                    self.scope_value(),
+                    &self.game,
+                    root,
+                );
+            }
+        }
         root.join(crate::layout::states_root())
             .join(&self.platform)
             .join(format!("{}.state", self.game))
     }
 
-    /// Parent directory (`States/<platform>/<emulator>`), used for conflict
-    /// copies which live next to the unit directory.
+    /// Parent directory of the state unit, used for conflict copies.
+    ///
+    /// Profile templates can place the unit anywhere under the roots, so the
+    /// parent is derived from the expanded template rather than from the
+    /// historical `States/<platform>/<emulator>` path.
     pub fn local_parent(&self, root: &Path) -> PathBuf {
+        if let Some(template) = crate::profile::state_local_template() {
+            let path = crate::profile::expand_local(
+                &template,
+                &self.platform,
+                self.scope_value(),
+                &self.game,
+                root,
+            );
+            if let Some(parent) = path.parent() {
+                return parent.to_path_buf();
+            }
+        }
         root.join(crate::layout::states_root())
             .join(&self.platform)
             .join(&self.emulator)
@@ -208,7 +286,7 @@ impl Unit {
     /// configuration error rather than a game-name fall-back.
     pub fn try_remote_segments(&self) -> Result<Vec<String>> {
         Ok(vec![
-            self.platform.clone(),
+            crate::profile::cloud_platform(&self.platform),
             self.require_rom_sha256()?.to_string(),
         ])
     }
@@ -233,13 +311,13 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// The layout this build writes: `{"layout":1,"app":"linkSlot",
-    /// "units":["state","sav"]}`.
+    /// The layout this build writes: `{"layout":2,"app":<configured>,
+    /// "units":[...]}`.
     pub fn current() -> Layout {
         Layout {
             layout: LAYOUT_VERSION,
-            app: LAYOUT_APP.to_string(),
-            units: Kind::ALL
+            app: crate::layout::app(),
+            units: Kind::all()
                 .iter()
                 .map(|kind| kind.as_str().to_string())
                 .collect(),
@@ -282,16 +360,17 @@ impl Layout {
                 ),
             ));
         }
-        if self.app != LAYOUT_APP {
+        let expected_app = crate::layout::app();
+        if self.app != expected_app {
             return Err(LinkError::new(
                 ErrorKind::Verify,
                 format!(
-                    "云端 layout.json 属于其它应用（{:?}，期望 {LAYOUT_APP:?}）",
+                    "云端 layout.json 属于其它应用（{:?}，期望 {expected_app:?}）",
                     self.app
                 ),
             ));
         }
-        for kind in Kind::ALL {
+        for kind in Kind::all() {
             if !self.units.iter().any(|unit| unit == kind.as_str()) {
                 return Err(LinkError::new(
                     ErrorKind::Verify,
@@ -309,39 +388,72 @@ impl Layout {
 
 /// Which kind of data a sync unit carries.
 ///
-/// The cloud directory is named after this value (`state/`, `sav/`), and
-/// `meta.json` records it so a state meta can never be read as a battery meta
-/// (or the other way round).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// `state` and `sav` are built in; a profile may declare additional units by
+/// name. The cloud directory is named after this value, and `meta.json`
+/// records it so one unit can never be read as another.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Kind {
     /// Save states (`resume.state` + ring files + thumbnails).
     #[default]
     State,
     /// Battery save (`battery.sav`), shared by every core of one ROM.
     Sav,
+    /// A profile-declared unit (the name is its cloud directory).
+    Other(String),
 }
 
 impl Kind {
-    pub const ALL: [Kind; 2] = [Kind::State, Kind::Sav];
+    /// Units the active profile declares, `state`/`sav` first.
+    pub fn all() -> Vec<Kind> {
+        crate::profile::unit_names()
+            .into_iter()
+            .filter_map(|name| Kind::parse_any(&name))
+            .collect()
+    }
 
-    pub fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
             Kind::State => STATE_DIR,
             Kind::Sav => SAV_DIR,
+            Kind::Other(name) => name.as_str(),
         }
     }
 
     /// Cloud directory name; identical to [`Kind::as_str`].
-    pub fn dir_name(self) -> &'static str {
+    pub fn dir_name(&self) -> &str {
         self.as_str()
     }
 
+    /// Parser for CLI values: built-ins plus units the active profile declares.
     pub fn parse(value: &str) -> Option<Kind> {
         match value {
             STATE_DIR => Some(Kind::State),
             SAV_DIR => Some(Kind::Sav),
+            _ if crate::profile::unit_names()
+                .iter()
+                .any(|name| name == value) =>
+            {
+                Some(Kind::Other(value.to_string()))
+            }
             _ => None,
         }
+    }
+
+    /// Lenient parser for cache/meta documents: also accepts profile unit names.
+    pub fn parse_any(value: &str) -> Option<Kind> {
+        if let Some(kind) = Kind::parse(value) {
+            return Some(kind);
+        }
+        validate_unit_name(value).ok()?;
+        Some(Kind::Other(value.to_string()))
+    }
+
+    pub fn is_state(&self) -> bool {
+        matches!(self, Kind::State)
+    }
+
+    pub fn is_sav(&self) -> bool {
+        matches!(self, Kind::Sav)
     }
 }
 
@@ -360,8 +472,10 @@ impl Serialize for Kind {
 impl<'de> Deserialize<'de> for Kind {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         let value = String::deserialize(deserializer)?;
-        Kind::parse(&value).ok_or_else(|| {
-            de::Error::custom(format!("未知的同步单元类型 {value:?}（支持 state/sav）"))
+        Kind::parse_any(&value).ok_or_else(|| {
+            de::Error::custom(format!(
+                "未知的同步单元类型 {value:?}（期望 state/sav 或 profile 声明的 [a-z0-9_-] 名称）"
+            ))
         })
     }
 }
@@ -371,21 +485,24 @@ impl<'de> Deserialize<'de> for Kind {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Scope {
     Core(String),
+    /// `scope = "label"`: the segment is a user-supplied slot label.
+    Label(String),
     None,
 }
 
 impl Scope {
+    /// The path segment value: core id or label. `None` for scope-less units.
     pub fn core(&self) -> Option<&str> {
         match self {
-            Scope::Core(core) => Some(core),
+            Scope::Core(core) | Scope::Label(core) => Some(core),
             Scope::None => None,
         }
     }
 
-    /// Extra cloud path segment (`state/<core>/`), empty for [`Scope::None`].
+    /// Extra cloud path segment (`state/<scope>/`), empty for [`Scope::None`].
     pub fn segments(&self) -> Vec<String> {
         match self {
-            Scope::Core(core) => vec![core.clone()],
+            Scope::Core(core) | Scope::Label(core) => vec![core.clone()],
             Scope::None => Vec::new(),
         }
     }
@@ -422,7 +539,7 @@ impl LocalTarget {
 }
 
 /// Which local/cloud file names a unit owns.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Whitelist {
     /// `resume.state`, `<stamp>.state` and `<stamp>.png` (thumbnail only when
     /// its state exists).
@@ -431,13 +548,18 @@ pub enum Whitelist {
     /// game-name file `<game>.sav`. `meta.json` validation narrows this to the
     /// name the meta itself declares.
     SingleSav,
+    /// Profile-declared glob patterns for a ring-style state unit.
+    Patterns {
+        patterns: Vec<String>,
+        thumbnails: Vec<String>,
+    },
 }
 
 impl Whitelist {
     /// Whether `name` belongs to the unit. A battery file is never a state file
     /// and a state file is never a battery file, so the two kinds can never
     /// claim each other's data.
-    pub fn allows(self, name: &str) -> bool {
+    pub fn allows(&self, name: &str) -> bool {
         match self {
             Whitelist::StateRing => is_meta_file_name(name),
             Whitelist::SingleSav => {
@@ -446,7 +568,74 @@ impl Whitelist {
                     && !name.contains('/')
                     && !name.contains('\\')
             }
+            Whitelist::Patterns { patterns, .. } => {
+                patterns.iter().any(|pattern| glob_match(pattern, name))
+            }
         }
+    }
+
+    /// `true` when `name` is a thumbnail under the profile patterns.
+    pub fn is_thumbnail(&self, name: &str) -> bool {
+        match self {
+            Whitelist::Patterns { thumbnails, .. } => {
+                thumbnails.iter().any(|pattern| glob_match(pattern, name))
+            }
+            _ => png_stamp(name).is_some(),
+        }
+    }
+}
+
+/// Minimal `*`/`?` glob matcher for profile file patterns.
+///
+/// `*` matches any sequence (including empty), `?` exactly one character. The
+/// pattern and name are byte-wise; profile names are validated to be safe FAT
+/// file names, so this is only about classification, never path traversal.
+pub fn glob_match(pattern: &str, name: &str) -> bool {
+    fn matches(pattern: &[u8], name: &[u8]) -> bool {
+        match pattern.split_first() {
+            Some((b'*', rest)) => {
+                let mut index = 0;
+                loop {
+                    if matches(rest, &name[index..]) {
+                        return true;
+                    }
+                    if index == name.len() {
+                        return false;
+                    }
+                    index += 1;
+                }
+            }
+            Some((b'?', rest)) => !name.is_empty() && matches(rest, &name[1..]),
+            Some((byte, rest)) => {
+                name.first().is_some_and(|candidate| candidate == byte) && matches(rest, &name[1..])
+            }
+            None => name.is_empty(),
+        }
+    }
+    matches(pattern.as_bytes(), name.as_bytes())
+}
+
+/// Whitelist for a unit kind, honouring the active profile's `files` patterns.
+pub fn whitelist_for(kind: &Kind) -> Whitelist {
+    match kind {
+        Kind::State => match crate::profile::state_files() {
+            Some(files) if !files.patterns.is_empty() => Whitelist::Patterns {
+                patterns: files.patterns,
+                thumbnails: files.thumbnail,
+            },
+            _ => Whitelist::StateRing,
+        },
+        Kind::Sav => Whitelist::SingleSav,
+        Kind::Other(name) => match crate::profile::unit_files(name) {
+            Some(files) if !files.patterns.is_empty() => Whitelist::Patterns {
+                patterns: files.patterns,
+                thumbnails: files.thumbnail,
+            },
+            _ => Whitelist::Patterns {
+                patterns: vec!["*".to_string()],
+                thumbnails: Vec::new(),
+            },
+        },
     }
 }
 
@@ -471,9 +660,8 @@ pub enum ConflictCopy {
 /// transfer strategy and conflict-copy rule.
 ///
 /// `Unit` stays the *game* identity (platform/emulator/game/ROM hash); a
-/// `UnitSpec` adds the unit kind on top. Adding a future unit (cheats, config)
-/// means adding a [`Kind`] value and one constructor here, not changing the
-/// cloud layout.
+/// `UnitSpec` adds the unit kind on top. Profile-declared single-file units
+/// reuse [`UnitSpec::other`], so adding one never changes the cloud layout.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnitSpec {
     pub kind: Kind,
@@ -493,12 +681,17 @@ impl UnitSpec {
     /// (`States/<p>/<game>.state`) but the cloud layout is unchanged
     /// (`resume.state` in the same `state/<core>/` directory).
     pub fn state(unit: &Unit, root: &Path) -> UnitSpec {
+        let scope = match crate::profile::state_scope().as_str() {
+            "none" => Scope::None,
+            "label" => Scope::Label(unit.scope_value().to_string()),
+            _ => Scope::Core(unit.emulator.clone()),
+        };
         if crate::layout::is_single_state() {
             return UnitSpec {
                 kind: Kind::State,
-                scope: Scope::Core(unit.emulator.clone()),
+                scope,
                 local: LocalTarget::File(unit.local_state_file(root)),
-                whitelist: Whitelist::StateRing,
+                whitelist: whitelist_for(&Kind::State),
                 transfer: Transfer::SingleFileRename,
                 conflict_copy: ConflictCopy::File,
                 required_for_push: true,
@@ -506,12 +699,66 @@ impl UnitSpec {
         }
         UnitSpec {
             kind: Kind::State,
-            scope: Scope::Core(unit.emulator.clone()),
+            scope,
             local: LocalTarget::Dir(unit.local_dir(root)),
-            whitelist: Whitelist::StateRing,
+            whitelist: whitelist_for(&Kind::State),
             transfer: Transfer::MultiFileJournal,
             conflict_copy: ConflictCopy::Dir,
             required_for_push: true,
+        }
+    }
+
+    /// A profile-declared unit: a single file, or a directory when the local
+    /// template ends in `/` (`layout:"ring"`), in which case every file
+    /// matching `files.match` is synchronized.
+    pub fn other(kind: Kind, unit: &Unit, root: &Path) -> UnitSpec {
+        let name = kind.as_str().to_string();
+        let template = crate::profile::unit_local_template(&name);
+        let template_is_dir = template.as_deref().is_some_and(|text| text.ends_with('/'));
+        let local = match &template {
+            Some(template) => {
+                let path = crate::profile::expand_local(
+                    template,
+                    &unit.platform,
+                    unit.scope_value(),
+                    &unit.game,
+                    root,
+                );
+                if template_is_dir {
+                    LocalTarget::Dir(path)
+                } else {
+                    LocalTarget::File(path)
+                }
+            }
+            // Unreachable while a profile must declare the unit; keep a
+            // deterministic path so a foreign cache entry can never panic.
+            None => LocalTarget::File(
+                root.join(crate::layout::states_root())
+                    .join(&unit.platform)
+                    .join(format!("{}.{}", unit.game, name)),
+            ),
+        };
+        let scope = match crate::profile::unit_scope(&name).as_deref() {
+            Some("core") => Scope::Core(unit.emulator.clone()),
+            Some("label") => Scope::Label(unit.scope_value().to_string()),
+            _ => Scope::None,
+        };
+        UnitSpec {
+            kind,
+            scope,
+            local,
+            whitelist: whitelist_for(&Kind::Other(name)),
+            transfer: if template_is_dir {
+                Transfer::MultiFileJournal
+            } else {
+                Transfer::SingleFileRename
+            },
+            conflict_copy: if template_is_dir {
+                ConflictCopy::Dir
+            } else {
+                ConflictCopy::File
+            },
+            required_for_push: !template_is_dir,
         }
     }
 
@@ -534,6 +781,7 @@ impl UnitSpec {
         match kind {
             Kind::State => UnitSpec::state(unit, root),
             Kind::Sav => UnitSpec::sav(unit, root),
+            Kind::Other(_) => UnitSpec::other(kind, unit, root),
         }
     }
 
@@ -544,7 +792,10 @@ impl UnitSpec {
     /// configuration error, never a silent fall-back to the game name.
     pub fn remote_segments(&self, unit: &Unit) -> Result<Vec<String>> {
         let digest = unit.require_rom_sha256()?;
-        let mut segments = vec![unit.platform.clone(), digest.to_string()];
+        let mut segments = vec![
+            crate::profile::cloud_platform(&unit.platform),
+            digest.to_string(),
+        ];
         segments.push(self.kind.dir_name().to_string());
         segments.extend(self.scope.segments());
         Ok(segments)
@@ -557,9 +808,12 @@ impl UnitSpec {
     /// stands for "no scope" (a core id can never start with `-`).
     pub fn key(&self, unit: &Unit) -> Result<String> {
         let digest = unit.require_rom_sha256()?;
-        let mut parts = vec![self.kind.as_str().to_string(), unit.platform.clone()];
+        let mut parts = vec![
+            self.kind.as_str().to_string(),
+            crate::profile::cloud_platform(&unit.platform),
+        ];
         match &self.scope {
-            Scope::Core(core) => parts.push(core.clone()),
+            Scope::Core(core) | Scope::Label(core) => parts.push(core.clone()),
             Scope::None => parts.push(NO_SCOPE.to_string()),
         }
         parts.push(digest.to_string());
@@ -567,7 +821,20 @@ impl UnitSpec {
     }
 }
 
+/// Scope segment of a state unit under the active profile: `Some(core/label)`
+/// for core- or label-scoped profiles, `None` for `scope = "none"`.
+pub fn state_core(unit: &Unit) -> Option<String> {
+    if crate::profile::state_scope_is_none() {
+        None
+    } else {
+        Some(unit.scope_value().to_string())
+    }
+}
+
 pub fn validate_platform(platform: &str) -> Result<()> {
+    if let Some(verdict) = crate::profile::check_platform(platform) {
+        return verdict;
+    }
     let custom = crate::model::custom::with(|custom| {
         custom.is_some_and(|models| models.platform(platform).is_some())
     });
@@ -588,6 +855,9 @@ pub fn validate_platform(platform: &str) -> Result<()> {
 }
 
 pub fn validate_emulator(platform: &str, emulator: &str) -> Result<()> {
+    if let Some(verdict) = crate::profile::check_pair(platform, emulator) {
+        return verdict;
+    }
     if let Some(verdict) = crate::model::custom::with(|custom| {
         custom.and_then(|models| models.check_pair(platform, emulator))
     }) {
@@ -632,6 +902,37 @@ pub fn validate_core(core: &str) -> Result<()> {
     if !chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-') {
         return Err(LinkError::config(format!(
             "core 只能包含字母、数字、_ 和 -，收到 {core:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate a `--label` scope segment. Labels share core's FAT-safe rules.
+pub fn validate_label(label: &str) -> Result<()> {
+    validate_core(label).map_err(|err| LinkError::config(err.message().replace("core", "label")))
+}
+
+/// Validate a profile-declared unit name (`[a-z0-9][a-z0-9_-]*`, ≤ 32 bytes).
+pub fn validate_unit_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err(LinkError::config("unit 名不能为空"));
+    }
+    if name.len() > CORE_MAX_BYTES {
+        return Err(LinkError::config(format!(
+            "unit 名过长（{} 字节，上限 {CORE_MAX_BYTES}）",
+            name.len()
+        )));
+    }
+    let mut chars = name.chars();
+    if !chars
+        .next()
+        .is_some_and(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit())
+    {
+        return Err(LinkError::config("unit 名必须以小写字母或数字开头"));
+    }
+    if !chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' || ch == '-') {
+        return Err(LinkError::config(format!(
+            "unit 名只能包含小写字母、数字、_ 和 -，收到 {name:?}"
         )));
     }
     Ok(())
@@ -717,6 +1018,42 @@ pub fn scan_dir(dir: &Path) -> Result<Scan> {
     let mut files = Vec::new();
     let mut has_resume = false;
     let mut ring_count = 0usize;
+
+    if let Some(def) = crate::profile::state_files().filter(|def| !def.patterns.is_empty()) {
+        let primary = def.primary.as_deref().unwrap_or(RESUME);
+        for name in names {
+            if !def
+                .patterns
+                .iter()
+                .any(|pattern| glob_match(pattern, &name))
+            {
+                continue;
+            }
+            let path = dir.join(&name);
+            let size = match std::fs::metadata(&path) {
+                Ok(meta) => meta.len(),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(fs_error(format!("无法读取 {}", path.display()), err)),
+            };
+            if name == primary {
+                has_resume = true;
+            } else if !def
+                .thumbnail
+                .iter()
+                .any(|pattern| glob_match(pattern, &name))
+            {
+                ring_count += 1;
+            }
+            files.push(ScanFile { name, path, size });
+        }
+        files.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+        return Ok(Scan {
+            files,
+            has_resume,
+            ring_count,
+        });
+    }
+
     let states: std::collections::HashSet<String> = names
         .iter()
         .filter_map(|name| state_stamp(name).map(str::to_string))
@@ -764,10 +1101,9 @@ pub struct FileScan {
     pub size: u64,
 }
 
-/// Locate `<states_root>/<platform>/<game>.state`, if it exists.
-pub fn scan_state_file(root: &Path, unit: &Unit) -> Result<Option<FileScan>> {
-    let path = unit.local_state_file(root);
-    let meta = match std::fs::metadata(&path) {
+/// Stat one local file; a missing file is `Ok(None)`, a directory is an error.
+pub fn scan_file_path(path: &Path) -> Result<Option<FileScan>> {
+    let meta = match std::fs::metadata(path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(fs_error(format!("无法读取 {}", path.display()), err)),
@@ -779,9 +1115,14 @@ pub fn scan_state_file(root: &Path, unit: &Unit) -> Result<Option<FileScan>> {
         ));
     }
     Ok(Some(FileScan {
-        path,
+        path: path.to_path_buf(),
         size: meta.len(),
     }))
+}
+
+/// Locate `<states_root>/<platform>/<game>.state`, if it exists.
+pub fn scan_state_file(root: &Path, unit: &Unit) -> Result<Option<FileScan>> {
+    scan_file_path(&unit.local_state_file(root))
 }
 
 /// Scan using the unit identity. Under `--layout generic` the whole unit is
@@ -803,6 +1144,94 @@ pub fn scan(root: &Path, unit: &Unit) -> Result<Scan> {
         };
     }
     scan_dir(&unit.local_dir(root))
+}
+
+/// Scan a unit directory using the profile patterns of `kind` (multi-file
+/// extra units). Only files matching `files.match` are returned; unknown files
+/// are ignored.
+pub fn scan_dir_for_unit(dir: &Path, kind: &Kind) -> Result<Scan> {
+    let (patterns, thumbnails) = match kind {
+        Kind::Other(name) => match crate::profile::unit_files(name) {
+            Some(files) if !files.patterns.is_empty() => (files.patterns, files.thumbnail),
+            _ => (vec!["*".to_string()], Vec::new()),
+        },
+        _ => return scan_dir(dir),
+    };
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Scan::default()),
+        Err(err) => return Err(fs_error(format!("无法读取目录 {}", dir.display()), err)),
+    };
+    let mut files = Vec::new();
+    let mut ring_count = 0usize;
+    for entry in entries {
+        let entry =
+            entry.map_err(|err| fs_error(format!("无法读取目录 {}", dir.display()), err))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|err| fs_error(format!("无法读取 {}", entry.path().display()), err))?;
+        if !file_type.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if !patterns.iter().any(|pattern| glob_match(pattern, &name)) {
+            continue;
+        }
+        let path = dir.join(&name);
+        let size = match std::fs::metadata(&path) {
+            Ok(meta) => meta.len(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(fs_error(format!("无法读取 {}", path.display()), err)),
+        };
+        if !thumbnails.iter().any(|pattern| glob_match(pattern, &name)) {
+            ring_count += 1;
+        }
+        files.push(ScanFile { name, path, size });
+    }
+    files.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+    Ok(Scan {
+        files,
+        has_resume: false,
+        ring_count,
+    })
+}
+
+/// All local files the pull path is allowed to replace/delete for a multi-file
+/// extra unit (profile `files.match`).
+pub fn local_replaceable_files_for(dir: &Path, kind: &Kind) -> Result<Vec<(String, PathBuf)>> {
+    let Kind::Other(unit_name) = kind else {
+        return local_replaceable_files(dir);
+    };
+    let patterns = match crate::profile::unit_files(unit_name) {
+        Some(files) if !files.patterns.is_empty() => files.patterns,
+        _ => vec!["*".to_string()],
+    };
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(fs_error(format!("无法读取目录 {}", dir.display()), err)),
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry =
+            entry.map_err(|err| fs_error(format!("无法读取目录 {}", dir.display()), err))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|err| fs_error(format!("无法读取 {}", entry.path().display()), err))?;
+        if !file_type.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if patterns.iter().any(|pattern| glob_match(pattern, &name)) {
+            out.push((name, entry.path()));
+        }
+    }
+    out.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    Ok(out)
 }
 
 /// All local files the pull path is allowed to replace or delete: the push
@@ -827,7 +1256,14 @@ pub fn local_replaceable_files(dir: &Path) -> Result<Vec<(String, PathBuf)>> {
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
-        if name == RESUME || state_stamp(&name).is_some() || png_stamp(&name).is_some() {
+        let allowed = match crate::profile::state_files().filter(|def| !def.patterns.is_empty()) {
+            Some(def) => def
+                .patterns
+                .iter()
+                .any(|pattern| glob_match(pattern, &name)),
+            None => name == RESUME || state_stamp(&name).is_some() || png_stamp(&name).is_some(),
+        };
+        if allowed {
             out.push((name, entry.path()));
         }
     }
@@ -908,10 +1344,18 @@ pub struct SavScan {
 /// never listed, filtered or cleaned here. A missing file is `Ok(None)`; an
 /// unreadable file or a non-file at one of the two paths is an `Fs` error.
 pub fn scan_sav(root: &Path, unit: &Unit) -> Result<Option<SavScan>> {
-    for (path, source) in [
-        (unit.local_sav_path(root), SavSource::Sav),
-        (unit.local_srm_path(root), SavSource::Srm),
-    ] {
+    let primary = unit.local_sav_path(root);
+    let mut candidates = vec![(primary.clone(), SavSource::Sav)];
+    match crate::profile::sav_local_template() {
+        // A profile local path is authoritative; only the historical `.sav`
+        // shape gets the `.srm` read fallback.
+        Some(template) if template.ends_with(".sav") => {
+            candidates.push((primary.with_extension(SRM_EXT), SavSource::Srm));
+        }
+        Some(_) => {}
+        None => candidates.push((unit.local_srm_path(root), SavSource::Srm)),
+    }
+    for (path, source) in candidates {
         let meta = match std::fs::metadata(&path) {
             Ok(meta) => meta,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
@@ -1136,7 +1580,7 @@ mod tests {
         write(&dir, "2026-10-18_08-00-00.png", b"png-orphan");
         write(&dir, "resume-refused-2026-10-20_09-58-11.state", b"old");
         write(&dir, ".resume.state.123.0.tmp", b"tmp");
-        let backup_dir = dir.join(".linkslot-backup-abc");
+        let backup_dir = dir.join(".linksave-backup-abc");
         std::fs::create_dir_all(&backup_dir).unwrap();
         std::fs::write(backup_dir.join("resume.state"), b"bak").unwrap();
         write(&dir, "unknown.txt", b"unknown");
@@ -1231,19 +1675,23 @@ mod tests {
 
     #[test]
     fn kind_roundtrips_through_json_and_display() {
-        for kind in Kind::ALL {
+        for kind in Kind::all() {
             let json = serde_json::to_string(&kind).unwrap();
             assert_eq!(json, format!("\"{}\"", kind.as_str()));
             assert_eq!(serde_json::from_str::<Kind>(&json).unwrap(), kind);
-            assert_eq!(Kind::parse(kind.as_str()), Some(kind));
+            assert_eq!(Kind::parse(kind.as_str()), Some(kind.clone()));
             assert_eq!(kind.to_string(), kind.as_str());
         }
         assert_eq!(Kind::default(), Kind::State);
         assert_eq!(Kind::State.dir_name(), "state");
         assert_eq!(Kind::Sav.dir_name(), "sav");
         assert_eq!(Kind::parse("cheats"), None);
-        let err = serde_json::from_str::<Kind>("\"cheats\"").unwrap_err();
-        assert!(err.to_string().contains("state/sav"), "{err}");
+        assert_eq!(
+            serde_json::from_str::<Kind>("\"cheats\"").unwrap(),
+            Kind::Other("cheats".to_string())
+        );
+        let err = serde_json::from_str::<Kind>("\"Bad Name\"").unwrap_err();
+        assert!(err.to_string().contains("未知"), "{err}");
     }
 
     #[test]
@@ -1363,6 +1811,18 @@ mod tests {
     }
 
     #[test]
+    fn profile_globs_match_state_names() {
+        assert!(glob_match("*.state", "resume.state"));
+        assert!(glob_match("*.state", "2026-10-20_10-00-00.state"));
+        assert!(!glob_match("*.state", "2026-10-20_10-00-00.png"));
+        assert!(glob_match("resume.?tate", "resume.state"));
+        assert!(!glob_match("resume.?tate", "resume.sttate"));
+        assert!(glob_match("*", "anything"));
+        assert!(glob_match("2026*", "2026-10-20_10-00-00.state"));
+        assert!(!glob_match("2026*", "resume.state"));
+    }
+
+    #[test]
     fn core_validation_rejects_path_tricks() {
         for good in ["mgba", "gpsp", "gbaStation", "core_2"] {
             validate_core(good).unwrap();
@@ -1380,7 +1840,7 @@ mod tests {
     fn layout_current_matches_the_planned_document() {
         let layout = Layout::current();
         assert_eq!(layout.layout, 2, "layout 2 names the battery by game");
-        assert_eq!(layout.app, "linkSlot");
+        assert_eq!(layout.app, "linksave");
         assert_eq!(layout.units, ["state", "sav"]);
         assert!(layout.sav_uses_game_name());
         layout.validate().unwrap();
@@ -1388,7 +1848,7 @@ mod tests {
         let text = String::from_utf8(layout.to_bytes().unwrap()).unwrap();
         assert_eq!(
             text,
-            "{\n  \"layout\": 2,\n  \"app\": \"linkSlot\",\n  \"units\": [\n    \"state\",\n    \"sav\"\n  ]\n}\n"
+            "{\n  \"layout\": 2,\n  \"app\": \"linksave\",\n  \"units\": [\n    \"state\",\n    \"sav\"\n  ]\n}\n"
         );
         assert_eq!(Layout::parse(text.as_bytes()).unwrap(), layout);
     }

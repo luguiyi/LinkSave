@@ -199,7 +199,7 @@ fn cli_partial_reports_one_ok_one_error() {
     // The battery upload fails; the state unit must still commit.
     harness
         .dav
-        .fail_path("PUT", &format!("{GAME}.sav.linkslot-tmp"), 500, 1);
+        .fail_path("PUT", &format!("{GAME}.sav.linksave-tmp"), 500, 1);
 
     let (code, stdout, _stderr) = harness.cli(&sync_args(&[]));
     assert_eq!(code, 1, "{stdout}"); // failing unit's category (server/net)

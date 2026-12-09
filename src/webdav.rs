@@ -35,7 +35,6 @@ const ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'~');
 
 const RETRY_BASE_MS: u64 = 250;
-const USER_AGENT: &str = concat!("linkSlot/", env!("CARGO_PKG_VERSION"));
 
 /// Upper bound for a PROPFIND response body (Lua mods remote listing).
 const MAX_PROPFIND_BODY: usize = 2 * 1024 * 1024;
@@ -544,8 +543,9 @@ impl DavClient {
         max_body: Option<usize>,
     ) -> std::result::Result<DavResponse, ReadError> {
         let target = request_target(url)?;
+        let user_agent = crate::identity::user_agent();
         let mut head = format!(
-            "{method} {target} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {USER_AGENT}\r\nConnection: close\r\n",
+            "{method} {target} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {user_agent}\r\nConnection: close\r\n",
             self.endpoint.authority
         );
         if let Some(auth) = &self.auth {
@@ -1495,9 +1495,9 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        std::fs::create_dir_all(root.join("linkSlot/Config")).unwrap();
+        std::fs::create_dir_all(root.join("linksave/Config")).unwrap();
         std::fs::write(
-            root.join("linkSlot/Config/config.toml"),
+            root.join("linksave/Config/config.toml"),
             format!(
                 "[webdav]\nurl = \"http://127.0.0.1:{port}/dav\"\nremote_root = \"/linkSlot\"\n\n[sync]\ntimeout_secs = 2\nretries = 0\n"
             ),
@@ -1574,9 +1574,9 @@ mod tests {
             "linkslot-webdav-{tag}-{}",
             crate::util::unique_suffix()
         ));
-        std::fs::create_dir_all(root.join("linkSlot/Config")).unwrap();
+        std::fs::create_dir_all(root.join("linksave/Config")).unwrap();
         std::fs::write(
-            root.join("linkSlot/Config/config.toml"),
+            root.join("linksave/Config/config.toml"),
             format!(
                 "[webdav]\nurl = \"http://127.0.0.1:{port}/dav\"\nremote_root = \"/linkSlot\"\n\n[sync]\ntimeout_secs = 2\nretries = 0\n"
             ),

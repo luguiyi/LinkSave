@@ -52,7 +52,7 @@ fn first_push_uploads_files_meta_and_cache() {
     assert_eq!(contract_value(&contract, "LINKSLOT_ERROR"), Some("none"));
     assert!(contract_value(&contract, "LINKSLOT_DETAIL").is_some());
     let stages = stage_lines(&result.stdout);
-    for expected in ["net", "connect", "upload", "commit"] {
+    for expected in ["connect", "upload", "commit"] {
         assert!(
             stages.iter().any(|stage| stage == expected),
             "missing stage {expected}: {stages:?}"
@@ -91,7 +91,7 @@ fn first_push_uploads_files_meta_and_cache() {
     }
     // No temp uploads left behind.
     for name in harness.dav.file_names() {
-        assert!(!name.contains("linkslot-tmp"), "leftover temp file {name}");
+        assert!(!name.contains("linksave-tmp"), "leftover temp file {name}");
     }
     // Remote collections created.
     let mkcols = harness
@@ -235,12 +235,12 @@ fn push_after_local_change_uploads_only_changed_files() {
     assert_eq!(puts.len(), 2, "unexpected uploads: {puts:?}");
     assert!(
         puts.iter()
-            .any(|path| path.contains("/resume.state.linkslot-tmp.")),
+            .any(|path| path.contains("/resume.state.linksave-tmp.")),
         "missing resume upload: {puts:?}"
     );
     assert!(
         puts.iter()
-            .any(|path| path.contains("/meta.json.linkslot-tmp.")),
+            .any(|path| path.contains("/meta.json.linksave-tmp.")),
         "missing meta upload: {puts:?}"
     );
     let stamp1_state = format!("{STAMP1}.state");
@@ -315,7 +315,7 @@ fn push_mixed_add_modify_delete_transfers_only_the_diff() {
     for name in ["resume.state", stamp3_state.as_str(), stamp3_png.as_str()] {
         assert!(
             puts.iter()
-                .any(|path| path.contains(&format!("/{name}.linkslot-tmp."))),
+                .any(|path| path.contains(&format!("/{name}.linksave-tmp."))),
             "missing upload of {name}: {puts:?}"
         );
     }
@@ -365,7 +365,7 @@ fn push_deletion_only_uploads_meta_and_deletes_old_files() {
         .skip(puts_before)
         .collect();
     assert_eq!(puts.len(), 1, "unexpected uploads: {puts:?}");
-    assert!(puts[0].contains("/meta.json.linkslot-tmp."), "{puts:?}");
+    assert!(puts[0].contains("/meta.json.linksave-tmp."), "{puts:?}");
     let methods: Vec<String> = harness
         .dav
         .request_methods()
@@ -382,7 +382,7 @@ fn push_deletion_only_uploads_meta_and_deletes_old_files() {
     let meta_put = records
         .iter()
         .position(|record| {
-            record.method == "PUT" && record.path.contains("/meta.json.linkslot-tmp.")
+            record.method == "PUT" && record.path.contains("/meta.json.linksave-tmp.")
         })
         .expect("meta.json upload missing");
     let delete = records
@@ -443,7 +443,7 @@ fn push_full_reuploads_every_whitelist_file() {
     for name in &names {
         assert!(
             puts.iter()
-                .any(|path| path.contains(&format!("/{name}.linkslot-tmp."))),
+                .any(|path| path.contains(&format!("/{name}.linksave-tmp."))),
             "missing upload of {name}: {puts:?}"
         );
     }
@@ -725,7 +725,7 @@ fn push_falls_back_to_plain_put_when_move_is_unsupported() {
         assert_eq!(hash::sha256_hex(&bytes), file.sha256);
     }
     for name in harness.dav.file_names() {
-        assert!(!name.contains("linkslot-tmp"), "leftover temp file {name}");
+        assert!(!name.contains("linksave-tmp"), "leftover temp file {name}");
     }
 }
 
@@ -734,7 +734,7 @@ fn push_sees_conflict_copy_residue_and_refuses() {
     let harness = Harness::new("push-residue");
     let unit = harness.unit();
     seed_default_local(&harness, &unit);
-    let backup_dir = harness.unit_dir(&unit).join(".linkslot-backup-dead");
+    let backup_dir = harness.unit_dir(&unit).join(".linksave-backup-dead");
     std::fs::create_dir_all(&backup_dir).unwrap();
     std::fs::write(backup_dir.join("resume.state"), b"old").unwrap();
 
@@ -748,6 +748,34 @@ fn push_sees_conflict_copy_residue_and_refuses() {
 // ---------------------------------------------------------------------------
 // v0.0.10 cloud layout marker
 // ---------------------------------------------------------------------------
+
+#[test]
+fn config_app_names_the_cloud_layout() {
+    let harness = Harness::new("push-layout-app");
+    let unit = harness.unit();
+    seed_default_local(&harness, &unit);
+    let config_path = harness.root.join("linkSlot/Config/config.toml");
+    let text = std::fs::read_to_string(&config_path).unwrap();
+    std::fs::write(
+        &config_path,
+        text.replace("app = \"linkSlot\"", "app = \"myApp\""),
+    )
+    .unwrap();
+
+    let (code, stdout, stderr) = harness.cli(&[
+        "push",
+        "--platform",
+        "GBA",
+        "--emulator",
+        "mgba",
+        "--game",
+        GAME,
+    ]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let layout = harness.dav.file("/linkSlot/layout.json").unwrap();
+    let layout: serde_json::Value = serde_json::from_slice(&layout).unwrap();
+    assert_eq!(layout["app"], "myApp");
+}
 
 #[test]
 fn first_push_writes_the_layout_marker_before_the_unit() {
@@ -772,7 +800,7 @@ fn first_push_writes_the_layout_marker_before_the_unit() {
     let layout_put = requests
         .iter()
         .position(|record| {
-            record.method == "PUT" && record.path.contains("/layout.json.linkslot-tmp.")
+            record.method == "PUT" && record.path.contains("/layout.json.linksave-tmp.")
         })
         .or_else(|| {
             requests
@@ -798,7 +826,7 @@ fn second_push_does_not_rewrite_the_layout_marker() {
         .put_paths()
         .iter()
         .filter(|path| {
-            path.ends_with("/layout.json") || path.contains("/layout.json.linkslot-tmp.")
+            path.ends_with("/layout.json") || path.contains("/layout.json.linksave-tmp.")
         })
         .count();
 
@@ -809,7 +837,7 @@ fn second_push_does_not_rewrite_the_layout_marker() {
         .put_paths()
         .iter()
         .filter(|path| {
-            path.ends_with("/layout.json") || path.contains("/layout.json.linkslot-tmp.")
+            path.ends_with("/layout.json") || path.contains("/layout.json.linksave-tmp.")
         })
         .count();
     assert_eq!(

@@ -1,7 +1,8 @@
 //! LinkSave — WebDAV save-state sync for handheld frontends.
 //!
-//! This is the standalone CLI a frontend spawns through
-//! `/bin/sh <root>/System/linkSlot/shell/linkslot.sh` (or directly on a host).
+//! This is the standalone CLI a frontend spawns through its wrapper script
+//! (the linkSlot card uses `/bin/sh <root>/System/linkSlot/shell/linkslot.sh`,
+//! or directly on a host).
 //! It is deliberately synchronous (no tokio) and has no UI: it pushes/pulls a
 //! set of save units over WebDAV and reports the result through the
 //! `LINKSLOT_*`/JSON stdout contract.
@@ -18,13 +19,17 @@ pub mod config;
 pub mod device;
 pub mod error;
 pub mod hash;
+pub mod hashcache;
+pub mod identity;
 pub mod layout;
 pub mod meta;
 pub mod migrate;
 pub mod model;
-pub mod net;
 pub mod output;
+pub mod paths;
+pub mod profile;
 pub mod remote;
+pub mod storage;
 pub mod store;
 pub mod sync;
 pub mod unit;

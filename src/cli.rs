@@ -4,23 +4,22 @@
 //! spaces are safe. Commands:
 //!
 //! ```text
-//! linksave sync   --platform GBA --emulator mgba --game "合金弹头" [--rom ROM] [--resolve upload|download] [--full] [--net-up]
-//! linksave push   --platform GBA --emulator mgba --game "合金弹头" [--rom ROM] [--force] [--full] [--net-up]
-//! linksave pull   --platform GBA --emulator mgba --game "合金弹头" [--rom ROM] [--force] [--full] [--net-up]
+//! linksave sync   --platform GBA --emulator mgba --game "合金弹头" [--rom ROM] [--resolve upload|download] [--full]
+//! linksave push   --platform GBA --emulator mgba --game "合金弹头" [--rom ROM] [--force] [--full]
+//! linksave pull   --platform GBA --emulator mgba --game "合金弹头" [--rom ROM] [--force] [--full]
 //! linksave status --platform GBA --emulator mgba --game "合金弹头" [--rom ROM]
 //! linksave resolve --platform GBA --emulator mgba --game "合金弹头" --rom ROM [--json]
-//! linksave net status
-//! linksave net up [--timeout 30]
 //! ```
 //!
 //! The sync unit is identified by the full-file SHA-256 of the ROM. `--rom`
 //! names it explicitly; when omitted the CLI looks for the unique ROM whose
-//! stem matches `--game` under `<root>/Games/<platform>/` (recursively,
+//! stem matches `--game` under `<root>/<games-root>/<platform>/` (recursively,
 //! platform extension, case-insensitive) and reports a configuration error
 //! when there is none or more than one.
 //!
-//! Common options: `--root DIR` (else `SLOT_ROOT`, else `/mnt/sdcard`),
-//! `--config FILE`, `--verbose`.
+//! Common options: `--root DIR` (else `LINKSAVE_ROOT`, else `SLOT_ROOT`, else
+//! `/mnt/sdcard`), `--config FILE`, `--data-dir DIR`, `--log-file FILE`,
+//! `--log-level LEVEL`, `--user-agent STRING`, `--verbose`.
 
 use std::ffi::OsString;
 use std::io::{BufRead, Write};
@@ -28,10 +27,7 @@ use std::path::{Path, PathBuf};
 
 use crate::config::{self, Config};
 use crate::error::{ErrorKind, LinkError, Result};
-use crate::hash;
-use crate::net;
-use crate::net::NetMode;
-use crate::output::{Outcome, Reporter, Stage};
+use crate::output::{LogSettings, Outcome, Reporter};
 use crate::sync::{
     self, Ctx, ExpectedVersions, PullOptions, PushOptions, ResolveSpec, SyncOptions,
 };
@@ -44,35 +40,52 @@ pub const USAGE: &str = "\
 用法：
   linksave resolve --platform GBA --emulator mgba --game <游戏名> [--rom <ROM 路径>] [--json]
   linksave status  --platform GBA --emulator mgba --game <游戏名> [--rom <ROM 路径>] [--offline] [--json] [--verbose]
-  linksave sync    --platform GBA --emulator mgba --game <游戏名> [--rom <ROM 路径>] [--only state|sav] [--resolve upload|download|state=upload,sav=download] [--expect state=12,sav=7] [--full] [--net-up] [--timeout 30] [--json] [--verbose]
-  linksave push    --platform GBA --emulator mgba --game <游戏名> [--rom <ROM 路径>] [--force] [--full] [--net-up] [--timeout 30] [--json] [--verbose]
-  linksave pull    --platform GBA --emulator mgba --game <游戏名> [--rom <ROM 路径>] [--force] [--full] [--net-up] [--timeout 30] [--json] [--verbose]
-  linksave net status|test|up [--timeout 30] [--json] [--verbose]
+  linksave sync    --platform GBA --emulator mgba --game <游戏名> [--rom <ROM 路径>] [--only <unit>] [--resolve upload|download|state=upload,sav=download] [--expect state=12,sav=7] [--full] [--json] [--verbose]
+  linksave push    --platform GBA --emulator mgba --game <游戏名> [--rom <ROM 路径>] [--only <unit>] [--force] [--full] [--json] [--verbose]
+  linksave pull    --platform GBA --emulator mgba --game <游戏名> [--rom <ROM 路径>] [--only <unit>] [--force] [--full] [--json] [--verbose]
   linksave config init [--force] [--json] [--verbose]
   linksave config show [--json]
   linksave cache query [--json]
   linksave migrate [--dry-run] [--json]
   linksave config set [--url U] [--user U] [--password-stdin] [--remote-root R]
+                     [--app A] [--ca-cert F] [--insecure]
                      [--active ID] [--timeout-secs N] [--retries N]
+                     [--default-profile P] [--profile-path F] [--device-id ID]
+                     [--identity-user-agent UA] [--config-log-file F] [--config-log-level L]
+  linksave profile show [--json]
+  linksave profile validate [文件] [--json]
   linksave remote batch < ops.ndjson     （扩展用：NDJSON 批量远程读写）
   linksave version [--json]
 
 通用参数：
-  --root <目录>    存档根目录（缺省读 SLOT_ROOT，再缺省 /mnt/sdcard）
-  --config <文件>  配置文件路径（缺省 <root>/linkSlot/Config/config.toml）
+  --root <目录>    存档根目录（缺省读 LINKSAVE_ROOT，再读 SLOT_ROOT，再缺省 /mnt/sdcard）
+  --config <文件>  配置文件路径（缺省 <data-dir>/Config/config.toml）
+  --profile <名|文件> 前端 profile（generic|linkslot|JSON 文件）；缺省 generic；
+                    也可用环境变量 LINKSAVE_PROFILE；见 docs/PROTOCOL.md
+  --emulator <核心>  后端核心 id；state scope=core（默认）时必填，profile 的
+                    units.state.scope=none/label 时可省略
+  --scope <槽位>     state 槽位名；profile 的 units.state.scope=label 时必填
+  --data-dir <目录> 私有数据目录（配置/缓存/锁/工作区/设备号/日志）；
+                    缺省 <root>/linksave；相对路径按 <root> 解析
+  --log-file <文件> 诊断日志文件；缺省 <data-dir>/Logs/linksave.log；
+                    相对路径按 <root> 解析；none/off/- 关闭文件日志
+  --log-level <级别> error|warn|info|debug；缺省读 <data-dir>/Config/log_level.txt
+  --user-agent <串> WebDAV 请求的 User-Agent；缺省 linksave/<版本>；也可用 LINKSAVE_USER_AGENT
   --models-file <文件>  自定义机种/核心表（JSON），覆盖内置表；见 docs/PROTOCOL.md
-  --layout <linkslot|文件>  本地布局根目录（States/Saves/Games）；JSON 文件可覆盖
-  --rom <文件>     指定游戏 ROM 文件（按全文件 SHA-256 识别游戏）；省略时在 <root>/Games/<平台>/ 下自动查找与 --game 同名的唯一 ROM
+                    （与 --profile 同时出现时忽略；profile 优先）
+                    也可用环境变量 LINKSAVE_MODELS_FILE
+  --layout <linkslot|文件>  本地布局根目录（linkslot 预设为 States/Saves/Games）；JSON 文件可覆盖
+                    也可用环境变量 LINKSAVE_LAYOUT
+  --rom <文件>     指定游戏 ROM 文件（按全文件 SHA-256 识别游戏）；省略时在 <root>/<games-root>/<平台>/ 下自动查找与 --game 同名的唯一 ROM
+  --rom-sha256 <HEX>  直接给出 ROM 的 SHA-256（前端已有 identity 时跳过全文哈希）；与 --rom 互斥
   --json           stdout 输出 NDJSON（事件 + 一条 result），人类可读文本仍走 stderr
   --offline        仅 status：只读本地缓存，不联网
-  --verbose        输出详细步骤到 stderr，并写入 <root>/Logs/linkSlot.log
-  --resolve <方向>  sync 冲突时强制覆盖：upload=覆盖云端，download=覆盖本地；也可按单元指定 state=...,sav=...（覆盖前自动备份被覆盖方）
-  --only <单元>     sync 只处理指定单元：state=即时存档，sav=电池存档
+  --verbose        输出详细步骤到 stderr，并写入日志文件（默认 <data-dir>/Logs/linksave.log）
+  --resolve <方向>  sync 冲突时强制覆盖：upload=覆盖云端，download=覆盖本地；也可按单元指定 state=...,sav=...（覆盖前自动备份被覆盖方；bare 方向也作用于附加 unit）
+  --only <单元>     sync/push/pull 只处理指定单元：state/sav 或 profile 声明的附加 unit
   --expect <版本>   sync 提交时校验云端版本：state=<n>,sav=<n>；云端已变化则中止（changed-since）
   --force          push/pull：强制覆盖（先备份被覆盖方）；config init：覆盖已有配置；sync 不支持
   --full           push/pull：忽略“已是最新”，整单元全量重传/重下（修复被外部改动的文件）；sync：需要传输时忽略差量
-  --net-up         sync/push/pull：网络不可用时强制按需联网
-  --timeout <秒>   net up / sync / push / pull 的联网等待时间上限
 
 退出码：0 成功或无更新；1 网络/WebDAV；2 冲突（sync 未带 --resolve）；3 配置；4 本地文件或校验。
 ";
@@ -86,9 +99,6 @@ enum Command {
     Resolve,
     /// `remote batch`: NDJSON cloud I/O for extension binaries.
     RemoteBatch,
-    NetStatus,
-    NetTest,
-    NetUp,
     ConfigInit,
     /// `config show`: read-only view of the configured storages.
     ConfigShow,
@@ -98,6 +108,10 @@ enum Command {
     ConfigSet,
     /// `migrate`: rename layout-1 battery files to layout 2.
     Migrate,
+    /// `profile show`: print the effective frontend profile.
+    ProfileShow,
+    /// `profile validate`: parse and validate a profile file.
+    ProfileValidate,
     Help,
     Version,
 }
@@ -110,8 +124,22 @@ struct ParsedArgs {
     #[allow(dead_code)]
     explicit_root: bool,
     config: Option<PathBuf>,
+    /// `--profile <name|file>` (also `LINKSAVE_PROFILE`).
+    profile: Option<String>,
+    /// Positional file for `profile validate <file>`.
+    profile_file: Option<PathBuf>,
+    /// `--data-dir`: relocate the private namespace (config/cache/lock/work/logs).
+    data_dir: Option<PathBuf>,
+    /// `--log-file`: explicit log path; `none`/`off`/`-` disables the file sink.
+    log_file: Option<String>,
+    /// `--log-level`: explicit level; falls back to env and the legacy level file.
+    log_level: Option<crate::output::LogLevel>,
+    /// `--user-agent`: WebDAV User-Agent; falls back to `LINKSAVE_USER_AGENT`.
+    user_agent: Option<String>,
     /// Explicit `--rom <path>`; `None` means "discover it under `<root>/Games`".
     rom: Option<PathBuf>,
+    /// `--rom-sha256 <hex>`: trusted identity supplied by the frontend.
+    rom_sha256: Option<String>,
     unit: Option<Unit>,
 
     /// `--json`: stdout is newline-delimited JSON (see `output`).
@@ -126,9 +154,7 @@ struct ParsedArgs {
     offline: bool,
     force: bool,
     full: bool,
-    net_up: bool,
     verbose: bool,
-    timeout: Option<u64>,
     resolve: Option<ResolveSpec>,
     only: Option<Kind>,
     expect: ExpectedVersions,
@@ -177,43 +203,148 @@ pub fn execute(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32
     execute_with_input(args, &mut std::io::empty(), out, err)
 }
 
-/// Install (or clear) the per-run overrides from raw argv: `--models-file`
-/// and `--layout`.
+/// Install (or clear) the per-run overrides from raw argv: `--profile`,
+/// `--models-file` and `--layout`.
 ///
 /// Runs before parsing because parsing validates the unit and computes paths.
+/// `LINKSAVE_PROFILE` / `LINKSAVE_MODELS_FILE` / `LINKSAVE_LAYOUT` are the
+/// environment fallbacks so a wrapper script can configure the card layout
+/// without rewriting every argv.
+///
+/// A profile replaces the legacy model/layout overrides: when one is active
+/// (flag or environment), `--models-file`/`--layout` are ignored. Plain
+/// `profile validate` is special-cased so it can report a bad profile itself
+/// instead of failing during the pre-parse install.
 fn install_overrides_from_args(args: &[String]) -> Result<()> {
-    let mut models_path: Option<&str> = None;
-    let mut layout_spec: Option<&str> = None;
+    crate::profile::clear();
+    let validating = args.first().map(String::as_str) == Some("profile")
+        && args.get(1).map(String::as_str) == Some("validate");
+    if validating {
+        return Ok(());
+    }
+
+    let mut profile_spec: Option<String> = None;
+    let mut models_path: Option<String> = None;
+    let mut layout_spec: Option<String> = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
+            "--profile" => {
+                profile_spec = Some(
+                    iter.next()
+                        .ok_or_else(|| LinkError::config("--profile 需要一个值"))?
+                        .clone(),
+                );
+            }
             "--models-file" => {
                 models_path = Some(
                     iter.next()
-                        .ok_or_else(|| LinkError::config("--models-file 需要一个值"))?,
+                        .ok_or_else(|| LinkError::config("--models-file 需要一个值"))?
+                        .clone(),
                 );
             }
             "--layout" => {
                 layout_spec = Some(
                     iter.next()
-                        .ok_or_else(|| LinkError::config("--layout 需要一个值"))?,
+                        .ok_or_else(|| LinkError::config("--layout 需要一个值"))?
+                        .clone(),
                 );
             }
             _ => {}
         }
     }
+    let explicit_profile = profile_spec.or_else(|| std::env::var("LINKSAVE_PROFILE").ok());
+    if let Some(spec) = explicit_profile {
+        // The profile also installs the local roots/state layout.
+        crate::profile::install(crate::profile::Profile::load(&spec)?);
+        crate::model::custom::clear();
+        return Ok(());
+    }
+
+    let models_path = models_path.or_else(|| std::env::var("LINKSAVE_MODELS_FILE").ok());
+    let layout_spec = layout_spec.or_else(|| std::env::var("LINKSAVE_LAYOUT").ok());
+    if models_path.is_none() && layout_spec.is_none() {
+        if let Some(spec) = config_profile_spec(args) {
+            crate::profile::install(crate::profile::Profile::load(&spec)?);
+            crate::model::custom::clear();
+            return Ok(());
+        }
+        // Neutral default: a plain single-file frontend. A linkSlot card must
+        // pass `--profile linkslot` (or set `[profile] default`/data-dir).
+        crate::profile::install(crate::profile::LoadedProfile {
+            profile: crate::profile::builtin("generic").expect("generic is a builtin profile"),
+            source: "builtin:generic".to_string(),
+        });
+        return Ok(());
+    }
+    // Transitional aliases (`--models-file`/`--layout`) keep the legacy table
+    // behavior and take precedence over a config default profile.
     match models_path {
         Some(path) => {
-            let models = crate::model::custom::CustomModels::load(std::path::Path::new(path))?;
+            let models = crate::model::custom::CustomModels::load(std::path::Path::new(&path))?;
             crate::model::custom::install(models);
         }
         None => crate::model::custom::clear(),
     }
     match layout_spec {
-        Some(spec) => crate::layout::install(crate::layout::resolve(spec)?),
+        Some(spec) => crate::layout::install(crate::layout::resolve(&spec)?),
         None => crate::layout::reset(),
     }
     Ok(())
+}
+
+/// First value of `flag` in the raw argv (the parser will validate it later).
+fn raw_arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == flag {
+            return iter.next().map(String::as_str);
+        }
+    }
+    None
+}
+
+/// Config path implied by raw argv/environment, before the full parse.
+fn raw_config_path(args: &[String]) -> PathBuf {
+    if let Some(path) = raw_arg_value(args, "--config") {
+        return PathBuf::from(path);
+    }
+    let root = raw_arg_value(args, "--root")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("LINKSAVE_ROOT").map(PathBuf::from))
+        .or_else(|| std::env::var_os("SLOT_ROOT").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_ROOT));
+    let data_dir = raw_arg_value(args, "--data-dir").map_or_else(
+        || root.join(crate::paths::DEFAULT_DATA_DIR),
+        |value| {
+            let path = PathBuf::from(value);
+            if path.is_absolute() {
+                path
+            } else {
+                root.join(path)
+            }
+        },
+    );
+    data_dir.join("Config/config.toml")
+}
+
+/// `[profile] default`/`path` from the config file, for the pre-parse install.
+fn config_profile_spec(args: &[String]) -> Option<String> {
+    let config_path = raw_config_path(args);
+    let sections = crate::config::read_sections(Path::new(DEFAULT_ROOT), Some(&config_path));
+    let config_dir = config_path.parent().unwrap_or_else(|| Path::new("."));
+    sections.profile_spec(config_dir)
+}
+
+/// Same lookup for a parsed invocation (`profile validate` needs it).
+fn parsed_config_profile_spec(parsed: &ParsedArgs) -> Option<String> {
+    let config_path = parsed
+        .config
+        .clone()
+        .unwrap_or_else(|| crate::paths::config_file(&parsed.root));
+    let sections = crate::config::read_sections(&parsed.root, Some(&config_path));
+    let config_dir = config_path.parent().unwrap_or_else(|| Path::new("."));
+    sections.profile_spec(config_dir)
 }
 
 /// Like [`execute`], with an explicit stdin (used by `remote batch`).
@@ -223,6 +354,12 @@ pub fn execute_with_input(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
+    // Per-invocation state starts from the defaults: `--data-dir`,
+    // `--user-agent`, `--models-file` and `--layout` never leak from a previous
+    // call on the same thread.
+    crate::paths::install(None);
+    crate::identity::install(None);
+    crate::identity::install_config_user_agent(None);
     // The models overlay must be installed before `parse` runs: parsing itself
     // validates `--platform`/`--emulator` through `Unit::new`.
     if let Err(error) = install_overrides_from_args(args) {
@@ -242,6 +379,11 @@ pub fn execute_with_input(
             return outcome.exit_code();
         }
     };
+    // Everything after this point (config, cache, lock, work, device id, logs,
+    // identity) resolves through the injection points, so install before
+    // dispatch.
+    crate::paths::install(parsed.data_dir.clone());
+    crate::identity::install(parsed.user_agent.clone());
 
     match parsed.command {
         Command::Help => {
@@ -279,12 +421,31 @@ fn dispatch(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
+    // Log file/level: CLI flag > environment > `[log]` config > legacy
+    // defaults. Resolved before the reporter so even a bad `LINKSAVE_LOG_LEVEL`
+    // is reported normally.
+    let log_sections = crate::config::read_sections(&parsed.root, parsed.config.as_deref());
+    let log = match LogSettings::resolve(
+        &parsed.root,
+        &log_sections,
+        parsed.log_file.as_deref(),
+        parsed.log_level,
+    ) {
+        Ok(log) => log,
+        Err(error) => {
+            let mut rep =
+                Reporter::new(&parsed.root, parsed.verbose, out, err).with_json(parsed.json);
+            let outcome = Outcome::error(action_for(parsed.command), &error, None, None);
+            rep.finish(&outcome);
+            return outcome.exit_code();
+        }
+    };
     // `remote batch` owns stdout as NDJSON: it must not go through the
     // reporter's final `LINKSLOT_*` block.
     if parsed.command == Command::RemoteBatch {
-        return run_remote_batch(parsed, input, out, err);
+        return run_remote_batch(parsed, input, out, err, log);
     }
-    let mut rep = Reporter::new(&parsed.root, parsed.verbose, out, err).with_json(parsed.json);
+    let mut rep = Reporter::new_with_log(log, parsed.verbose, out, err).with_json(parsed.json);
     let action = action_for(parsed.command);
     let outcome = match parsed.command {
         Command::ConfigInit => run_config_init(parsed),
@@ -292,12 +453,7 @@ fn dispatch(
         Command::CacheQuery => run_cache_query(parsed),
         Command::ConfigSet => run_config_set(parsed, input),
         Command::Migrate => run_migrate(parsed, &mut rep),
-        Command::NetStatus | Command::NetTest | Command::NetUp => {
-            if parsed.command == Command::NetUp {
-                rep.stage(Stage::Net);
-            }
-            run_net(parsed, &mut rep)
-        }
+        Command::ProfileShow | Command::ProfileValidate => run_profile(parsed),
         Command::Resolve => run_resolve(parsed, &mut rep),
         Command::RemoteBatch => unreachable!("handled before the reporter"),
         Command::Push | Command::Pull | Command::Status | Command::Sync => {
@@ -318,12 +474,12 @@ fn action_for(command: Command) -> &'static str {
         Command::Status => "status",
         Command::Resolve => "resolve",
         Command::RemoteBatch => "remote",
-        Command::NetStatus | Command::NetTest | Command::NetUp => "net",
         Command::ConfigInit => "config",
         Command::ConfigShow => "config",
         Command::CacheQuery => "cache",
         Command::ConfigSet => "config",
         Command::Migrate => "migrate",
+        Command::ProfileShow | Command::ProfileValidate => "profile",
         Command::Help | Command::Version => "config",
     }
 }
@@ -340,7 +496,17 @@ fn require_unit(parsed: &ParsedArgs) -> Result<Unit> {
         .unit
         .clone()
         .ok_or_else(|| LinkError::config("缺少 --platform/--emulator/--game 参数"))?;
-    let digest = require_rom_digest(parsed, &unit.platform, &unit.game)?;
+    let digest = match &parsed.rom_sha256 {
+        Some(digest) => {
+            if parsed.rom.is_some() {
+                return Err(LinkError::config(
+                    "--rom 与 --rom-sha256 只能二选一（身份来源必须唯一）",
+                ));
+            }
+            digest.clone()
+        }
+        None => require_rom_digest(parsed, &unit.platform, &unit.game)?,
+    };
     unit.with_rom_sha256(&digest)
 }
 
@@ -352,7 +518,7 @@ fn require_rom_digest(parsed: &ParsedArgs, platform: &str, game: &str) -> Result
         None => discover_rom(&parsed.root, platform, game)?,
     };
     // A read failure is a local file error (exit code 4), not a config error.
-    hash::sha256_file(&rom)
+    crate::hashcache::rom_digest(&parsed.root, &rom)
 }
 
 /// ROM file extensions Slot accepts for a platform (compared case-insensitively
@@ -376,6 +542,9 @@ pub fn rom_extensions(platform: &str) -> &'static [&'static str] {
 /// The ROM extensions in force: a `--models-file` platform overrides the
 /// built-in table, otherwise the built-in list is used.
 fn effective_rom_extensions(platform: &str) -> Vec<String> {
+    if let Some(extensions) = crate::profile::rom_extensions(platform) {
+        return extensions;
+    }
     if let Some(custom) =
         crate::model::custom::with(|models| models.and_then(|m| m.rom_ext(platform)))
     {
@@ -502,7 +671,7 @@ fn run_config_set(parsed: &ParsedArgs, input: &mut dyn BufRead) -> Outcome {
         return Outcome::error(
             "config",
             &LinkError::config(
-                "config set 至少指定一项（--url/--user/--password-stdin/--remote-root/--active/--timeout-secs/--retries）",
+                "config set 至少指定一项（--url/--user/--password-stdin/--remote-root/--app/--ca-cert/--insecure/--active/--timeout-secs/--retries/--default-profile/--profile-path/--device-id/--identity-user-agent/--config-log-file/--config-log-level）",
             ),
             None,
             None,
@@ -531,7 +700,7 @@ fn run_cache_query(parsed: &ParsedArgs) -> Outcome {
         url: config.webdav().url.trim().to_string(),
         remote_root: config.webdav().remote_root.trim().to_string(),
     };
-    let dir = parsed.root.join(crate::cache::CACHE_DIR_REL);
+    let dir = crate::cache::cache_dir(&parsed.root);
     let mut units: Vec<serde_json::Value> = Vec::new();
     match std::fs::read_dir(&dir) {
         Ok(entries) => {
@@ -598,6 +767,7 @@ fn run_config_show(parsed: &ParsedArgs) -> Outcome {
                 "id": storage.id,
                 "name": storage.name,
                 "kind": storage.kind,
+                "app": storage.app,
                 "url": storage.url,
                 "remote_root": storage.remote_root,
                 "username": storage.username,
@@ -609,6 +779,7 @@ fn run_config_show(parsed: &ParsedArgs) -> Outcome {
     let sync = config.sync_cfg();
     let data = serde_json::json!({
         "device_id": crate::config::device_id_readonly(&parsed.root, Some(&config)),
+        "app": config.app(),
         "webdav": {
             "url": webdav.url,
             "remote_root": webdav.remote_root,
@@ -619,6 +790,19 @@ fn run_config_show(parsed: &ParsedArgs) -> Outcome {
         },
         "storages": storages,
         "active": config.active_storage_id(),
+        "profile": {
+            "default": config.profile_cfg().default,
+            "path": config.profile_cfg().path,
+            "effective": crate::profile::current().map(|loaded| loaded.profile.id),
+        },
+        "identity": {
+            "user_agent": config.identity_cfg().user_agent,
+            "user_agent_effective": crate::identity::user_agent(),
+        },
+        "log": {
+            "file": config.log_cfg().file,
+            "level": config.log_cfg().level,
+        },
         "sync": {
             "timeout_secs": sync.timeout_secs,
             "retries": sync.retries,
@@ -636,47 +820,6 @@ fn run_config_init(parsed: &ParsedArgs) -> Outcome {
     }
 }
 
-fn run_net(parsed: &ParsedArgs, rep: &mut Reporter) -> Outcome {
-    let config = match load_config(parsed) {
-        Ok(config) => config,
-        Err(err) => return Outcome::error("net", &err, None, None),
-    };
-    for warning in config.warnings() {
-        rep.warn(warning);
-    }
-    match parsed.command {
-        Command::NetStatus => match net::status(&parsed.root, &config) {
-            Ok(status) => {
-                if status.connected {
-                    Outcome::ok("net", None, "网络已连接")
-                } else {
-                    Outcome::error(
-                        "net",
-                        &LinkError::new(ErrorKind::Net, status.detail),
-                        None,
-                        None,
-                    )
-                }
-            }
-            Err(err) => Outcome::error("net", &err, None, None),
-        },
-        Command::NetUp => match net::bring_up(&parsed.root, &config, parsed.timeout, rep) {
-            Ok(status) => Outcome::ok("net", None, status.detail),
-            Err(err) => Outcome::error("net", &err, None, None),
-        },
-        Command::NetTest => match crate::webdav::DavClient::new(&config, rep) {
-            Ok(client) => match client.probe(rep) {
-                Ok(status) => {
-                    Outcome::ok("net", None, format!("同步服务器连接成功（HTTP {status}）"))
-                }
-                Err(err) => Outcome::error("net", &err, None, None),
-            },
-            Err(err) => Outcome::error("net", &err, None, None),
-        },
-        _ => unreachable!("run_net only handles net commands"),
-    }
-}
-
 /// `resolve`: turn `--platform/--emulator/--game` (plus optional `--rom`) into
 /// the unit identity. Never touches the network or the cloud and never writes,
 /// so a frontend can call it for every shelf entry. A present config is read
@@ -689,6 +832,7 @@ fn run_remote_batch(
     input: &mut dyn BufRead,
     out: &mut dyn Write,
     err: &mut dyn Write,
+    log: LogSettings,
 ) -> i32 {
     let config = match load_config(parsed) {
         Ok(config) => config,
@@ -705,7 +849,7 @@ fn run_remote_batch(
             return 3;
         }
     };
-    let mut rep = Reporter::new(&parsed.root, parsed.verbose, out, err);
+    let mut rep = Reporter::new_with_log(log, parsed.verbose, out, err);
     crate::remote::run_batch(input, &config, &mut rep)
 }
 
@@ -720,6 +864,74 @@ fn run_migrate(parsed: &ParsedArgs, rep: &mut Reporter) -> Outcome {
     let ctx = Ctx::new(parsed.root.clone());
     crate::migrate::migrate(&ctx, &config, parsed.dry_run, rep)
 }
+
+/// `profile show|validate`: expose the frontend profile.
+///
+/// `show` reports what the current invocation would use (a built-in `linkslot`
+/// when no `--profile`/`LINKSAVE_PROFILE` is set). `validate` parses a given
+/// profile (positional file, `--profile`, environment, or the default) without
+/// installing it, so a bad profile is reported as a normal result instead of a
+/// pre-parse usage error.
+fn run_profile(parsed: &ParsedArgs) -> Outcome {
+    match parsed.command {
+        Command::ProfileShow => {
+            let loaded = crate::profile::current().or_else(|| {
+                crate::profile::builtin("linkslot").map(|profile| crate::profile::LoadedProfile {
+                    profile,
+                    source: "builtin:linkslot".to_string(),
+                })
+            });
+            let Some(loaded) = loaded else {
+                return Outcome::error(
+                    "profile",
+                    &LinkError::config("没有可用的 profile"),
+                    None,
+                    None,
+                );
+            };
+            Outcome::ok(
+                "profile",
+                None,
+                format!("当前 profile：{}", loaded.profile.id),
+            )
+            .with_data(profile_data(&loaded.profile, &loaded.source))
+        }
+        Command::ProfileValidate => {
+            let spec = parsed
+                .profile_file
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .or_else(|| parsed.profile.clone())
+                .or_else(|| std::env::var("LINKSAVE_PROFILE").ok())
+                .or_else(|| parsed_config_profile_spec(parsed))
+                .unwrap_or_else(|| "generic".to_string());
+            match crate::profile::Profile::load(&spec) {
+                Ok(loaded) => Outcome::ok(
+                    "profile",
+                    None,
+                    format!("profile {} 有效", loaded.profile.id),
+                )
+                .with_data(profile_data(&loaded.profile, &loaded.source)),
+                Err(error) => Outcome::error("profile", &error, None, None),
+            }
+        }
+        _ => unreachable!("run_profile only handles profile commands"),
+    }
+}
+
+fn profile_data(profile: &crate::profile::Profile, source: &str) -> serde_json::Value {
+    let mut value = serde_json::to_value(profile).unwrap_or_else(|_| serde_json::json!({}));
+    if let serde_json::Value::Object(map) = &mut value {
+        map.insert("source".to_string(), serde_json::json!(source));
+        let state_layout = match crate::profile::layout_for(profile).state_layout {
+            crate::layout::StateLayout::Ring => "ring",
+            crate::layout::StateLayout::Single => "plain",
+        };
+        map.insert("state_layout".to_string(), serde_json::json!(state_layout));
+    }
+    value
+}
+
 fn run_resolve(parsed: &ParsedArgs, _rep: &mut Reporter) -> Outcome {
     let unit = match require_unit(parsed) {
         Ok(unit) => unit,
@@ -736,14 +948,27 @@ fn run_resolve(parsed: &ParsedArgs, _rep: &mut Reporter) -> Outcome {
             .map(|segments| segments.join("/"))
             .unwrap_or_default()
     };
+    let all_units: Vec<serde_json::Value> = crate::unit::Kind::all()
+        .into_iter()
+        .map(|kind| {
+            let spec = crate::unit::UnitSpec::for_kind(kind.clone(), &unit, &parsed.root);
+            serde_json::json!({
+                "kind": kind.as_str(),
+                "local": spec.local.path().to_string_lossy(),
+                "remote": remote_join(&spec),
+            })
+        })
+        .collect();
     let data = serde_json::json!({
         "unit": {
             "platform": unit.platform,
             "emulator": unit.emulator,
+            "scope": unit.label,
             "game": unit.game,
             "rom_sha256": unit.rom_sha256,
         },
         "models_source": if crate::model::custom::active() { "custom" } else { "builtin" },
+        "profile": crate::profile::current().map(|loaded| loaded.profile.id),
         "device_id": device_id,
         "local": {
             "state_dir": state.local.path().to_string_lossy(),
@@ -754,6 +979,7 @@ fn run_resolve(parsed: &ParsedArgs, _rep: &mut Reporter) -> Outcome {
             "state_dir": remote_join(&state),
             "sav_dir": remote_join(&sav),
         },
+        "units": all_units,
     });
     Outcome::ok("resolve", None, "已解析存档单元").with_data(data)
 }
@@ -770,33 +996,27 @@ fn run_unit(parsed: &ParsedArgs, action: &'static str, rep: &mut Reporter) -> Ou
         Ok(unit) => unit,
         Err(err) => return Outcome::error(action, &err, None, None),
     };
-    let ctx = if parsed.offline {
-        Ctx::new(parsed.root.clone()).with_net_mode(NetMode::Skip)
-    } else {
-        Ctx::new(parsed.root.clone())
-    };
+    let ctx = Ctx::new(parsed.root.clone());
     match parsed.command {
-        Command::Push => sync::push(
+        Command::Push => sync::push_kind(
             &ctx,
             &config,
             &unit,
+            parsed.only.clone().unwrap_or(Kind::State),
             PushOptions {
                 force: parsed.force,
                 full: parsed.full,
-                net_up: parsed.net_up,
-                timeout: parsed.timeout,
             },
             rep,
         ),
-        Command::Pull => sync::pull(
+        Command::Pull => sync::pull_kind(
             &ctx,
             &config,
             &unit,
+            parsed.only.clone().unwrap_or(Kind::State),
             PullOptions {
                 force: parsed.force,
                 full: parsed.full,
-                net_up: parsed.net_up,
-                timeout: parsed.timeout,
             },
             rep,
         ),
@@ -806,12 +1026,10 @@ fn run_unit(parsed: &ParsedArgs, action: &'static str, rep: &mut Reporter) -> Ou
             &config,
             &unit,
             SyncOptions {
-                only: parsed.only,
+                only: parsed.only.clone(),
                 resolve: parsed.resolve.unwrap_or_default(),
                 expect: parsed.expect,
                 full: parsed.full,
-                net_up: parsed.net_up,
-                timeout: parsed.timeout,
             },
             rep,
         ),
@@ -839,21 +1057,6 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
                 other => {
                     return Err(LinkError::config(format!(
                         "未知的 remote 子命令 {other:?}（支持 batch）"
-                    )));
-                }
-            }
-        }
-        "net" => {
-            let Some(sub) = iter.next() else {
-                return Err(LinkError::config("net 需要子命令 status 或 up"));
-            };
-            match sub.as_str() {
-                "status" => Command::NetStatus,
-                "test" => Command::NetTest,
-                "up" => Command::NetUp,
-                other => {
-                    return Err(LinkError::config(format!(
-                        "未知的 net 子命令 {other:?}（支持 status/test/up）"
                     )));
                 }
             }
@@ -887,18 +1090,40 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
             }
         }
         "migrate" => Command::Migrate,
+        "profile" => {
+            let Some(sub) = iter.next() else {
+                return Err(LinkError::config("profile 需要子命令 show 或 validate"));
+            };
+            match sub.as_str() {
+                "show" => Command::ProfileShow,
+                "validate" => Command::ProfileValidate,
+                other => {
+                    return Err(LinkError::config(format!(
+                        "未知的 profile 子命令 {other:?}（支持 show/validate）"
+                    )));
+                }
+            }
+        }
         "help" | "--help" | "-h" => Command::Help,
         "version" | "--version" | "-V" => Command::Version,
         other => {
             return Err(LinkError::config(format!(
-                "未知命令 {other:?}（支持 sync/push/pull/status/net/config）"
+                "未知命令 {other:?}（支持 sync/push/pull/status/net/config/profile）"
             )));
         }
     };
 
     let mut root: Option<PathBuf> = None;
     let mut config: Option<PathBuf> = None;
+    let mut profile: Option<String> = None;
+    let mut profile_file: Option<PathBuf> = None;
+    let mut data_dir: Option<PathBuf> = None;
+    let mut log_file: Option<String> = None;
+    let mut log_level: Option<crate::output::LogLevel> = None;
+    let mut user_agent: Option<String> = None;
     let mut rom: Option<PathBuf> = None;
+    let mut rom_sha256: Option<String> = None;
+    let mut label: Option<String> = None;
     let mut platform: Option<String> = None;
     let mut emulator: Option<String> = None;
     let mut game: Option<String> = None;
@@ -909,28 +1134,58 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
     let mut offline = false;
     let mut force = false;
     let mut full = false;
-    let mut net_up = false;
     let mut verbose = false;
-    let mut timeout: Option<u64> = None;
     let mut resolve: Option<ResolveSpec> = None;
     let mut only: Option<Kind> = None;
     let mut expect = ExpectedVersions::default();
 
     while let Some(arg) = iter.next() {
+        if !arg.starts_with('-') {
+            if command == Command::ProfileValidate && profile_file.is_none() {
+                profile_file = Some(PathBuf::from(arg));
+                continue;
+            }
+            return Err(LinkError::config(format!("未知参数 {arg:?}")));
+        }
         match arg.as_str() {
             "--root" => root = Some(PathBuf::from(take_value(&mut iter, "--root")?)),
             "--config" => config = Some(PathBuf::from(take_value(&mut iter, "--config")?)),
+            "--profile" => profile = Some(take_value(&mut iter, "--profile")?),
+            "--data-dir" => {
+                let value = take_value(&mut iter, "--data-dir")?;
+                if value.trim().is_empty() {
+                    return Err(LinkError::config("--data-dir 不能为空"));
+                }
+                data_dir = Some(PathBuf::from(value));
+            }
+            "--log-file" => log_file = Some(take_value(&mut iter, "--log-file")?),
+            "--log-level" => {
+                let value = take_value(&mut iter, "--log-level")?;
+                log_level = Some(crate::output::LogLevel::parse(&value).ok_or_else(|| {
+                    LinkError::config(format!(
+                        "--log-level 取值必须是 error/warn/info/debug，收到 {value:?}"
+                    ))
+                })?);
+            }
+            "--user-agent" => {
+                let value = take_value(&mut iter, "--user-agent")?;
+                let value = value.trim();
+                if value.is_empty() {
+                    return Err(LinkError::config("--user-agent 不能为空"));
+                }
+                if value.chars().any(char::is_control) {
+                    return Err(LinkError::config(
+                        "--user-agent 不能包含控制字符（回车/换行会破坏 HTTP 头）",
+                    ));
+                }
+                user_agent = Some(value.to_string());
+            }
             "--rom" => rom = Some(PathBuf::from(take_value(&mut iter, "--rom")?)),
+            "--rom-sha256" => rom_sha256 = Some(take_value(&mut iter, "--rom-sha256")?),
             "--platform" => platform = Some(take_value(&mut iter, "--platform")?),
             "--emulator" => emulator = Some(take_value(&mut iter, "--emulator")?),
+            "--scope" => label = Some(take_value(&mut iter, "--scope")?),
             "--game" => game = Some(take_value(&mut iter, "--game")?),
-            "--timeout" => {
-                let value = take_value(&mut iter, "--timeout-secs")?;
-                let secs = value.parse::<u64>().map_err(|_| {
-                    LinkError::config(format!("--timeout 需要整数秒，收到 {value:?}"))
-                })?;
-                timeout = Some(secs);
-            }
             "--resolve" => {
                 let value = take_value(&mut iter, "--resolve")?;
                 resolve = Some(parse_resolve_spec(&value)?);
@@ -961,7 +1216,27 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
             "--remote-root" => {
                 config_patch.remote_root = Some(take_value(&mut iter, "--remote-root")?)
             }
+            "--app" => config_patch.app = Some(take_value(&mut iter, "--app")?),
+            "--ca-cert" => config_patch.ca_cert = Some(take_value(&mut iter, "--ca-cert")?),
+            "--insecure" => config_patch.insecure = Some(true),
             "--active" => config_patch.active = Some(take_value(&mut iter, "--active")?),
+            "--default-profile" => {
+                config_patch.profile_default = Some(take_value(&mut iter, "--default-profile")?)
+            }
+            "--profile-path" => {
+                config_patch.profile_path = Some(take_value(&mut iter, "--profile-path")?)
+            }
+            "--device-id" => config_patch.device_id = Some(take_value(&mut iter, "--device-id")?),
+            "--identity-user-agent" => {
+                config_patch.identity_user_agent =
+                    Some(take_value(&mut iter, "--identity-user-agent")?)
+            }
+            "--config-log-file" => {
+                config_patch.log_file = Some(take_value(&mut iter, "--config-log-file")?)
+            }
+            "--config-log-level" => {
+                config_patch.log_level = Some(take_value(&mut iter, "--config-log-level")?)
+            }
             "--timeout-secs" => {
                 let raw = take_value(&mut iter, "--timeout-secs")?;
                 let value: u64 = raw.parse().map_err(|_| {
@@ -980,7 +1255,6 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
             "--offline" => offline = true,
             "--force" => force = true,
             "--full" => full = true,
-            "--net-up" => net_up = true,
             "--verbose" | "-v" => verbose = true,
             "--help" | "-h" => {
                 return Ok(ParsedArgs {
@@ -988,7 +1262,14 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
                     root: PathBuf::from(DEFAULT_ROOT),
                     explicit_root: false,
                     config: None,
+                    profile: None,
+                    profile_file: None,
+                    data_dir: None,
+                    log_file: None,
+                    log_level: None,
+                    user_agent: None,
                     rom: None,
+                    rom_sha256: None,
                     unit: None,
 
                     config_patch: crate::config::ConfigPatch::default(),
@@ -998,9 +1279,7 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
                     offline: false,
                     force: false,
                     full: false,
-                    net_up: false,
                     verbose: false,
-                    timeout: None,
                     resolve: None,
                     only: None,
                     expect: ExpectedVersions::default(),
@@ -1013,21 +1292,11 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
     }
 
     let explicit_root = root.is_some();
-    let root = crate::model::resolve_root(root, std::env::var_os("SLOT_ROOT").map(PathBuf::from));
+    let env_root = std::env::var_os("LINKSAVE_ROOT")
+        .or_else(|| std::env::var_os("SLOT_ROOT"))
+        .map(PathBuf::from);
+    let root = crate::model::resolve_root(root, env_root);
 
-    if net_up && !matches!(command, Command::Sync | Command::Push | Command::Pull) {
-        return Err(LinkError::config("--net-up 仅用于 sync/push/pull"));
-    }
-    if timeout.is_some()
-        && !matches!(
-            command,
-            Command::NetUp | Command::Sync | Command::Push | Command::Pull
-        )
-    {
-        return Err(LinkError::config(
-            "--timeout 仅用于 net up / sync / push / pull",
-        ));
-    }
     if full && !matches!(command, Command::Sync | Command::Push | Command::Pull) {
         return Err(LinkError::config("--full 仅用于 sync/push/pull"));
     }
@@ -1042,20 +1311,20 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
     if resolve.is_some() && command != Command::Sync {
         return Err(LinkError::config("--resolve 仅用于 sync"));
     }
-    if only.is_some() && command != Command::Sync {
-        return Err(LinkError::config("--only 仅用于 sync"));
+    if only.is_some() && !matches!(command, Command::Sync | Command::Push | Command::Pull) {
+        return Err(LinkError::config("--only 仅用于 sync/push/pull"));
     }
     if !expect.is_empty() && command != Command::Sync {
         return Err(LinkError::config("--expect 仅用于 sync"));
     }
-    if rom.is_some()
+    if (rom.is_some() || rom_sha256.is_some())
         && !matches!(
             command,
             Command::Sync | Command::Push | Command::Pull | Command::Status | Command::Resolve
         )
     {
         return Err(LinkError::config(
-            "--rom 仅用于 sync/push/pull/status/resolve",
+            "--rom/--rom-sha256 仅用于 sync/push/pull/status/resolve",
         ));
     }
 
@@ -1064,18 +1333,32 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
             let platform = platform
                 .as_deref()
                 .ok_or_else(|| LinkError::config("缺少 --platform 参数"))?;
-            let emulator = emulator
-                .as_deref()
-                .ok_or_else(|| LinkError::config("缺少 --emulator 参数"))?;
+            // Optional for a profile whose `units.state.scope` is `none`;
+            // `Unit::new` enforces it for the default core-scoped layout.
+            let emulator = emulator.as_deref().unwrap_or("");
             let game = game
                 .as_deref()
                 .ok_or_else(|| LinkError::config("缺少 --game 参数"))?;
-            Some(Unit::new(platform, emulator, game)?)
+            match (crate::profile::uses_label(), label.as_deref()) {
+                (true, None) => {
+                    return Err(LinkError::config(
+                        "当前 profile 的 units.state.scope=label，需要 --scope 参数",
+                    ));
+                }
+                (true, Some(_)) => {}
+                (_, Some(_)) => {
+                    return Err(LinkError::config(
+                        "--scope 仅用于 profile 的 units.state.scope=label",
+                    ));
+                }
+                _ => {}
+            }
+            Some(Unit::new(platform, emulator, game)?.with_label(label.as_deref())?)
         }
         _ => {
-            if platform.is_some() || emulator.is_some() || game.is_some() {
+            if platform.is_some() || emulator.is_some() || game.is_some() || label.is_some() {
                 return Err(LinkError::config(
-                    "--platform/--emulator/--game 仅用于 sync/push/pull/status",
+                    "--platform/--emulator/--scope/--game 仅用于 sync/push/pull/status/resolve",
                 ));
             }
             None
@@ -1084,7 +1367,7 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
 
     if command != Command::ConfigSet && (!config_patch.is_empty() || password_stdin) {
         return Err(LinkError::config(
-            "--url/--user/--password-stdin/--remote-root/--active/--timeout-secs/--retries 只能与 config set 一起使用",
+            "--url/--user/--password-stdin/--remote-root/--active/--timeout-secs/--retries/--default-profile/--profile-path/--device-id/--identity-user-agent/--config-log-file/--config-log-level 只能与 config set 一起使用",
         ));
     }
 
@@ -1093,7 +1376,14 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
         root,
         explicit_root,
         config,
+        profile,
+        profile_file,
+        data_dir,
+        log_file,
+        log_level,
+        user_agent,
         rom,
+        rom_sha256,
         unit,
         config_patch,
         password_stdin,
@@ -1102,9 +1392,7 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
         offline,
         force,
         full,
-        net_up,
         verbose,
-        timeout,
         resolve,
         only,
         expect,
@@ -1216,6 +1504,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hash;
 
     fn parse_ok(args: &[&str]) -> ParsedArgs {
         let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
@@ -1225,6 +1514,39 @@ mod tests {
     fn parse_err(args: &[&str]) -> LinkError {
         let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
         parse(&args).unwrap_err()
+    }
+
+    #[test]
+    fn parses_the_injectable_runtime_settings() {
+        let parsed = parse_ok(&[
+            "version",
+            "--data-dir",
+            "myApp",
+            "--log-file",
+            "logs/run.log",
+            "--log-level",
+            "debug",
+            "--user-agent",
+            "MyApp/1.2",
+            "--root",
+            "D:\\tmp\\sd",
+        ]);
+        assert_eq!(parsed.data_dir, Some(PathBuf::from("myApp")));
+        assert_eq!(parsed.log_file.as_deref(), Some("logs/run.log"));
+        assert_eq!(parsed.log_level, Some(crate::output::LogLevel::Debug));
+        assert_eq!(parsed.user_agent.as_deref(), Some("MyApp/1.2"));
+    }
+
+    #[test]
+    fn rejects_bad_identity_flags() {
+        assert_eq!(
+            parse_err(&["version", "--user-agent", ""]).kind(),
+            ErrorKind::Config
+        );
+        assert_eq!(
+            parse_err(&["version", "--user-agent", "a\r\nb"]).kind(),
+            ErrorKind::Config
+        );
     }
 
     #[test]
@@ -1240,14 +1562,12 @@ mod tests {
             "--root",
             "D:\\tmp\\sd",
             "--force",
-            "--net-up",
             "--verbose",
         ]);
         assert_eq!(parsed.command, Command::Push);
         assert_eq!(parsed.unit.unwrap().game, "合金弹头");
         assert_eq!(parsed.root, PathBuf::from("D:\\tmp\\sd"));
         assert!(parsed.force);
-        assert!(parsed.net_up);
         assert!(parsed.verbose);
     }
 
@@ -1263,9 +1583,6 @@ mod tests {
             "合金弹头",
             "--resolve",
             "upload",
-            "--net-up",
-            "--timeout",
-            "15",
         ]);
         assert_eq!(parsed.command, Command::Sync);
         assert_eq!(parsed.unit.unwrap().game, "合金弹头");
@@ -1273,9 +1590,7 @@ mod tests {
             parsed.resolve,
             Some(ResolveSpec::all(crate::output::Direction::Upload))
         );
-        assert!(parsed.net_up);
         assert!(!parsed.force);
-        assert_eq!(parsed.timeout, Some(15));
 
         let parsed = parse_ok(&[
             "sync",
@@ -1354,10 +1669,7 @@ mod tests {
             .kind(),
             ErrorKind::Config
         );
-        assert_eq!(
-            parse_err(&["net", "status", "--full"]).kind(),
-            ErrorKind::Config
-        );
+        assert_eq!(parse_err(&["version", "--full"]).kind(), ErrorKind::Config);
     }
 
     #[test]
@@ -1411,18 +1723,11 @@ mod tests {
             ErrorKind::Config
         );
         // Unit arguments are required for sync too.
-        assert_eq!(parse_err(&["sync", "--net-up"]).kind(), ErrorKind::Config);
+        assert_eq!(parse_err(&["sync"]).kind(), ErrorKind::Config);
     }
 
     #[test]
-    fn parses_net_and_config_subcommands() {
-        assert_eq!(parse_ok(&["net", "status"]).command, Command::NetStatus);
-        assert_eq!(parse_ok(&["net", "test"]).command, Command::NetTest);
-        assert_eq!(parse_ok(&["net", "up"]).command, Command::NetUp);
-        assert_eq!(
-            parse_ok(&["net", "up", "--timeout", "12"]).timeout,
-            Some(12)
-        );
+    fn parses_config_subcommands() {
         assert_eq!(parse_ok(&["config", "init"]).command, Command::ConfigInit);
         assert!(parse_ok(&["config", "init", "--force"]).force);
         assert_eq!(parse_ok(&["--help"]).command, Command::Help);
@@ -1468,23 +1773,8 @@ mod tests {
             ErrorKind::Config
         );
         assert_eq!(parse_err(&["unknown"]).kind(), ErrorKind::Config);
-        assert_eq!(parse_err(&["net"]).kind(), ErrorKind::Config);
+        assert_eq!(parse_err(&["bogus"]).kind(), ErrorKind::Config);
         assert_eq!(parse_err(&["config"]).kind(), ErrorKind::Config);
-        assert_eq!(
-            parse_err(&[
-                "push",
-                "--platform",
-                "GBA",
-                "--emulator",
-                "mgba",
-                "--game",
-                "g",
-                "--timeout",
-                "x"
-            ])
-            .kind(),
-            ErrorKind::Config
-        );
         assert_eq!(
             parse_err(&[
                 "status",
@@ -1497,10 +1787,6 @@ mod tests {
                 "--force"
             ])
             .kind(),
-            ErrorKind::Config
-        );
-        assert_eq!(
-            parse_err(&["net", "status", "--net-up"]).kind(),
             ErrorKind::Config
         );
         assert_eq!(parse_err(&["push", "--wat"]).kind(), ErrorKind::Config);
@@ -1595,22 +1881,19 @@ mod tests {
             parse_err(&["sync", "--platform", "GBA", "--only", "cheats"]).kind(),
             ErrorKind::Config
         );
-        // `--only` is sync-only.
-        assert_eq!(
-            parse_err(&[
-                "push",
-                "--platform",
-                "GBA",
-                "--emulator",
-                "mgba",
-                "--game",
-                "g",
-                "--only",
-                "state"
-            ])
-            .kind(),
-            ErrorKind::Config
-        );
+        // `--only` is also accepted by push/pull (unit-scoped transfer).
+        let parsed = parse_ok(&[
+            "push",
+            "--platform",
+            "GBA",
+            "--emulator",
+            "mgba",
+            "--game",
+            "g",
+            "--only",
+            "state",
+        ]);
+        assert_eq!(parsed.only, Some(Kind::State));
     }
 
     #[test]
@@ -1645,6 +1928,7 @@ mod tests {
         assert_eq!(
             parsed.resolve,
             Some(ResolveSpec {
+                all: None,
                 state: Some(crate::output::Direction::Upload),
                 sav: Some(crate::output::Direction::Download),
             })
@@ -1664,6 +1948,7 @@ mod tests {
         assert_eq!(
             parsed.resolve,
             Some(ResolveSpec {
+                all: None,
                 state: None,
                 sav: Some(crate::output::Direction::Download),
             })
@@ -1788,7 +2073,14 @@ mod tests {
             root: root.to_path_buf(),
             explicit_root: true,
             config: None,
+            profile: None,
+            profile_file: None,
+            data_dir: None,
+            log_file: None,
+            log_level: None,
+            user_agent: None,
             rom,
+            rom_sha256: None,
             unit: Some(Unit::new("GBA", "mgba", game).unwrap()),
             json: false,
             config_patch: crate::config::ConfigPatch::default(),
@@ -1797,9 +2089,7 @@ mod tests {
             offline: false,
             force: false,
             full: false,
-            net_up: false,
             verbose: false,
-            timeout: None,
             resolve: None,
             only: None,
             expect: ExpectedVersions::default(),
@@ -1836,11 +2126,7 @@ mod tests {
             Some(PathBuf::from("/roms/g.gba"))
         );
         // `--rom` belongs to the unit commands only.
-        for args in [
-            vec!["net", "status", "--rom", "x.gba"],
-            vec!["net", "up", "--rom", "x.gba"],
-            vec!["config", "init", "--rom", "x.gba"],
-        ] {
+        for args in [vec!["config", "init", "--rom", "x.gba"]] {
             assert_eq!(parse_err(&args).kind(), ErrorKind::Config, "{args:?}");
         }
         // Missing value is a config error too.

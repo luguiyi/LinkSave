@@ -14,16 +14,22 @@
 | 项 | 规则 |
 |---|---|
 | 存档根目录 `<root>` | `--root <DIR>`，否则环境变量 `SLOT_ROOT`，否则 `/mnt/sdcard` |
-| 主配置 | `--config <FILE>`，否则 `<root>/linkSlot/Config/config.toml` |
-| 多存储 sidecar | 与主配置同目录的 `storages.toml`（可选） |
-| 设备 ID 缓存 | `<root>/linkSlot/Config/device.txt`（由 LinkSave 生成） |
+| 私有数据目录 `<data-dir>` | `--data-dir <DIR>`，否则 `<root>/linksave`。相对路径按 `<root>` 解析 |
+| 主配置 | `--config <FILE>`，否则 `<data-dir>/Config/config.toml` |
+| 多套同步方式 | 主配置里的 `active` + `[[storage]]`（推荐）；旧格式 `storages.toml`（可选，兼容） |
+| 设备 ID 缓存 | `<data-dir>/Config/device.txt`（由 LinkSave 生成） |
+| 同步缓存 / 锁 / 电池工作区 | `<data-dir>/Config/{cache/,linksave.lock,work/}` |
+| 默认日志 / 级别文件 | `<data-dir>/Logs/linksave.log`；级别缺省读 `<data-dir>/Config/log_level.txt` |
+
+`--data-dir` 只搬 LinkSave 自己的书本账；公共目录 `States/` / `Saves/` / `Games/` 与云端布局不变。文件在目录内的相对位置与文件名也不变。
 
 加载顺序：
 
 1. 解析 `config.toml`；
-2. 若同目录存在非空 `storages.toml`，用其中 `active` 条目覆盖 `[webdav]`；
-3. 环境变量 `LINKSLOT_WEBDAV_PASSWORD` 覆盖当前 `[webdav].password`；
-4. 校验并归一化字段。
+2. 若主配置有 `[[storage]]`，用顶层 `active` 指定的条目覆盖 `[webdav]`；
+3. 否则若同目录存在非空 `storages.toml`，用其中 `active` 条目覆盖 `[webdav]`（旧格式兼容）；
+4. 环境变量 `LINKSAVE_WEBDAV_PASSWORD` 覆盖当前 `[webdav].password`；
+5. 校验并归一化字段。
 
 配置文件缺失、TOML 非法或字段校验失败都会返回**退出码 3（配置错误）**，并提示
 `linksave config init`。未知键会被忽略（没有 `deny_unknown_fields`），所以拼错的可选键不会报错，只会使用默认值。
@@ -33,7 +39,6 @@
 | 命令 | 是否需要 `config.toml` |
 |---|---|
 | `sync` / `push` / `pull` / `status` | 需要（`status --offline` 也需要，用于判断缓存属于哪个云端目标） |
-| `net status\|test\|up` | 需要 |
 | `config show` / `config set` / `cache query` / `migrate` | 需要 |
 | `remote batch` | 需要（配置加载失败时退出 3） |
 | `resolve` | 不强制；配置存在时只读取 `[device].id` |
@@ -45,12 +50,15 @@
 
 ### `[webdav]`
 
+> 旧格式。新配置推荐用 §3 的顶层 `active` + `[[storage]]`；两者同时存在时 `[[storage]]` 优先。
+
 | 字段 | 类型 | 默认值 | 规则 |
 |---|---|---|---|
 | `url` | string | 无（必填） | 只支持 `http://` / `https://`；不能包含 query、fragment 或 `user:pass@`；base path 末尾的 `/` 会被去掉。默认构建不支持 HTTPS（需要 `tls-rustls`），否则退出码 3。 |
+| `app` | string | `""` | 云端 `layout.json` 的 `app`；空 = 构建默认 `linksave`。linkSlot 部署必须显式写 `app = "linkSlot"`；同一云端的所有前端必须一致。 |
 | `remote_root` | string | `"/linkSlot"` | 拼在 `url` 之后的云端根目录。允许为空（表示服务器根）；归一化成 `/a/b`；不能含 `\`、`?`、`#`、控制字符或 `.`/`..` 路径段。 |
 | `username` | string | `""` | 允许匿名（用户名和密码都为空）；`password` 非空时不能为空。 |
-| `password` | string | `""` | 明文写入 FAT32 卡；建议留空并用 `LINKSLOT_WEBDAV_PASSWORD`。 |
+| `password` | string | `""` | 明文写入 FAT32 卡；建议留空并用 `LINKSAVE_WEBDAV_PASSWORD`。 |
 | `ca_cert` | string | `""` | 私有 CA / 自签证书的 PEM 文件路径；非空且 `insecure=false` 时必须是存在且可读的文件。 |
 | `insecure` | bool | `false` | 仅调试：禁用 TLS 证书校验；启用时加载配置会打警告。 |
 
@@ -66,29 +74,49 @@
 
 | 字段 | 类型 | 默认值 | 规则 |
 |---|---|---|---|
-| `timeout_secs` | 整数 | `20` | 单次 HTTP 请求超时，`1..=600`。注意：命令行的 `--timeout` 是联网等待上限，不是这个值。 |
+| `timeout_secs` | 整数 | `20` | 单次 HTTP 请求超时，`1..=600`。 |
 | `retries` | 整数 | `2` | 可重试错误（连接失败/超时/5xx）的重试次数，`0..=5`。 |
 | `keep_remote` | bool | `false` | `false`：push 成功后 best-effort 清理云端已不在新 `meta.json` 里的旧数据文件；`true`：保留。 |
 
-### `[wifi]`
+### `[profile]`
 
 | 字段 | 类型 | 默认值 | 规则 |
 |---|---|---|---|
-| `manage` | bool | `true` | `true`：网络不可用时由 LinkSave 执行 `wpa_supplicant` + `udhcpc`；`false`：只探测，由外部联网。 |
-| `ssid` | string | `""` | Wi-Fi 名称。`manage=true` 且为空时，`net up` / `--net-up` 会报配置错误。 |
-| `psk` | string | `""` | Wi-Fi 密码。 |
-| `timeout_secs` | 整数 | `30` | 联网总超时，`1..=300`。 |
+| `default` | string | `""` | 默认 profile：内置名（`linkslot`/`generic`）或 profile 文件路径；空 = 内置 `generic`。 |
+| `path` | string | `""` | profile 文件路径；非空时优先于 `default`。相对路径按配置文件所在目录解析。 |
 
-`[wifi]` 只被 `net` 命令和 `sync/push/pull --net-up` 使用；普通存档同步不需要它。
+优先级：`--profile` ＞ `LINKSAVE_PROFILE` ＞ `[profile] path` ＞ `[profile] default` ＞ 内置 `generic`（显式 `--models-file`/`--layout` 仍可覆盖 legacy 布局）。
+
+### `[identity]`
+
+| 字段 | 类型 | 默认值 | 规则 |
+|---|---|---|---|
+| `user_agent` | string | `""` | WebDAV `User-Agent`；空 = `linksave/<版本>`。优先级：`--user-agent` ＞ `LINKSAVE_USER_AGENT` ＞ 本字段 ＞ 默认。 |
+
+### `[log]`
+
+| 字段 | 类型 | 默认值 | 规则 |
+|---|---|---|---|
+| `file` | string | `""` | 日志文件；空 = `<data-dir>/Logs/linksave.log`。相对路径按 `<data-dir>` 解析；`none`/`off`/`-` 可关闭文件日志。 |
+| `level` | string | `""` | `error`/`warn`/`info`/`debug`；空 = 读 `<data-dir>/Config/log_level.txt`，再缺省 `info`。非法值在加载配置时报错（退出码 3）。 |
+
+优先级：`--log-file`/`--log-level` ＞ `LINKSAVE_LOG_FILE`/`LINKSAVE_LOG_LEVEL` ＞ `[log]` ＞ 旧 `log_level.txt` ＞ 默认。
 
 ### 完整示例
 
 ```toml
-[webdav]
+# 当前同步方式（对应下面 [[storage]] 的 id）
+active = "default"
+
+[[storage]]
+id = "default"
+name = "默认"
+kind = "webdav"
+app = "linkSlot"       # 云端 layout.json 的 app；同一云端所有前端一致
 url = "https://nas.example.com/dav"
 remote_root = "/linkSlot"
 username = "rg34xx"
-password = ""          # 建议用 LINKSLOT_WEBDAV_PASSWORD
+password = ""          # 建议用 LINKSAVE_WEBDAV_PASSWORD
 ca_cert = ""           # 私有 CA / 自签证书的 PEM 路径
 insecure = false       # 仅调试
 
@@ -100,20 +128,25 @@ timeout_secs = 20
 retries = 2
 keep_remote = false
 
-[wifi]
-manage = true
-ssid = ""
-psk = ""
-timeout_secs = 30
+[profile]
+default = ""           # 空 = generic；可写 linkslot / generic / 文件路径
+path = ""              # 非空时优先于 default
+
+[identity]
+user_agent = ""        # 空 = linksave/<版本>
+
+[log]
+file = ""              # 空 = <data-dir>/Logs/linksave.log
+level = ""             # 空 = log_level.txt -> info
 ```
 
 `linksave config init` 会生成带注释的同结构模板；它不会覆盖已有文件，除非加 `--force`。
 
 ---
 
-## 3. `storages.toml`（可选，多套同步方式）
+## 3. 多套同步方式：`active` + `[[storage]]`
 
-放在 `config.toml` 同目录。存在且非空时，文件里的 `active` 条目成为当前 WebDAV 配置的来源，覆盖 `config.toml` 的 `[webdav]`；`config.toml` 本身仍必须存在且能解析。
+推荐直接写进主配置：顶层 `active` 指定条目 id，`[[storage]]` 声明每个同步目标。条目里的 `url`/`remote_root`/`username`/`password`/`ca_cert`/`insecure` 语义与旧 `[webdav]` 相同。
 
 ```toml
 active = "work"
@@ -139,6 +172,10 @@ username = "u2"
 password = "p2"
 ```
 
+`linksave config init` 生成的模板就是这个形状；`config set --url/--user/--password-stdin/--remote-root` 会改**当前 active 条目**，`config set --active <id>` 改顶层 `active`。
+
+旧格式 `storages.toml`（与 `config.toml` 同目录）仍然可用：主配置没有 `[[storage]]` 时才会读取它；两者同时存在时主配置优先。
+
 规则：
 
 | 项 | 约定 |
@@ -146,10 +183,10 @@ password = "p2"
 | `id` | 1–32 字符，仅 `a-z` `0-9` `-`，首字符必须是字母或数字；不能重复。 |
 | `name` | 1–64 字符；不能重复。 |
 | `active` | 必须指向存在的条目；当前只支持 `kind = "webdav"`，其它 kind 报配置错误。 |
-| 条目字段 | `url`、`remote_root`、`username`、`password`、`ca_cert`、`insecure`，语义同 `[webdav]`。 |
+| 条目字段 | `app`、`url`、`remote_root`、`username`、`password`、`ca_cert`、`insecure`，语义同旧 `[webdav]`。 |
 | 其它条目 | 会出现在 `config show` 的 `storages` 里；同步只用 active。`remote batch` 的 `storage` 字段可以按 id 选择非 active 条目。 |
-| 缺省 | 没有 sidecar 或文件为空时，`config show` 只返回一条合成的 `default`（来自 `[webdav]`）。 |
-| 密码环境变量 | `LINKSLOT_WEBDAV_PASSWORD` 只覆盖 active 条目；其它条目的密码保持文件里的值。 |
+| 缺省 | 没有 `[[storage]]` 也没有旧 sidecar 时，`config show` 只返回一条合成的 `default`（来自 `[webdav]`）。 |
+| 密码环境变量 | `LINKSAVE_WEBDAV_PASSWORD` 只覆盖 active 条目；其它条目的密码保持文件里的值。 |
 
 `remote_root` 留空时回落到 `/linkSlot`。
 
@@ -159,8 +196,21 @@ password = "p2"
 
 | 变量 | 作用 |
 |---|---|
-| `SLOT_ROOT` | 缺省存档根目录；被 `--root` 覆盖。 |
-| `LINKSLOT_WEBDAV_PASSWORD` | 覆盖当前 `[webdav].password`。**只要设置就覆盖，即使设成空字符串**。 |
+| `LINKSAVE_ROOT` | 缺省存档根目录（优先于 `SLOT_ROOT`）；被 `--root` 覆盖。 |
+| `SLOT_ROOT` | 旧的缺省存档根目录名；被 `LINKSAVE_ROOT` 与 `--root` 覆盖。 |
+| `LINKSAVE_WEBDAV_PASSWORD` | 覆盖当前 `[webdav].password`。**只要设置就覆盖，即使设成空字符串**；优先于旧名。 |
+| `LINKSLOT_WEBDAV_PASSWORD` | 同上，旧名（linkSlot 卡内脚本在用）。 |
+| `LINKSAVE_LOG_FILE` | 日志文件路径；被 `--log-file` 覆盖。相对路径按 `<root>` 解析；`none` / `off` / `-` 关闭文件日志。 |
+| `LINKSAVE_LOG_LEVEL` | 日志级别（`error`/`warn`/`info`/`debug`）；被 `--log-level` 覆盖。非法值是配置错误（退出码 3）。 |
+| `LINKSAVE_USER_AGENT` | WebDAV `User-Agent`；被 `--user-agent` 覆盖。缺省 `linksave/<版本>`。 |
+| `LINKSAVE_MODELS_FILE` | 自定义机种/核心表；被 `--models-file` 覆盖（profile 优先）。 |
+| `LINKSAVE_PROFILE` | 前端 profile 名称或文件；被 `--profile` 覆盖；缺省内置 `generic`。 |
+| `LINKSAVE_LAYOUT` | 本地布局预设或布局 JSON 文件；被 `--layout` 覆盖。 |
+| `LINKSAVE_DEVICE_TARGET` / `LINKSAVE_DEVICE_MODEL` | 覆盖设备身份；优先于旧的 `LINKSLOT_DEVICE_TARGET` / `LINKSLOT_DEVICE_MODEL`。 |
+| `LINKSAVE_META_BUILD` / `LINKSAVE_META_FORK` | 写入云端 `meta.json` 的 `slot` 构建标记；优先于旧的 `LINKSLOT_SLOT_BUILD` / `LINKSLOT_SLOT_FORK`。 |
+
+日志级别优先级：`--log-level` > `LINKSAVE_LOG_LEVEL` > `<data-dir>/Config/log_level.txt` > `info`。
+日志文件优先级：`--log-file` > `LINKSAVE_LOG_FILE` > `<data-dir>/Logs/linksave.log`。
 
 ---
 
@@ -171,11 +221,13 @@ password = "p2"
 生成顺序：
 
 1. `[device].id` 显式值（非空即用，原样接受）；
-2. `<root>/linkSlot/Config/device.txt` 中与当前机型前缀匹配的 ID；
+2. `<data-dir>/Config/device.txt` 中与当前机型前缀匹配的 ID；
 3. `/etc/machine-id`（或 `/var/lib/dbus/machine-id`）派生；
 4. 进程/时间随机种子派生。
 
 自动格式：`<BASEOS_TARGET>-<8 位小写 hex>`，例如 `rg34xxsp-a1b2c3d4`。自动生成后会写入 `device.txt`。
+
+设备身份的来源是 BaseOS 的 `/etc/baseos-release`；可用 `LINKSAVE_DEVICE_TARGET` / `LINKSAVE_DEVICE_MODEL`（旧名 `LINKSLOT_DEVICE_*` 仍可用）覆盖，或直接写 `[device].id`。
 
 `resolve --json` 和 `config show --json` 使用**只读**版本：不写 `device.txt`，但在有 `/etc/machine-id` 的设备上与下一次同步得到的 ID 一致。
 
@@ -187,7 +239,7 @@ password = "p2"
 
 ### `linksave config init [--force]`
 
-在 `<root>/linkSlot/Config/` 下生成 `config.toml` 模板。已存在时返回 `noop`；`--force` 才覆盖。`<root>` 必须存在且是目录。
+在 `<root>/linksave/Config/` 下生成 `config.toml` 模板。已存在时返回 `noop`；`--force` 才覆盖。`<root>` 必须存在且是目录。
 
 ### `linksave config show [--json]`
 
@@ -197,11 +249,15 @@ password = "p2"
 {"action":"config","ok":true,"result":"ok","error":"none",
  "data":{
    "device_id":"rg34xx-a1b2c3d4",
+   "app":"linkSlot",
    "webdav":{"url":"https://dav…","remote_root":"/linkSlot","username":"me",
              "password_set":true,"ca_cert":"","insecure":false},
-   "storages":[{"id":"default","name":"默认","kind":"webdav","url":"https://dav…",
+   "storages":[{"id":"default","name":"默认","kind":"webdav","app":"linkSlot","url":"https://dav…",
                 "remote_root":"/linkSlot","username":"me","password_set":true,"active":true}],
    "active":"default",
+   "profile":{"default":"generic","path":"","effective":"generic"},
+   "identity":{"user_agent":"MyApp/1.0","user_agent_effective":"MyApp/1.0"},
+   "log":{"file":"Logs/x.log","level":"debug"},
    "sync":{"timeout_secs":20,"retries":2}}}
 ```
 
@@ -211,16 +267,25 @@ password = "p2"
 
 | 参数 | 修改的字段 |
 |---|---|
-| `--url U` | `[webdav] url`（空串表示禁用，后续同步会因配置错误失败直到重新设置） |
-| `--user U` | `[webdav] username` |
-| `--password-stdin` | 从 stdin 读密码写入 `[webdav] password`（不接受 argv；去掉末尾换行；空密码报错） |
-| `--remote-root R` | `[webdav] remote_root`，按 §2 的规则归一化 |
+| `--url U` | 当前同步方式的 `url`（`[[storage]]` 的 active 条目，否则旧 `[webdav]`；空串表示禁用） |
+| `--user U` | 当前同步方式的 `username` |
+| `--password-stdin` | 从 stdin 读密码写入当前同步方式的 `password`（不接受 argv；去掉末尾换行；空密码报错） |
+| `--remote-root R` | 当前同步方式的 `remote_root`，按 §2 的规则归一化 |
+| `--app A` | 当前同步方式的 `app`（`layout.json` 的应用名，空 = 构建默认 `linksave`） |
+| `--ca-cert F` | 当前同步方式的 `ca_cert`（PEM 路径） |
+| `--insecure` | 当前同步方式的 `insecure = true`（仅调试；置 false 需编辑文件） |
 | `--timeout-secs N` | `[sync] timeout_secs`，`1..=600` |
 | `--retries N` | `[sync] retries`，`0..=5` |
-| `--active ID` | `storages.toml` 的 `active`；没有 sidecar 时报配置错误 |
+| `--active ID` | 主配置的顶层 `active`（有 `[[storage]]` 时）或旧 sidecar 的 `active` |
+| `--default-profile P` | `[profile] default` |
+| `--profile-path F` | `[profile] path` |
+| `--device-id ID` | `[device] id` |
+| `--identity-user-agent UA` | `[identity] user_agent` |
+| `--config-log-file F` | `[log] file` |
+| `--config-log-level L` | `[log] level`（`error`/`warn`/`info`/`debug` 或空串） |
 
-`config set` 只覆盖上表字段；`ca_cert`、`insecure`、`[device]`、`[wifi]` 需要直接编辑文件或使用 `config init` 模板。
-值会先校验再落盘，写失败不会留下半截文件。成功时 `data` 为 `{"changed":[…],"config":"…/config.toml"}`。
+`config set` 覆盖上表字段；`app`/`ca_cert`/`insecure` 也可通过此命令修改。
+值会先校验再落盘（`log.level` 走 `LogLevel::parse`，UA/路径拒绝控制字符），写失败不会留下半截文件。成功时 `data` 为 `{"changed":[…],"config":"…/config.toml"}`。
 
 ---
 

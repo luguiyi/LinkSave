@@ -88,7 +88,7 @@ fn first_pull_creates_unit_from_cloud() {
     );
 
     let stages = stage_lines(&result.stdout);
-    for expected in ["net", "connect", "download", "verify", "commit"] {
+    for expected in ["connect", "download", "verify", "commit"] {
         assert!(
             stages.iter().any(|stage| stage == expected),
             "missing stage {expected}: {stages:?}"
@@ -276,7 +276,7 @@ fn pull_verification_failure_leaves_local_untouched() {
     let unit_dir = harness.unit_dir(&unit);
     let leftovers: Vec<String> = local_dir_names(&unit_dir)
         .into_iter()
-        .filter(|name| name.starts_with(".linkslot-tmp"))
+        .filter(|name| name.starts_with(".linksave-tmp"))
         .collect();
     assert!(leftovers.is_empty(), "temp dirs left behind: {leftovers:?}");
     assert!(harness.load_cache(&unit).cache.is_none());
@@ -664,7 +664,7 @@ fn pull_recovers_interrupted_backup_before_acting() {
 
     // Simulate a pull that died after moving the old resume into the backup.
     let unit_dir = harness.unit_dir(&unit);
-    let backup = unit_dir.join(".linkslot-backup-dead");
+    let backup = unit_dir.join(".linksave-backup-dead");
     std::fs::create_dir_all(&backup).unwrap();
     std::fs::rename(unit_dir.join("resume.state"), backup.join("resume.state")).unwrap();
     std::fs::write(unit_dir.join("resume.state"), b"half-pulled").unwrap();

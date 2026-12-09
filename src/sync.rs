@@ -11,9 +11,9 @@
 //! changed outside linkSlot).
 //!
 //! Pull order: GET meta -> file-level plan (`plan_download`) -> download only
-//! the changed files to `.linkslot-tmp-*` -> verify SHA-256 -> conflict copy
+//! the changed files to `.linksave-tmp-*` -> verify SHA-256 -> conflict copy
 //! (when needed / always for a forced overwrite) -> move the whole local
-//! whitelist into `.linkslot-backup-*` -> journal the new names -> move verified
+//! whitelist into `.linksave-backup-*` -> journal the new names -> move verified
 //! files into place -> move unchanged files straight back from the backup ->
 //! drop backup -> cache update. Any failure before the final rename leaves the
 //! local whitelist byte-identical. `--full` re-fetches every cloud file and also
@@ -40,34 +40,23 @@ use crate::config::{self, Config};
 use crate::error::{fs_error, ErrorKind, LinkError, Result};
 use crate::hash;
 use crate::meta::{self, Meta};
-use crate::net::{self, NetMode};
 use crate::output::{
     ConflictInfo, Direction, Outcome, Reporter, ResultKind, Stage, UnitOutcome, UnitSide,
 };
+use crate::storage::{MoveOutcome, Storage};
 use crate::store::{self, TempDir, UnitLock};
 use crate::unit::{self, Kind, Scan, Unit, UnitSpec};
 use crate::util;
-use crate::webdav::{DavClient, MoveOutcome};
 
-/// Shared per-run context: where the card is mounted and whether the network
-/// layer should be exercised (tests use [`NetMode::Skip`]).
+/// Shared per-run context: where the card is mounted.
 #[derive(Clone, Debug)]
 pub struct Ctx {
     pub root: PathBuf,
-    pub net_mode: NetMode,
 }
 
 impl Ctx {
     pub fn new(root: impl Into<PathBuf>) -> Ctx {
-        Ctx {
-            root: root.into(),
-            net_mode: NetMode::Real,
-        }
-    }
-
-    pub fn with_net_mode(mut self, net_mode: NetMode) -> Ctx {
-        self.net_mode = net_mode;
-        self
+        Ctx { root: root.into() }
     }
 }
 
@@ -77,8 +66,6 @@ pub struct PushOptions {
     /// `--full`: send every whitelist file, even ones the cloud already has.
     /// The repair path for a cloud copy that was changed outside linkSlot.
     pub full: bool,
-    pub net_up: bool,
-    pub timeout: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -86,8 +73,6 @@ pub struct PullOptions {
     pub force: bool,
     /// `--full`: fetch every cloud file, even ones the local side already has.
     pub full: bool,
-    pub net_up: bool,
-    pub timeout: Option<u64>,
 }
 
 /// Per-unit direction chosen with `--resolve`.
@@ -99,6 +84,8 @@ pub struct PullOptions {
 pub struct ResolveSpec {
     pub state: Option<Direction>,
     pub sav: Option<Direction>,
+    /// Bare `--resolve upload|download`: also applies to extra units.
+    pub all: Option<Direction>,
 }
 
 impl ResolveSpec {
@@ -107,18 +94,20 @@ impl ResolveSpec {
         ResolveSpec {
             state: Some(direction),
             sav: Some(direction),
+            all: Some(direction),
         }
     }
 
-    pub fn get(&self, kind: Kind) -> Option<Direction> {
+    pub fn get(&self, kind: &Kind) -> Option<Direction> {
         match kind {
-            Kind::State => self.state,
-            Kind::Sav => self.sav,
+            Kind::State => self.state.or(self.all),
+            Kind::Sav => self.sav.or(self.all),
+            Kind::Other(_) => self.all,
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.state.is_none() && self.sav.is_none()
+        self.state.is_none() && self.sav.is_none() && self.all.is_none()
     }
 }
 
@@ -134,10 +123,11 @@ pub struct ExpectedVersions {
 }
 
 impl ExpectedVersions {
-    pub fn get(&self, kind: Kind) -> Option<u64> {
+    pub fn get(&self, kind: &Kind) -> Option<u64> {
         match kind {
             Kind::State => self.state,
             Kind::Sav => self.sav,
+            Kind::Other(_) => None,
         }
     }
 
@@ -146,7 +136,7 @@ impl ExpectedVersions {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct SyncOptions {
     /// `--only state|sav`: ignore the other unit completely (no meta read, no
     /// transfer, not counted as a conflict).
@@ -155,8 +145,6 @@ pub struct SyncOptions {
     pub expect: ExpectedVersions,
     /// `--full`: transfer the whole unit in whichever direction `sync` takes.
     pub full: bool,
-    pub net_up: bool,
-    pub timeout: Option<u64>,
 }
 
 fn remote_ref(config: &Config) -> RemoteRef {
@@ -196,7 +184,7 @@ fn as_refs(segments: &[String]) -> Vec<&str> {
 fn sav_unit_path(unit: &Unit) -> Result<Vec<String>> {
     let digest = unit.require_rom_sha256()?;
     Ok(vec![
-        unit.platform.clone(),
+        crate::profile::cloud_platform(&unit.platform),
         digest.to_string(),
         Kind::Sav.dir_name().to_string(),
     ])
@@ -208,7 +196,7 @@ fn sav_unit_path(unit: &Unit) -> Result<Vec<String>> {
 /// upload under its new name (the push then removes the old file). Layout 1
 /// clouds keep `battery.sav` for compatibility; v2/fresh clouds use
 /// `<game>.sav`.
-fn resolve_sav_name(client: &DavClient, rep: &mut Reporter, unit: &Unit) -> Result<String> {
+fn resolve_sav_name(client: &dyn Storage, rep: &mut Reporter, unit: &Unit) -> Result<String> {
     let layout = load_layout(client, rep)?;
     Ok(match &layout {
         Some(layout) if !layout.sav_uses_game_name() => unit::BATTERY.to_string(),
@@ -227,12 +215,15 @@ struct UnitEnv {
 
 impl UnitEnv {
     fn new(root: &Path, unit: &Unit, config: &Config) -> Result<UnitEnv> {
-        let spec = UnitSpec::state(unit, root);
+        Self::for_spec(UnitSpec::state(unit, root), unit, config)
+    }
+
+    fn for_spec(spec: UnitSpec, unit: &Unit, config: &Config) -> Result<UnitEnv> {
         let unit_dir = spec.local.path().to_path_buf();
         let parent = unit_dir
             .parent()
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| root.to_path_buf());
+            .unwrap_or_else(|| unit_dir.clone());
         Ok(UnitEnv {
             segments: unit_segments(&spec, unit)?,
             spec,
@@ -251,7 +242,7 @@ impl UnitEnv {
 // Cloud layout marker
 // ---------------------------------------------------------------------------
 
-/// `layout.json` at the remote root. All DavClient paths are relative to the
+/// `layout.json` at the remote root. All storage paths are relative to the
 /// configured remote root, so the marker is a single segment.
 fn layout_segments() -> Vec<String> {
     vec![unit::LAYOUT_NAME.to_string()]
@@ -260,7 +251,7 @@ fn layout_segments() -> Vec<String> {
 /// GET + parse + validate a layout marker at `segments`; `Ok(None)` when it
 /// does not exist.
 fn load_layout_at(
-    client: &DavClient,
+    client: &dyn Storage,
     rep: &mut Reporter,
     segments: &[String],
 ) -> Result<Option<unit::Layout>> {
@@ -274,14 +265,14 @@ fn load_layout_at(
 }
 
 /// GET + parse + validate `layout.json`; `Ok(None)` when it does not exist.
-fn load_layout(client: &DavClient, rep: &mut Reporter) -> Result<Option<unit::Layout>> {
+fn load_layout(client: &dyn Storage, rep: &mut Reporter) -> Result<Option<unit::Layout>> {
     load_layout_at(client, rep, &layout_segments())
 }
 
 /// A cloud that already holds unit data must carry a compatible marker. A
 /// missing marker is an error, never an implicit migration: old
 /// `<platform>/<core>/<game>` directories stay untouched.
-fn require_layout(client: &DavClient, rep: &mut Reporter) -> Result<()> {
+fn require_layout(client: &dyn Storage, rep: &mut Reporter) -> Result<()> {
     if load_layout(client, rep)?.is_some() {
         return Ok(());
     }
@@ -296,7 +287,7 @@ fn require_layout(client: &DavClient, rep: &mut Reporter) -> Result<()> {
 
 /// Write the layout marker before the first unit upload. Never rewrites an
 /// existing marker (a mismatch is already an error in `load_layout`).
-fn ensure_layout(client: &DavClient, rep: &mut Reporter) -> Result<()> {
+fn ensure_layout(client: &dyn Storage, rep: &mut Reporter) -> Result<()> {
     let segments = layout_segments();
     if load_layout_at(client, rep, &segments)?.is_some() {
         return Ok(());
@@ -313,13 +304,13 @@ fn ensure_layout(client: &DavClient, rep: &mut Reporter) -> Result<()> {
 /// PUT a small committed file through a temporary name + MOVE so a crashed
 /// upload cannot leave a half-written `layout.json` behind.
 pub(crate) fn put_atomic(
-    client: &DavClient,
+    client: &dyn Storage,
     rep: &mut Reporter,
     rel: &[&str],
     bytes: &[u8],
 ) -> Result<()> {
     let name = rel.last().copied().unwrap_or("file");
-    let tmp_name = format!("{name}.linkslot-tmp.{}", util::unique_suffix());
+    let tmp_name = format!("{name}.linksave-tmp.{}", util::unique_suffix());
     let mut tmp = rel[..rel.len().saturating_sub(1)].to_vec();
     tmp.push(tmp_name.as_str());
     client.put(rep, &tmp, bytes)?;
@@ -393,11 +384,11 @@ fn scan_local(env: &UnitEnv) -> Result<Scan> {
 /// the expected unit kind (a `sav` meta found where a `state` meta belongs is
 /// rejected, and the other way round).
 fn fetch_cloud_meta(
-    client: &DavClient,
+    client: &dyn Storage,
     rep: &mut Reporter,
     unit: &Unit,
     unit_path: &[&str],
-    kind: Kind,
+    kind: &Kind,
     core: Option<&str>,
 ) -> Result<Option<Meta>> {
     let meta_path = with_name(unit_path, meta::META_NAME);
@@ -717,7 +708,7 @@ fn plan_download(hashed: &[(String, u64, String)], cloud: &Meta, full: bool) -> 
 /// old data file the meta lists. Missing old files are warned about and
 /// skipped. Returns the backup directory URL for `LINKSLOT_CONFLICT`.
 fn backup_cloud_unit(
-    client: &DavClient,
+    client: &dyn Storage,
     rep: &mut Reporter,
     unit_path: &[&str],
     old_meta: &Meta,
@@ -740,7 +731,7 @@ fn backup_cloud_unit(
         let target = with_name(&backup, name.as_str());
         client.put(rep, &target, &bytes)?;
     }
-    let url = client.url_for(&backup);
+    let url = client.location(&backup);
     rep.warn(format!("已备份云端旧版本到 {url}"));
     Ok(url)
 }
@@ -761,7 +752,7 @@ fn execute_upload(
     config: &Config,
     unit: &Unit,
     env: &UnitEnv,
-    client: &DavClient,
+    client: &dyn Storage,
     scan: &Scan,
     hashed: &[(String, u64, String)],
     device_id: &str,
@@ -790,14 +781,25 @@ fn execute_upload(
         return Ok(Outcome::noop(action, "内容一致，无需传输"));
     }
     let new_version = previous.map(|meta| meta.version + 1).unwrap_or(1);
-    let new_meta = Meta::build(
-        unit,
-        new_version,
-        device_id,
-        hashed,
-        scan.ring_count,
-        previous,
-    );
+    let new_meta = if env.spec.kind.is_state() {
+        Meta::build(
+            unit,
+            new_version,
+            device_id,
+            hashed,
+            scan.ring_count,
+            previous,
+        )
+    } else {
+        Meta::build_multi(
+            env.spec.kind.clone(),
+            unit,
+            new_version,
+            device_id,
+            hashed,
+            previous,
+        )
+    };
 
     rep.stage(Stage::Upload);
     if full {
@@ -836,7 +838,7 @@ fn execute_upload(
             ));
         }
         if move_supported {
-            let tmp = format!("{name}.linkslot-tmp.{token}");
+            let tmp = format!("{name}.linksave-tmp.{token}");
             let tmp_rel = with_name(&unit_path, tmp.as_str());
             let file_rel = with_name(&unit_path, name);
             client.put(rep, &tmp_rel, &bytes)?;
@@ -873,7 +875,7 @@ fn execute_upload(
     let meta_bytes = new_meta.to_bytes()?;
     let meta_path = with_name(&unit_path, meta::META_NAME);
     if move_supported {
-        let tmp_meta = format!("meta.json.linkslot-tmp.{token}");
+        let tmp_meta = format!("meta.json.linksave-tmp.{token}");
         let tmp_rel = with_name(&unit_path, tmp_meta.as_str());
         client.put(rep, &tmp_rel, &meta_bytes)?;
         match client.move_to(rep, &tmp_rel, &meta_path) {
@@ -941,7 +943,7 @@ fn execute_download(
     ctx: &Ctx,
     unit: &Unit,
     env: &UnitEnv,
-    client: &DavClient,
+    client: &dyn Storage,
     cloud_meta: &Meta,
     scan: &Scan,
     hashed: &[(String, u64, String)],
@@ -1018,7 +1020,7 @@ fn execute_download(
     // backup.
     rep.stage(Stage::Commit);
     let mut backup = store::BackupDir::create(&env.unit_dir)?;
-    for (name, _path) in unit::local_replaceable_files(&env.unit_dir)? {
+    for (name, _path) in unit::local_replaceable_files_for(&env.unit_dir, &env.spec.kind)? {
         backup.move_in(&name)?;
     }
     // Every original is safe in the backup: record what this pull may install
@@ -1028,7 +1030,7 @@ fn execute_download(
     for (name, _bytes) in &downloaded {
         store::move_file(&temp.path().join(name), &env.unit_dir.join(name))?;
     }
-    for (name, _path) in unit::local_replaceable_files(backup.path())? {
+    for (name, _path) in unit::local_replaceable_files_for(backup.path(), &env.spec.kind)? {
         if cloud_meta.files.contains_key(&name) && !changed.contains(name.as_str()) {
             store::move_file(&backup.path().join(&name), &env.unit_dir.join(name))?;
         }
@@ -1071,6 +1073,64 @@ pub fn pull(
     match run_pull(ctx, config, unit, options, rep) {
         Ok(outcome) => outcome,
         Err(err) => Outcome::error("pull", &err, None, None),
+    }
+}
+
+/// Push one named unit (`state`, `sav`, or a profile-declared extra unit).
+pub fn push_kind(
+    ctx: &Ctx,
+    config: &Config,
+    unit: &Unit,
+    kind: Kind,
+    options: PushOptions,
+    rep: &mut Reporter,
+) -> Outcome {
+    match &kind {
+        Kind::State => push(ctx, config, unit, options, rep),
+        Kind::Sav => push_sav(ctx, config, unit, options, rep),
+        Kind::Other(_) => {
+            let spec = UnitSpec::for_kind(kind.clone(), unit, &ctx.root);
+            if spec.transfer == unit::Transfer::MultiFileJournal {
+                match run_push_multi(ctx, config, unit, kind, options, rep) {
+                    Ok(outcome) => outcome,
+                    Err(err) => Outcome::error("push", &err, None, None),
+                }
+            } else {
+                match run_push_file(ctx, config, unit, kind, options, rep) {
+                    Ok(outcome) => outcome,
+                    Err(err) => Outcome::error("push", &err, None, None),
+                }
+            }
+        }
+    }
+}
+
+/// Pull one named unit (`state`, `sav`, or a profile-declared extra unit).
+pub fn pull_kind(
+    ctx: &Ctx,
+    config: &Config,
+    unit: &Unit,
+    kind: Kind,
+    options: PullOptions,
+    rep: &mut Reporter,
+) -> Outcome {
+    match &kind {
+        Kind::State => pull(ctx, config, unit, options, rep),
+        Kind::Sav => pull_sav(ctx, config, unit, options, rep),
+        Kind::Other(_) => {
+            let spec = UnitSpec::for_kind(kind.clone(), unit, &ctx.root);
+            if spec.transfer == unit::Transfer::MultiFileJournal {
+                match run_pull_multi(ctx, config, unit, kind, options, rep) {
+                    Ok(outcome) => outcome,
+                    Err(err) => Outcome::error("pull", &err, None, None),
+                }
+            } else {
+                match run_pull_file(ctx, config, unit, kind, options, rep) {
+                    Ok(outcome) => outcome,
+                    Err(err) => Outcome::error("pull", &err, None, None),
+                }
+            }
+        }
     }
 }
 
@@ -1183,16 +1243,6 @@ fn run_push(
     let env = UnitEnv::new(&ctx.root, unit, config)?;
     let unit_path = env.unit_path();
 
-    rep.stage(Stage::Net);
-    net::ensure_connected(
-        &ctx.root,
-        config,
-        ctx.net_mode,
-        options.net_up,
-        options.timeout,
-        rep,
-    )?;
-
     let _lock = UnitLock::acquire(&ctx.root)?;
 
     // A leftover backup directory means an interrupted pull: pushing the
@@ -1213,18 +1263,14 @@ fn run_push(
     let aggregate_local = local_aggregate(&hashed);
     let device_id = config::device_id(&ctx.root, config);
 
-    let client = DavClient::new(config, rep)?;
+    let storage = crate::storage::open_webdav(config, rep)?;
+    let client = storage.as_ref();
     rep.stage(Stage::Connect);
-    let cloud_meta = fetch_cloud_meta(
-        &client,
-        rep,
-        unit,
-        &unit_path,
-        Kind::State,
-        Some(&unit.emulator),
-    )?;
+    let core = unit::state_core(unit);
+    let cloud_meta =
+        fetch_cloud_meta(client, rep, unit, &unit_path, &Kind::State, core.as_deref())?;
     if cloud_meta.is_some() {
-        require_layout(&client, rep)?;
+        require_layout(client, rep)?;
     }
     let cache = load_cache(&ctx.root, &env.spec, unit, &env.remote, rep)?;
 
@@ -1245,7 +1291,7 @@ fn run_push(
             config,
             unit,
             &env,
-            &client,
+            client,
             &scan,
             &hashed,
             &device_id,
@@ -1283,7 +1329,7 @@ fn run_push(
                 config,
                 unit,
                 &env,
-                &client,
+                client,
                 &scan,
                 &hashed,
                 &device_id,
@@ -1311,33 +1357,19 @@ fn run_pull(
     let env = UnitEnv::new(&ctx.root, unit, config)?;
     let unit_path = env.unit_path();
 
-    rep.stage(Stage::Net);
-    net::ensure_connected(
-        &ctx.root,
-        config,
-        ctx.net_mode,
-        options.net_up,
-        options.timeout,
-        rep,
-    )?;
-
     let _lock = UnitLock::acquire(&ctx.root)?;
 
-    let client = DavClient::new(config, rep)?;
+    let storage = crate::storage::open_webdav(config, rep)?;
+    let client = storage.as_ref();
     rep.stage(Stage::Connect);
-    let Some(cloud_meta) = fetch_cloud_meta(
-        &client,
-        rep,
-        unit,
-        &unit_path,
-        Kind::State,
-        Some(&unit.emulator),
-    )?
+    let core = unit::state_core(unit);
+    let Some(cloud_meta) =
+        fetch_cloud_meta(client, rep, unit, &unit_path, &Kind::State, core.as_deref())?
     else {
         rep.info("云端没有该单元的 meta.json");
         return Ok(Outcome::noop("pull", "云端无此游戏存档"));
     };
-    require_layout(&client, rep)?;
+    require_layout(client, rep)?;
     let cache = load_cache(&ctx.root, &env.spec, unit, &env.remote, rep)?;
 
     // Interrupted pull recovery must happen before we inspect local files.
@@ -1378,7 +1410,7 @@ fn run_pull(
         ctx,
         unit,
         &env,
-        &client,
+        client,
         &cloud_meta,
         &scan,
         &hashed,
@@ -1391,23 +1423,186 @@ fn run_pull(
     Ok(outcome)
 }
 
+/// Forced push for a multi-file profile unit (directory + `files.match`).
+fn run_push_multi(
+    ctx: &Ctx,
+    config: &Config,
+    unit: &Unit,
+    kind: Kind,
+    options: PushOptions,
+    rep: &mut Reporter,
+) -> Result<Outcome> {
+    let spec = UnitSpec::for_kind(kind.clone(), unit, &ctx.root);
+    let env = UnitEnv::for_spec(spec.clone(), unit, config)?;
+    let _lock = UnitLock::acquire(&ctx.root)?;
+    let recovered = store::recover_residual_backups(&env.unit_dir)?;
+    if recovered > 0 {
+        return Err(LinkError::new(
+            ErrorKind::Fs,
+            "检测到上次拉取残留的备份目录，已恢复本地文件；请重新拉取后再推送",
+        ));
+    }
+    let scan = unit::scan_dir_for_unit(&env.unit_dir, &kind)?;
+    if scan.is_empty() {
+        return Ok(Outcome::noop("push", "本地没有该单元文件"));
+    }
+    let hashed = unit::hash_scan(&scan)?;
+    let aggregate_local = local_aggregate(&hashed);
+    let device_id = config::device_id(&ctx.root, config);
+    let storage = crate::storage::open_webdav(config, rep)?;
+    let client = storage.as_ref();
+    rep.stage(Stage::Connect);
+    let unit_path = env.unit_path();
+    let cloud_meta = fetch_cloud_meta(client, rep, unit, &unit_path, &kind, spec.scope.core())?;
+    if cloud_meta.is_some() {
+        require_layout(client, rep)?;
+    }
+    let cache = load_cache(&ctx.root, &env.spec, unit, &env.remote, rep)?;
+    let decision = decide_push(
+        cloud_meta.as_ref(),
+        cache.as_ref(),
+        &aggregate_local,
+        options.force,
+    );
+    if options.full && matches!(&decision, PushDecision::Noop { .. }) {
+        return execute_upload(
+            ctx,
+            config,
+            unit,
+            &env,
+            client,
+            &scan,
+            &hashed,
+            &device_id,
+            cloud_meta.as_ref(),
+            options.force,
+            true,
+            "push",
+            rep,
+        );
+    }
+    match decision {
+        PushDecision::Noop {
+            detail,
+            update_cache,
+        } => {
+            if update_cache {
+                if let Some(meta) = &cloud_meta {
+                    cache::save(
+                        &ctx.root,
+                        &env.spec,
+                        unit,
+                        &Cache::from_meta(meta, unit, env.remote.clone()),
+                    )?;
+                }
+            }
+            Ok(Outcome::noop("push", detail))
+        }
+        PushDecision::Conflict { kind, detail } => {
+            let info = build_conflict_info(cloud_meta.as_ref(), cache.as_ref(), &scan, &device_id);
+            let detail = LinkError::new(kind, detail).detail();
+            Ok(Outcome::conflict("push", kind, detail, None).with_conflict_info(info))
+        }
+        PushDecision::Upload => execute_upload(
+            ctx,
+            config,
+            unit,
+            &env,
+            client,
+            &scan,
+            &hashed,
+            &device_id,
+            cloud_meta.as_ref(),
+            options.force,
+            options.full,
+            "push",
+            rep,
+        ),
+    }
+}
+
+/// Forced pull for a multi-file profile unit.
+fn run_pull_multi(
+    ctx: &Ctx,
+    config: &Config,
+    unit: &Unit,
+    kind: Kind,
+    options: PullOptions,
+    rep: &mut Reporter,
+) -> Result<Outcome> {
+    let spec = UnitSpec::for_kind(kind.clone(), unit, &ctx.root);
+    let env = UnitEnv::for_spec(spec.clone(), unit, config)?;
+    let _lock = UnitLock::acquire(&ctx.root)?;
+    let storage = crate::storage::open_webdav(config, rep)?;
+    let client = storage.as_ref();
+    rep.stage(Stage::Connect);
+    let unit_path = env.unit_path();
+    let Some(cloud_meta) =
+        fetch_cloud_meta(client, rep, unit, &unit_path, &kind, spec.scope.core())?
+    else {
+        rep.info("云端没有该单元的 meta.json");
+        return Ok(Outcome::noop("pull", "云端无此游戏存档"));
+    };
+    require_layout(client, rep)?;
+    let cache = load_cache(&ctx.root, &env.spec, unit, &env.remote, rep)?;
+    recover_interrupted_pull(&env, rep)?;
+    let scan = unit::scan_dir_for_unit(&env.unit_dir, &kind)?;
+    let hashed = unit::hash_scan(&scan)?;
+    let aggregate_local = local_aggregate(&hashed);
+    let cloud_updated = match &cache {
+        Some(cache) => !hash::digest_eq(cloud_meta.aggregate(), &cache.aggregate_hash),
+        None => true,
+    };
+    let local_dirty = match &cache {
+        Some(cache) => !hash::digest_eq(&aggregate_local, &cache.aggregate_hash),
+        None => !scan.is_empty(),
+    };
+    if !options.force && !options.full {
+        if let Some(cache) = &cache {
+            if !cloud_updated {
+                if local_dirty {
+                    return Ok(Outcome::noop("pull", "本地有未推送修改，请用 push 上传"));
+                }
+                return Ok(Outcome::noop("pull", "已是最新"));
+            }
+            let _ = cache;
+        }
+    }
+    execute_download(
+        ctx,
+        unit,
+        &env,
+        client,
+        &cloud_meta,
+        &scan,
+        &hashed,
+        local_dirty,
+        options.force,
+        options.full,
+        "pull",
+        rep,
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Dual-unit sync (v0.0.10)
 // ---------------------------------------------------------------------------
 
 /// Short label for the success banner (`已同步：即时 v13 / 电池 v9`).
-fn kind_short(kind: Kind) -> &'static str {
+fn kind_short(kind: &Kind) -> &str {
     match kind {
         Kind::State => "即时",
         Kind::Sav => "电池",
+        Kind::Other(name) => name.as_str(),
     }
 }
 
 /// Full human label for detail lines.
-fn kind_label(kind: Kind) -> &'static str {
+fn kind_label(kind: &Kind) -> &str {
     match kind {
         Kind::State => "即时存档",
         Kind::Sav => "电池存档",
+        Kind::Other(name) => name.as_str(),
     }
 }
 
@@ -1647,12 +1842,12 @@ fn prepare_unit(
     config: &Config,
     unit: &Unit,
     kind: Kind,
-    client: &DavClient,
+    client: &dyn Storage,
     layout_done: &mut bool,
     recover: bool,
     rep: &mut Reporter,
 ) -> Result<UnitSnapshot> {
-    let spec = UnitSpec::for_kind(kind, unit, &ctx.root);
+    let spec = UnitSpec::for_kind(kind.clone(), unit, &ctx.root);
     let segments = unit_segments(&spec, unit)?;
     let unit_path = as_refs(&segments);
 
@@ -1691,9 +1886,32 @@ fn prepare_unit(
             }
             None => (None, None, None, false),
         },
+        Kind::Other(_) => {
+            if spec.transfer == unit::Transfer::MultiFileJournal {
+                let env = UnitEnv::for_spec(spec.clone(), unit, config)?;
+                if recover {
+                    recover_interrupted_pull(&env, rep)?;
+                }
+                let scan = unit::scan_dir_for_unit(&env.unit_dir, &kind)?;
+                let present = !scan.is_empty();
+                (Some(scan), None, None, present)
+            } else {
+                let path = spec
+                    .local
+                    .as_file()
+                    .ok_or_else(|| LinkError::config("附加单元必须是单文件单元"))?;
+                match unit::scan_file_path(path)? {
+                    Some(file) => {
+                        let digest = hash::sha256_file(&file.path)?;
+                        (None, Some(file), Some(digest), true)
+                    }
+                    None => (None, None, None, false),
+                }
+            }
+        }
     };
 
-    let cloud = fetch_cloud_meta(client, rep, unit, &unit_path, kind, spec.scope.core())?;
+    let cloud = fetch_cloud_meta(client, rep, unit, &unit_path, &kind, spec.scope.core())?;
     if cloud.is_some() && !*layout_done {
         require_layout(client, rep)?;
         *layout_done = true;
@@ -1706,6 +1924,16 @@ fn prepare_unit(
         Kind::Sav => Some(resolve_sav_name(client, rep, unit)?),
         Kind::State if crate::layout::is_single_state() => Some(unit::RESUME.to_string()),
         Kind::State => None,
+        Kind::Other(_) if spec.transfer == unit::Transfer::MultiFileJournal => None,
+        Kind::Other(_) => local_file
+            .as_ref()
+            .and_then(|file| file.path.file_name())
+            .map(|name| name.to_string_lossy().to_string())
+            .or_else(|| {
+                cloud
+                    .as_ref()
+                    .and_then(|meta| meta.files.keys().next().cloned())
+            }),
     };
     let (hashed, aggregate) = match (&cloud_name, &local_file, &sav_digest) {
         (Some(name), Some(local), Some(digest)) => {
@@ -1714,11 +1942,14 @@ fn prepare_unit(
             (hashed, aggregate)
         }
         (Some(_), None, _) => (Vec::new(), empty_aggregate()),
-        _ => {
-            let hashed = unit::hash_scan(scan.as_ref().expect("a state ring snapshot has a scan"))?;
-            let aggregate = local_aggregate(&hashed);
-            (hashed, aggregate)
-        }
+        _ => match scan.as_ref() {
+            Some(scan) => {
+                let hashed = unit::hash_scan(scan)?;
+                let aggregate = local_aggregate(&hashed);
+                (hashed, aggregate)
+            }
+            None => (Vec::new(), empty_aggregate()),
+        },
     };
     let remote = remote_ref(config);
     let cache = load_cache(&ctx.root, &spec, unit, &remote, rep)?;
@@ -1729,12 +1960,21 @@ fn prepare_unit(
     let cache = cache.filter(|cache| cache.unit.game == unit.game);
     let decision = decide_unit(present, &aggregate, cloud.as_ref(), cache.as_ref());
 
-    let (state, file) = match &cloud_name {
-        None => (Some(UnitEnv::new(&ctx.root, unit, config)?), None),
-        Some(name) => (
+    let (state, file) = match (&cloud_name, spec.transfer) {
+        (Some(name), _) => (
             None,
-            Some(FileEnv::new(&ctx.root, unit, config, kind, name.clone())?),
+            Some(FileEnv::new(
+                &ctx.root,
+                unit,
+                config,
+                kind.clone(),
+                name.clone(),
+            )?),
         ),
+        (None, unit::Transfer::MultiFileJournal) => {
+            (Some(UnitEnv::for_spec(spec.clone(), unit, config)?), None)
+        }
+        (None, unit::Transfer::SingleFileRename) => (None, None),
     };
     Ok(UnitSnapshot {
         kind,
@@ -1765,7 +2005,7 @@ fn execute_unit(
     direction: Direction,
     forced: bool,
     full: bool,
-    client: &DavClient,
+    client: &dyn Storage,
     device_id: &str,
     rep: &mut Reporter,
 ) -> Result<Outcome> {
@@ -1780,9 +2020,10 @@ fn execute_unit(
                     .as_ref()
                     .map(|file| file.path.clone())
                     .ok_or_else(|| {
-                        let detail = match snap.kind {
+                        let detail = match &snap.kind {
                             Kind::Sav => unit::missing_sav_detail(),
                             Kind::State => "本地没有存档状态",
+                            Kind::Other(_) => "本地没有该单元文件",
                         };
                         LinkError::new(ErrorKind::Fs, detail)
                     })?;
@@ -1879,7 +2120,7 @@ fn aggregate_unit_results(units: Vec<UnitResult>) -> Outcome {
     let unit_outcomes: Vec<UnitOutcome> = units
         .iter()
         .map(|unit| UnitOutcome {
-            kind: unit.kind,
+            kind: unit.kind.clone(),
             result: unit.result,
             direction: unit.direction,
             version: unit.version,
@@ -1894,7 +2135,10 @@ fn aggregate_unit_results(units: Vec<UnitResult>) -> Outcome {
         .filter(|unit| unit.result == ResultKind::Conflict)
         .collect();
     if !conflicts.is_empty() {
-        let labels: Vec<&str> = conflicts.iter().map(|unit| kind_label(unit.kind)).collect();
+        let labels: Vec<&str> = conflicts
+            .iter()
+            .map(|unit| kind_label(&unit.kind))
+            .collect();
         let detail = if labels.len() == 1 {
             format!("{}存在冲突，请选择覆盖方向", labels[0])
         } else {
@@ -1924,7 +2168,7 @@ fn aggregate_unit_results(units: Vec<UnitResult>) -> Outcome {
             let ok_labels: Vec<&str> = units
                 .iter()
                 .filter(|unit| matches!(unit.result, ResultKind::Ok | ResultKind::Noop))
-                .map(|unit| kind_label(unit.kind))
+                .map(|unit| kind_label(&unit.kind))
                 .collect();
             let failed = errors[0];
             let mut partial = Outcome::partial(
@@ -1933,7 +2177,7 @@ fn aggregate_unit_results(units: Vec<UnitResult>) -> Outcome {
                 format!(
                     "{}已同步，{}失败：{}",
                     ok_labels.join("与"),
-                    kind_label(failed.kind),
+                    kind_label(&failed.kind),
                     failed.detail
                 ),
             );
@@ -1961,7 +2205,7 @@ fn aggregate_unit_results(units: Vec<UnitResult>) -> Outcome {
         .iter()
         .filter_map(|unit| {
             unit.version
-                .map(|version| format!("{} v{}", kind_short(unit.kind), version))
+                .map(|version| format!("{} v{}", kind_short(&unit.kind), version))
         })
         .collect();
     let detail = if versions.is_empty() {
@@ -1997,24 +2241,15 @@ fn run_sync_all(
     options: SyncOptions,
     rep: &mut Reporter,
 ) -> Result<Outcome> {
-    let enabled: Vec<Kind> = match options.only {
-        Some(kind) => vec![kind],
-        None => Kind::ALL.to_vec(),
+    let enabled: Vec<Kind> = match &options.only {
+        Some(kind) => vec![kind.clone()],
+        None => Kind::all().to_vec(),
     };
-
-    rep.stage(Stage::Net);
-    net::ensure_connected(
-        &ctx.root,
-        config,
-        ctx.net_mode,
-        options.net_up,
-        options.timeout,
-        rep,
-    )?;
 
     let _lock = UnitLock::acquire(&ctx.root)?;
 
-    let client = DavClient::new(config, rep)?;
+    let storage = crate::storage::open_webdav(config, rep)?;
+    let client = storage.as_ref();
     rep.stage(Stage::Connect);
 
     let device_id = config::device_id(&ctx.root, config);
@@ -2025,8 +2260,8 @@ fn run_sync_all(
             ctx,
             config,
             unit,
-            *kind,
-            &client,
+            kind.clone(),
+            client,
             &mut layout_done,
             true,
             rep,
@@ -2035,10 +2270,10 @@ fn run_sync_all(
     }
 
     for snapshot in &snapshots {
-        if let Some(expected) = options.expect.get(snapshot.kind) {
+        if let Some(expected) = options.expect.get(&snapshot.kind) {
             let actual = snapshot.cloud.as_ref().map(|meta| meta.version);
             if actual != Some(expected) {
-                let label = kind_label(snapshot.kind);
+                let label = kind_label(&snapshot.kind);
                 let detail = match actual {
                     Some(version) => {
                         format!("{label}云端版本已变化（期望 v{expected}，实际 v{version}）")
@@ -2052,7 +2287,7 @@ fn run_sync_all(
 
     let mut results: Vec<UnitResult> = Vec::new();
     for snapshot in &mut snapshots {
-        let kind = snapshot.kind;
+        let kind = snapshot.kind.clone();
         let decision = snapshot.decision.clone();
         match decision {
             Decision::Noop {
@@ -2070,7 +2305,7 @@ fn run_sync_all(
                     }
                 }
                 let (cloud, local) = unit_sides(snapshot, ResultKind::Noop, None, None, &device_id);
-                let mut unit = UnitResult::noop(kind, detail.clone());
+                let mut unit = UnitResult::noop(kind.clone(), detail.clone());
                 unit.cloud = cloud;
                 unit.local = local;
                 results.push(unit);
@@ -2078,7 +2313,7 @@ fn run_sync_all(
             Decision::Conflict {
                 kind: error,
                 detail,
-            } => match options.resolve.get(kind) {
+            } => match options.resolve.get(&kind) {
                 Some(direction) => {
                     rep.direction(direction);
                     match execute_unit(
@@ -2089,7 +2324,7 @@ fn run_sync_all(
                         direction,
                         true,
                         options.full,
-                        &client,
+                        client,
                         &device_id,
                         rep,
                     ) {
@@ -2101,7 +2336,8 @@ fn run_sync_all(
                                 outcome.version(),
                                 &device_id,
                             );
-                            let mut unit = UnitResult::from_outcome(kind, direction, outcome);
+                            let mut unit =
+                                UnitResult::from_outcome(kind.clone(), direction, outcome);
                             unit.cloud = cloud;
                             unit.local = local;
                             results.push(unit);
@@ -2114,7 +2350,7 @@ fn run_sync_all(
                                 None,
                                 &device_id,
                             );
-                            let mut unit = UnitResult::error(kind, &err);
+                            let mut unit = UnitResult::error(kind.clone(), &err);
                             unit.cloud = cloud;
                             unit.local = local;
                             results.push(unit);
@@ -2145,7 +2381,7 @@ fn run_sync_all(
                     Direction::Upload,
                     false,
                     options.full,
-                    &client,
+                    client,
                     &device_id,
                     rep,
                 ) {
@@ -2157,7 +2393,8 @@ fn run_sync_all(
                             outcome.version(),
                             &device_id,
                         );
-                        let mut unit = UnitResult::from_outcome(kind, Direction::Upload, outcome);
+                        let mut unit =
+                            UnitResult::from_outcome(kind.clone(), Direction::Upload, outcome);
                         unit.cloud = cloud;
                         unit.local = local;
                         results.push(unit);
@@ -2170,7 +2407,7 @@ fn run_sync_all(
                             None,
                             &device_id,
                         );
-                        let mut unit = UnitResult::error(kind, &err);
+                        let mut unit = UnitResult::error(kind.clone(), &err);
                         unit.cloud = cloud;
                         unit.local = local;
                         results.push(unit);
@@ -2187,7 +2424,7 @@ fn run_sync_all(
                     Direction::Download,
                     false,
                     options.full,
-                    &client,
+                    client,
                     &device_id,
                     rep,
                 ) {
@@ -2199,7 +2436,8 @@ fn run_sync_all(
                             outcome.version(),
                             &device_id,
                         );
-                        let mut unit = UnitResult::from_outcome(kind, Direction::Download, outcome);
+                        let mut unit =
+                            UnitResult::from_outcome(kind.clone(), Direction::Download, outcome);
                         unit.cloud = cloud;
                         unit.local = local;
                         results.push(unit);
@@ -2212,7 +2450,7 @@ fn run_sync_all(
                             None,
                             &device_id,
                         );
-                        let mut unit = UnitResult::error(kind, &err);
+                        let mut unit = UnitResult::error(kind.clone(), &err);
                         unit.cloud = cloud;
                         unit.local = local;
                         results.push(unit);
@@ -2226,32 +2464,20 @@ fn run_sync_all(
 }
 
 fn run_status(ctx: &Ctx, config: &Config, unit: &Unit, rep: &mut Reporter) -> Result<Outcome> {
-    // Cloud side: probe only (status never brings Wi-Fi up, never locks).
-    if ctx.net_mode == NetMode::Skip {
-        rep.info("已跳过网络检查（测试/离线模式）");
-    } else {
-        let net_status = net::status(&ctx.root, config)?;
-        if !net_status.connected {
-            return Err(LinkError::new(
-                ErrorKind::Net,
-                format!("网络未连接（{}）", net_status.detail),
-            ));
-        }
-    }
-
-    let client = DavClient::new(config, rep)?;
+    let storage = crate::storage::open_webdav(config, rep)?;
+    let client = storage.as_ref();
     rep.stage(Stage::Connect);
     let device_id = config::device_id(&ctx.root, config);
     let mut layout_done = false;
     let mut units = Vec::new();
     let mut state_dirty = false;
-    for kind in Kind::ALL {
+    for kind in Kind::all() {
         let snap = prepare_unit(
             ctx,
             config,
             unit,
-            kind,
-            &client,
+            kind.clone(),
+            client,
             &mut layout_done,
             false,
             rep,
@@ -2266,7 +2492,7 @@ fn run_status(ctx: &Ctx, config: &Config, unit: &Unit, rep: &mut Reporter) -> Re
         }
         let (cloud, local) = unit_sides(&snap, result, None, version, &device_id);
         units.push(UnitOutcome {
-            kind,
+            kind: kind.clone(),
             result,
             direction: None,
             version,
@@ -2312,7 +2538,7 @@ fn run_status(ctx: &Ctx, config: &Config, unit: &Unit, rep: &mut Reporter) -> Re
 // The battery unit is a single file in the shared `Saves/<platform>/`
 // directory, so it must never use the directory-replacement protocol above:
 // no journal, no unit-directory backup, no whole-directory moves. Downloads go
-// to a private `linkSlot/Config/work/sav-<sha>/` file and are installed with
+// to a private `<data-dir>/Config/work/sav-<sha>/` file and are installed with
 // one rename; the only other local write is an explicit conflict copy.
 
 /// Paths of one battery unit.
@@ -2337,7 +2563,7 @@ impl FileEnv {
         kind: Kind,
         cloud_name: String,
     ) -> Result<FileEnv> {
-        let spec = UnitSpec::for_kind(kind, unit, root);
+        let spec = UnitSpec::for_kind(kind.clone(), unit, root);
         let target = spec
             .local
             .as_file()
@@ -2354,10 +2580,11 @@ impl FileEnv {
     }
 
     /// Conflict-copy extension of this unit kind.
-    fn ext(&self) -> &'static str {
-        match self.kind {
+    fn ext(&self) -> &str {
+        match &self.kind {
             Kind::State => "state",
             Kind::Sav => "sav",
+            Kind::Other(name) => name.as_str(),
         }
     }
 
@@ -2409,65 +2636,67 @@ fn run_push_file(
     options: PushOptions,
     rep: &mut Reporter,
 ) -> Result<Outcome> {
-    rep.stage(Stage::Net);
-    net::ensure_connected(
-        &ctx.root,
-        config,
-        ctx.net_mode,
-        options.net_up,
-        options.timeout,
-        rep,
-    )?;
-
     let _lock = UnitLock::acquire(&ctx.root)?;
 
     // Locate the single local file before any network round: no local file
     // means nothing to push.
-    let local = match kind {
+    let spec = UnitSpec::for_kind(kind.clone(), unit, &ctx.root);
+    let local = match &kind {
         Kind::Sav => unit::scan_sav(&ctx.root, unit)?.map(|scan| (scan.path, scan.size)),
         Kind::State => unit::scan_state_file(&ctx.root, unit)?.map(|scan| (scan.path, scan.size)),
+        Kind::Other(_) => {
+            let path = spec
+                .local
+                .as_file()
+                .ok_or_else(|| LinkError::config("附加单元必须是单文件单元"))?;
+            unit::scan_file_path(path)?.map(|scan| (scan.path, scan.size))
+        }
     };
     let Some((local_path, local_size)) = local else {
-        let detail = match kind {
+        let detail = match &kind {
             Kind::Sav => unit::missing_sav_detail(),
             Kind::State => "本地没有存档状态",
+            Kind::Other(_) => "本地没有该单元文件",
         };
-        rep.info(match kind {
+        rep.info(match &kind {
             Kind::Sav => "本地没有 .sav/.srm，跳过电池存档推送",
             Kind::State => "本地没有 .state，跳过即时存档推送",
+            Kind::Other(_) => "本地没有该单元文件，跳过推送",
         });
         return Ok(Outcome::noop("push", detail));
     };
     let digest = hash::sha256_file(&local_path)?;
     let device_id = config::device_id(&ctx.root, config);
 
-    let client = DavClient::new(config, rep)?;
+    let storage = crate::storage::open_webdav(config, rep)?;
+    let client = storage.as_ref();
     rep.stage(Stage::Connect);
-    let segments = match kind {
+    let segments = match &kind {
         Kind::Sav => sav_unit_path(unit)?,
-        Kind::State => {
-            let spec = UnitSpec::for_kind(kind, unit, &ctx.root);
-            unit_segments(&spec, unit)?
-        }
+        Kind::State | Kind::Other(_) => unit_segments(&spec, unit)?,
     };
     let unit_path = as_refs(&segments);
-    let core = match kind {
-        Kind::State => Some(unit.emulator.as_str()),
+    let core = match &kind {
+        Kind::State | Kind::Other(_) => spec.scope.core().map(str::to_string),
         Kind::Sav => None,
     };
-    let cloud_meta = fetch_cloud_meta(&client, rep, unit, &unit_path, kind, core)?;
+    let cloud_meta = fetch_cloud_meta(client, rep, unit, &unit_path, &kind, core.as_deref())?;
     // The cloud marker decides the battery data-file name: layout 1 keeps
     // `battery.sav`, layout 2+ uses `<game>.sav`. A single-file state is
-    // always `resume.state`.
-    let cloud_name = match kind {
-        Kind::Sav => resolve_sav_name(&client, rep, unit)?,
+    // always `resume.state`; an extra unit keeps its local file name.
+    let cloud_name = match &kind {
+        Kind::Sav => resolve_sav_name(client, rep, unit)?,
         Kind::State => unit::RESUME.to_string(),
+        Kind::Other(_) => local_path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .ok_or_else(|| LinkError::config("附加单元的文件名无效"))?,
     };
-    let env = FileEnv::new(&ctx.root, unit, config, kind, cloud_name.clone())?;
+    let env = FileEnv::new(&ctx.root, unit, config, kind.clone(), cloud_name.clone())?;
     let hashed = vec![(cloud_name.clone(), local_size, digest.clone())];
     let aggregate_local = local_aggregate(&hashed);
     if cloud_meta.is_some() {
-        require_layout(&client, rep)?;
+        require_layout(client, rep)?;
     }
     let cache = load_cache(&ctx.root, &env.spec, unit, &env.remote, rep)?;
 
@@ -2486,7 +2715,7 @@ fn run_push_file(
             ctx,
             unit,
             &env,
-            &client,
+            client,
             &local_path,
             &hashed,
             &device_id,
@@ -2524,7 +2753,7 @@ fn run_push_file(
             ctx,
             unit,
             &env,
-            &client,
+            client,
             &local_path,
             &hashed,
             &device_id,
@@ -2571,37 +2800,27 @@ fn run_pull_file(
     options: PullOptions,
     rep: &mut Reporter,
 ) -> Result<Outcome> {
-    rep.stage(Stage::Net);
-    net::ensure_connected(
-        &ctx.root,
-        config,
-        ctx.net_mode,
-        options.net_up,
-        options.timeout,
-        rep,
-    )?;
-
     let _lock = UnitLock::acquire(&ctx.root)?;
 
-    let client = DavClient::new(config, rep)?;
+    let storage = crate::storage::open_webdav(config, rep)?;
+    let client = storage.as_ref();
     rep.stage(Stage::Connect);
-    let segments = match kind {
+    let spec = UnitSpec::for_kind(kind.clone(), unit, &ctx.root);
+    let segments = match &kind {
         Kind::Sav => sav_unit_path(unit)?,
-        Kind::State => {
-            let spec = UnitSpec::for_kind(kind, unit, &ctx.root);
-            unit_segments(&spec, unit)?
-        }
+        Kind::State | Kind::Other(_) => unit_segments(&spec, unit)?,
     };
     let unit_path = as_refs(&segments);
-    let core = match kind {
-        Kind::State => Some(unit.emulator.as_str()),
+    let core = match &kind {
+        Kind::State | Kind::Other(_) => spec.scope.core().map(str::to_string),
         Kind::Sav => None,
     };
-    let Some(cloud_meta) = fetch_cloud_meta(&client, rep, unit, &unit_path, kind, core)? else {
+    let Some(cloud_meta) = fetch_cloud_meta(client, rep, unit, &unit_path, &kind, core.as_deref())?
+    else {
         rep.info("云端没有该单元的 meta.json");
         return Ok(Outcome::noop("pull", "云端无此游戏存档"));
     };
-    require_layout(&client, rep)?;
+    require_layout(client, rep)?;
     // The committed meta names the data file.
     let cloud_name = cloud_meta
         .files
@@ -2609,15 +2828,23 @@ fn run_pull_file(
         .next()
         .cloned()
         .expect("a validated single-file meta lists one file");
-    let env = FileEnv::new(&ctx.root, unit, config, kind, cloud_name.clone())?;
+    let env = FileEnv::new(&ctx.root, unit, config, kind.clone(), cloud_name.clone())?;
     let cache = load_cache(&ctx.root, &env.spec, unit, &env.remote, rep)?;
 
-    let local = match kind {
+    let local = match &kind {
         Kind::Sav => unit::scan_sav(&ctx.root, unit)?.map(|scan| unit::FileScan {
             path: scan.path,
             size: scan.size,
         }),
         Kind::State => unit::scan_state_file(&ctx.root, unit)?,
+        Kind::Other(_) => {
+            let path = env
+                .spec
+                .local
+                .as_file()
+                .ok_or_else(|| LinkError::config("附加单元必须是单文件单元"))?;
+            unit::scan_file_path(path)?
+        }
     };
     let local_digest = match &local {
         Some(file) => Some(hash::sha256_file(&file.path)?),
@@ -2653,7 +2880,7 @@ fn run_pull_file(
         ctx,
         unit,
         &env,
-        &client,
+        client,
         &cloud_meta,
         local.as_ref(),
         local_digest.as_deref(),
@@ -2670,7 +2897,7 @@ fn execute_file_download(
     ctx: &Ctx,
     unit: &Unit,
     env: &FileEnv,
-    client: &DavClient,
+    client: &dyn Storage,
     cloud_meta: &Meta,
     local: Option<&unit::FileScan>,
     local_digest: Option<&str>,
@@ -2773,16 +3000,16 @@ fn execute_file_download(
 
 /// PUT a committed cloud file through a temporary name + MOVE, cleaning the
 /// temporary file up when the MOVE fails (a failed commit must not leave
-/// `*.linkslot-tmp.*` behind).
+/// `*.linksave-tmp.*` behind).
 fn put_verified_atomic(
-    client: &DavClient,
+    client: &dyn Storage,
     rep: &mut Reporter,
     unit_path: &[&str],
     name: &str,
     bytes: &[u8],
 ) -> Result<()> {
     let token = util::unique_suffix();
-    let tmp_name = format!("{name}.linkslot-tmp.{token}");
+    let tmp_name = format!("{name}.linksave-tmp.{token}");
     let tmp_rel = with_name(unit_path, tmp_name.as_str());
     let file_rel = with_name(unit_path, name);
     client.put(rep, &tmp_rel, bytes)?;
@@ -2816,7 +3043,7 @@ fn execute_file_upload(
     ctx: &Ctx,
     unit: &Unit,
     env: &FileEnv,
-    client: &DavClient,
+    client: &dyn Storage,
     local: &Path,
     hashed: &[(String, u64, String)],
     device_id: &str,
@@ -2849,7 +3076,14 @@ fn execute_file_upload(
 
     let new_version = previous.map(|meta| meta.version + 1).unwrap_or(1);
     let battery = (cloud_name.clone(), *size, digest.clone());
-    let new_meta = Meta::build_single(env.kind, unit, new_version, device_id, &battery, previous);
+    let new_meta = Meta::build_single(
+        env.kind.clone(),
+        unit,
+        new_version,
+        device_id,
+        &battery,
+        previous,
+    );
 
     rep.stage(Stage::Upload);
     if full {
@@ -2911,9 +3145,9 @@ fn execute_file_upload(
     Ok(Outcome::ok(action, Some(new_version), "推送成功").with_conflict(conflict_path))
 }
 
-/// Directories on the card that linkSlot maintains, exposed for diagnostics.
+/// Directories on the card that LinkSave maintains, exposed for diagnostics.
 pub fn managed_dirs(root: &Path) -> Vec<PathBuf> {
-    vec![root.join(config::CONFIG_DIR_REL)]
+    vec![crate::paths::config_dir(root)]
 }
 
 #[cfg(test)]
@@ -3140,7 +3374,7 @@ mod tests {
     fn managed_dirs_are_under_config() {
         let dirs = managed_dirs(Path::new("/mnt/sdcard"));
         assert_eq!(dirs.len(), 1);
-        assert!(dirs[0].ends_with("linkSlot/Config"));
+        assert!(dirs[0].ends_with("linksave/Config"));
     }
 
     #[test]
@@ -3229,7 +3463,7 @@ mod tests {
         unit().with_rom_sha256(&"a".repeat(64)).unwrap()
     }
 
-    fn cloud_for(kind: Kind, version: u64, content: &[u8]) -> Meta {
+    fn cloud_for(kind: &Kind, version: u64, content: &[u8]) -> Meta {
         match kind {
             Kind::State => {
                 let hashed = vec![(
@@ -3247,6 +3481,7 @@ mod tests {
                 );
                 Meta::build_sav(&matrix_unit(), version, "other-dev", &battery, None)
             }
+            Kind::Other(_) => unreachable!("matrix tests only cover state/sav"),
         }
     }
 
@@ -3254,10 +3489,11 @@ mod tests {
         Cache::from_meta(meta, &matrix_unit(), virtual_remote())
     }
 
-    fn aggregate_for(kind: Kind, content: &[u8]) -> String {
+    fn aggregate_for(kind: &Kind, content: &[u8]) -> String {
         let name = match kind {
             Kind::State => "resume.state",
             Kind::Sav => "battery.sav",
+            Kind::Other(_) => unreachable!("matrix tests only cover state/sav"),
         };
         hash::aggregate_hash([(name, digest(content).as_str())])
     }
@@ -3265,8 +3501,8 @@ mod tests {
     /// Row 1: nothing anywhere is a noop, with or without a cache.
     #[test]
     fn matrix_no_local_no_cloud_is_noop() {
-        for kind in Kind::ALL {
-            let empty = aggregate_for(kind, b"");
+        for kind in Kind::all() {
+            let empty = aggregate_for(&kind, b"");
             assert_eq!(
                 decide_unit(false, &empty, None, None),
                 Decision::Noop {
@@ -3275,7 +3511,7 @@ mod tests {
                 },
                 "{kind}"
             );
-            let stale = cache_for(&cloud_for(kind, 3, b"stale"));
+            let stale = cache_for(&cloud_for(&kind, 3, b"stale"));
             assert!(matches!(
                 decide_unit(false, &empty, None, Some(&stale)),
                 Decision::Noop { .. }
@@ -3286,8 +3522,8 @@ mod tests {
     /// Row 2: local content and no cloud copy is a first push.
     #[test]
     fn matrix_local_without_cloud_is_push() {
-        for kind in Kind::ALL {
-            let local = aggregate_for(kind, b"local");
+        for kind in Kind::all() {
+            let local = aggregate_for(&kind, b"local");
             assert_eq!(
                 decide_unit(true, &local, None, None),
                 Decision::Push,
@@ -3299,9 +3535,9 @@ mod tests {
     /// Row 3: cloud copy, no local content, no cache -> pull (new device).
     #[test]
     fn matrix_cloud_without_local_or_cache_is_pull() {
-        for kind in Kind::ALL {
-            let cloud = cloud_for(kind, 2, b"cloud");
-            let empty = aggregate_for(kind, b"");
+        for kind in Kind::all() {
+            let cloud = cloud_for(&kind, 2, b"cloud");
+            let empty = aggregate_for(&kind, b"");
             assert_eq!(
                 decide_unit(false, &empty, Some(&cloud), None),
                 Decision::Pull,
@@ -3314,10 +3550,10 @@ mod tests {
     /// deleted local save must never be restored silently.
     #[test]
     fn matrix_cloud_with_cache_but_no_local_is_conflict() {
-        for kind in Kind::ALL {
-            let cloud = cloud_for(kind, 2, b"cloud");
+        for kind in Kind::all() {
+            let cloud = cloud_for(&kind, 2, b"cloud");
             let cached = cache_for(&cloud);
-            let empty = aggregate_for(kind, b"");
+            let empty = aggregate_for(&kind, b"");
             assert!(
                 matches!(
                     decide_unit(false, &empty, Some(&cloud), Some(&cached)),
@@ -3334,9 +3570,9 @@ mod tests {
     /// Row 5: both sides have content but no cache -> conflict, no guess.
     #[test]
     fn matrix_both_sides_without_cache_is_conflict() {
-        for kind in Kind::ALL {
-            let cloud = cloud_for(kind, 2, b"cloud");
-            let local = aggregate_for(kind, b"local");
+        for kind in Kind::all() {
+            let cloud = cloud_for(&kind, 2, b"cloud");
+            let local = aggregate_for(&kind, b"local");
             assert!(
                 matches!(
                     decide_unit(true, &local, Some(&cloud), None),
@@ -3353,10 +3589,10 @@ mod tests {
     /// Row 6: content equal to the cloud (and therefore to the cache).
     #[test]
     fn matrix_identical_content_is_noop() {
-        for kind in Kind::ALL {
-            let cloud = cloud_for(kind, 2, b"same");
+        for kind in Kind::all() {
+            let cloud = cloud_for(&kind, 2, b"same");
             let cached = cache_for(&cloud);
-            let local = aggregate_for(kind, b"same");
+            let local = aggregate_for(&kind, b"same");
             assert_eq!(
                 decide_unit(true, &local, Some(&cloud), Some(&cached)),
                 Decision::Noop {
@@ -3372,12 +3608,12 @@ mod tests {
     /// the version relation.
     #[test]
     fn matrix_both_changed_is_conflict() {
-        for kind in Kind::ALL {
-            let cached_meta = cloud_for(kind, 2, b"cached");
+        for kind in Kind::all() {
+            let cached_meta = cloud_for(&kind, 2, b"cached");
             let cached = cache_for(&cached_meta);
-            let local = aggregate_for(kind, b"local-new");
+            let local = aggregate_for(&kind, b"local-new");
 
-            let forked = cloud_for(kind, 2, b"cloud-new");
+            let forked = cloud_for(&kind, 2, b"cloud-new");
             assert!(
                 matches!(
                     decide_unit(true, &local, Some(&forked), Some(&cached)),
@@ -3389,7 +3625,7 @@ mod tests {
                 "{kind}: same version must be forked"
             );
 
-            let newer = cloud_for(kind, 3, b"cloud-new");
+            let newer = cloud_for(&kind, 3, b"cloud-new");
             assert!(
                 matches!(
                     decide_unit(true, &local, Some(&newer), Some(&cached)),
@@ -3401,7 +3637,7 @@ mod tests {
                 "{kind}: a higher cloud version must be remote-newer"
             );
 
-            let older = cloud_for(kind, 1, b"cloud-new");
+            let older = cloud_for(&kind, 1, b"cloud-new");
             assert!(
                 matches!(
                     decide_unit(true, &local, Some(&older), Some(&cached)),
@@ -3418,10 +3654,10 @@ mod tests {
     /// Row 8: only the local side changed -> push.
     #[test]
     fn matrix_local_changed_cloud_unchanged_is_push() {
-        for kind in Kind::ALL {
-            let cloud = cloud_for(kind, 2, b"cloud");
+        for kind in Kind::all() {
+            let cloud = cloud_for(&kind, 2, b"cloud");
             let cached = cache_for(&cloud);
-            let local = aggregate_for(kind, b"local-new");
+            let local = aggregate_for(&kind, b"local-new");
             assert_eq!(
                 decide_unit(true, &local, Some(&cloud), Some(&cached)),
                 Decision::Push,
@@ -3433,11 +3669,11 @@ mod tests {
     /// Row 9: only the cloud side changed -> pull.
     #[test]
     fn matrix_local_unchanged_cloud_changed_is_pull() {
-        for kind in Kind::ALL {
-            let cached_meta = cloud_for(kind, 1, b"cached");
+        for kind in Kind::all() {
+            let cached_meta = cloud_for(&kind, 1, b"cached");
             let cached = cache_for(&cached_meta);
-            let cloud = cloud_for(kind, 2, b"cloud-new");
-            let local = aggregate_for(kind, b"cached");
+            let cloud = cloud_for(&kind, 2, b"cloud-new");
+            let local = aggregate_for(&kind, b"cached");
             assert_eq!(
                 decide_unit(true, &local, Some(&cloud), Some(&cached)),
                 Decision::Pull,
@@ -3451,8 +3687,8 @@ mod tests {
     /// other's direction.
     #[test]
     fn state_and_battery_aggregates_are_independent() {
-        let state = cloud_for(Kind::State, 5, b"same-bytes");
-        let sav = cloud_for(Kind::Sav, 9, b"same-bytes");
+        let state = cloud_for(&Kind::State, 5, b"same-bytes");
+        let sav = cloud_for(&Kind::Sav, 9, b"same-bytes");
         assert_ne!(state.aggregate(), sav.aggregate());
         assert_ne!(state.kind, sav.kind);
         let state_cache = cache_for(&state);
@@ -3464,7 +3700,7 @@ mod tests {
         assert!(!matches!(
             decide_unit(
                 true,
-                &aggregate_for(Kind::State, b"state-local"),
+                &aggregate_for(&Kind::State, b"state-local"),
                 Some(&state),
                 Some(&state_cache)
             ),

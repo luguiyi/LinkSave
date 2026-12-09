@@ -258,7 +258,7 @@ fn failed_commit_removes_the_temp_file_and_keeps_the_old_meta() {
     // The battery upload succeeds, but committing it (MOVE) fails.
     harness
         .dav
-        .fail_path("MOVE", "battery.sav.linkslot-tmp", 500, 1);
+        .fail_path("MOVE", "battery.sav.linksave-tmp", 500, 1);
 
     let result = harness.push_sav(PushOptions {
         force: true,
@@ -279,7 +279,7 @@ fn failed_commit_removes_the_temp_file_and_keeps_the_old_meta() {
         .dav
         .file_names_under(&harness.remote_sav_unit_dir(&unit))
         .into_iter()
-        .filter(|path| path.contains("linkslot-tmp"))
+        .filter(|path| path.contains("linksave-tmp"))
         .collect();
     assert!(
         leftovers.is_empty(),

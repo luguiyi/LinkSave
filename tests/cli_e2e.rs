@@ -72,7 +72,7 @@ fn cli_push_status_pull_roundtrip() {
     assert!(!stage_values.is_empty(), "no stage lines: {stdout}");
     for stage in &stage_values {
         assert!(
-            ["net", "connect", "upload", "download", "verify", "commit"].contains(&stage.as_str()),
+            ["connect", "upload", "download", "verify", "commit"].contains(&stage.as_str()),
             "unexpected stage {stage}"
         );
     }
@@ -144,7 +144,7 @@ fn cli_push_game_name_with_spaces_and_chinese() {
     // land under the ROM-hash directory.
     let put = puts
         .iter()
-        .find(|record| record.path.contains("/resume.state.linkslot-tmp."))
+        .find(|record| record.path.contains("/resume.state.linksave-tmp."))
         .expect("resume.state upload missing");
     let hash = unit.rom_sha256.clone().unwrap();
     assert!(
@@ -301,7 +301,7 @@ fn cli_config_init_reports_created_then_existing() {
     let contract = parse_contract(&String::from_utf8_lossy(&stdout));
     assert_eq!(contract_value(&contract, "LINKSLOT_ACTION"), Some("config"));
     assert_eq!(contract_value(&contract, "LINKSLOT_RESULT"), Some("ok"));
-    assert!(root.join("linkSlot/Config/config.toml").exists());
+    assert!(root.join("linksave/Config/config.toml").exists());
 
     let mut stdout: Vec<u8> = Vec::new();
     let mut stderr: Vec<u8> = Vec::new();
@@ -312,20 +312,6 @@ fn cli_config_init_reports_created_then_existing() {
     assert_eq!(
         contract_value(&contract, "LINKSLOT_DETAIL"),
         Some("配置已存在")
-    );
-}
-
-#[test]
-fn cli_net_status_uses_tcp_probe() {
-    let harness = Harness::new("cli-net");
-    let (code, stdout, _stderr) = harness.cli(&["net", "status"]);
-    assert_eq!(code, 0);
-    let contract = parse_contract(&stdout);
-    assert_eq!(contract_value(&contract, "LINKSLOT_ACTION"), Some("net"));
-    assert_eq!(contract_value(&contract, "LINKSLOT_RESULT"), Some("ok"));
-    assert_eq!(
-        contract_value(&contract, "LINKSLOT_DETAIL"),
-        Some("网络已连接")
     );
 }
 
@@ -395,7 +381,7 @@ fn cli_push_full_reuploads_unchanged_files() {
     assert_eq!(puts.len(), 3, "unexpected uploads: {puts:?}");
     assert!(
         puts.iter()
-            .any(|path| path.contains(&format!("/{stamp_state}.linkslot-tmp."))),
+            .any(|path| path.contains(&format!("/{stamp_state}.linksave-tmp."))),
         "unchanged file missing from --full upload: {puts:?}"
     );
 }

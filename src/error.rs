@@ -37,7 +37,7 @@ pub enum ErrorKind {
     Forked,
     /// Push refused because the cloud version went backwards.
     RemoteRollback,
-    /// Another linkSlot instance holds the sync lock.
+    /// Another LinkSave instance holds the sync lock.
     Busy,
     /// The cloud moved on while the user was choosing a direction
     /// (`--expect` mismatch). Not an error in the data: the caller must show
@@ -135,6 +135,8 @@ impl ErrorKind {
 pub struct LinkError {
     kind: ErrorKind,
     message: String,
+    /// Append the category's actionable hint to [`LinkError::detail`].
+    hint: bool,
 }
 
 impl LinkError {
@@ -142,7 +144,15 @@ impl LinkError {
         LinkError {
             kind,
             message: message.into(),
+            hint: true,
         }
+    }
+
+    /// Suppress the generic category hint (used by errors that already name
+    /// the exact file, such as a profile JSON).
+    pub fn without_hint(mut self) -> Self {
+        self.hint = false;
+        self
     }
 
     pub fn kind(&self) -> ErrorKind {
@@ -154,6 +164,9 @@ impl LinkError {
     }
 
     pub fn detail(&self) -> String {
+        if !self.hint {
+            return self.message.clone();
+        }
         let hint = self.kind.hint();
         if hint.is_empty() || self.message.contains(hint) {
             self.message.clone()

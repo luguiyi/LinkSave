@@ -15,12 +15,11 @@ use crate::config::Config;
 use crate::error::{ErrorKind, LinkError, Result};
 use crate::hash;
 use crate::meta::Meta;
-use crate::net;
 use crate::output::{Outcome, Reporter};
+use crate::storage::{DavEntry, MoveOutcome, Storage};
 use crate::store::UnitLock;
 use crate::sync::{self, Ctx};
 use crate::unit::{self, Kind, Layout};
-use crate::webdav::{DavClient, DavEntry, MoveOutcome};
 
 /// One unit whose battery file is renamed.
 struct Rename {
@@ -46,11 +45,11 @@ pub fn migrate(ctx: &Ctx, config: &Config, dry_run: bool, rep: &mut Reporter) ->
 }
 
 fn run(ctx: &Ctx, config: &Config, dry_run: bool, rep: &mut Reporter) -> Result<Outcome> {
-    net::ensure_connected(&ctx.root, config, ctx.net_mode, false, None, rep)?;
     let _lock = UnitLock::acquire(&ctx.root)?;
-    let client = DavClient::new(config, rep)?;
+    let storage = crate::storage::open_webdav(config, rep)?;
+    let client = storage.as_ref();
 
-    let Some(layout) = load_layout(&client, rep)? else {
+    let Some(layout) = load_layout(client, rep)? else {
         return Err(LinkError::new(
             ErrorKind::Verify,
             "云端没有 layout.json，无法判断布局版本；请先确认这是 linkSlot 云端",
@@ -78,10 +77,10 @@ fn run(ctx: &Ctx, config: &Config, dry_run: bool, rep: &mut Reporter) -> Result<
     let mut renamed = Vec::new();
     let mut skipped = Vec::new();
 
-    for platform in list_dirs(&client, rep, &[])? {
-        for sha in list_dirs(&client, rep, &[platform.as_str()])? {
+    for platform in list_dirs(client, rep, &[])? {
+        for sha in list_dirs(client, rep, &[platform.as_str()])? {
             let unit_segments = [platform.as_str(), sha.as_str()];
-            if !find_entry(&client, rep, &unit_segments, "sav", true)? {
+            if !find_entry(client, rep, &unit_segments, "sav", true)? {
                 continue;
             }
             let sav_segments = [platform.as_str(), sha.as_str(), "sav"];
@@ -123,7 +122,7 @@ fn run(ctx: &Ctx, config: &Config, dry_run: bool, rep: &mut Reporter) -> Result<
                 });
                 continue;
             }
-            if find_entry(&client, rep, &sav_segments, &to, false)? {
+            if find_entry(client, rep, &sav_segments, &to, false)? {
                 skipped.push(Skipped {
                     platform: platform.clone(),
                     sha: sha.clone(),
@@ -141,7 +140,7 @@ fn run(ctx: &Ctx, config: &Config, dry_run: bool, rep: &mut Reporter) -> Result<
             if dry_run {
                 continue;
             }
-            rename_unit(&client, rep, &sav_segments, &from, &to)?;
+            rename_unit(client, rep, &sav_segments, &from, &to)?;
             let mut meta = meta;
             let file = meta.files.remove(&from).expect("checked above");
             meta.files.insert(to.clone(), file);
@@ -151,7 +150,7 @@ fn run(ctx: &Ctx, config: &Config, dry_run: bool, rep: &mut Reporter) -> Result<
                     .map(|(name, file)| (name.as_str(), file.sha256.as_str())),
             );
             sync::put_atomic(
-                &client,
+                client,
                 rep,
                 &with_name(&sav_segments, "meta.json"),
                 &meta.to_bytes()?,
@@ -221,7 +220,7 @@ fn run(ctx: &Ctx, config: &Config, dry_run: bool, rep: &mut Reporter) -> Result<
         app: layout.app.clone(),
         units: layout.units.clone(),
     };
-    sync::put_atomic(&client, rep, &["layout.json"], &new_layout.to_bytes()?)?;
+    sync::put_atomic(client, rep, &["layout.json"], &new_layout.to_bytes()?)?;
     Ok(Outcome::ok(
         "migrate",
         None,
@@ -230,7 +229,7 @@ fn run(ctx: &Ctx, config: &Config, dry_run: bool, rep: &mut Reporter) -> Result<
     .with_data(data))
 }
 
-fn load_layout(client: &DavClient, rep: &mut Reporter) -> Result<Option<Layout>> {
+fn load_layout(client: &dyn Storage, rep: &mut Reporter) -> Result<Option<Layout>> {
     let Some(bytes) = client.get(rep, &["layout.json"])? else {
         return Ok(None);
     };
@@ -240,7 +239,7 @@ fn load_layout(client: &DavClient, rep: &mut Reporter) -> Result<Option<Layout>>
 }
 
 fn rename_unit(
-    client: &DavClient,
+    client: &dyn Storage,
     rep: &mut Reporter,
     sav_segments: &[&str],
     from: &str,
@@ -281,14 +280,14 @@ fn with_name<'a>(segments: &[&'a str], name: &'a str) -> Vec<&'a str> {
 }
 
 fn list_entries(
-    client: &DavClient,
+    client: &dyn Storage,
     rep: &mut Reporter,
     segments: &[&str],
 ) -> Result<Vec<DavEntry>> {
     Ok(client.list(rep, segments)?.unwrap_or_default())
 }
 
-fn list_dirs(client: &DavClient, rep: &mut Reporter, segments: &[&str]) -> Result<Vec<String>> {
+fn list_dirs(client: &dyn Storage, rep: &mut Reporter, segments: &[&str]) -> Result<Vec<String>> {
     Ok(list_entries(client, rep, segments)?
         .into_iter()
         .filter(|entry| entry.is_dir)
@@ -297,7 +296,7 @@ fn list_dirs(client: &DavClient, rep: &mut Reporter, segments: &[&str]) -> Resul
 }
 
 fn find_entry(
-    client: &DavClient,
+    client: &dyn Storage,
     rep: &mut Reporter,
     segments: &[&str],
     name: &str,

@@ -48,7 +48,8 @@ use serde_json::{json, Value};
 use crate::config::Config;
 use crate::error::{ErrorKind, LinkError, Result};
 use crate::output::Reporter;
-use crate::webdav::{base64_encode, DavClient, DavEntry, DavTarget, Endpoint, MoveOutcome};
+use crate::storage::{DavEntry, MoveOutcome, Storage};
+use crate::webdav::{base64_encode, DavTarget, Endpoint};
 
 /// Default body limit for `get` / `put` when the request gives none.
 pub const DEFAULT_MAX_BODY: usize = 4 * 1024 * 1024;
@@ -62,7 +63,7 @@ const MAX_SEGMENT_BYTES: usize = 200;
 /// Returns the process exit code: `0` for a processed batch, `3` when the
 /// input is unusable.
 pub fn run_batch(input: &mut dyn BufRead, config: &Config, rep: &mut Reporter) -> i32 {
-    let mut clients: HashMap<String, DavClient> = HashMap::new();
+    let mut clients: HashMap<String, Box<dyn Storage>> = HashMap::new();
     for line in input.lines() {
         let line = match line {
             Ok(line) => line,
@@ -107,8 +108,9 @@ pub fn run_batch(input: &mut dyn BufRead, config: &Config, rep: &mut Reporter) -
             "stat" => op_stat(&request, config, &mut clients, rep),
             "move" => op_move(&request, config, &mut clients, rep),
             "delete" => op_delete(&request, config, &mut clients, rep),
+            "caps" => op_caps(&request, config, &mut clients, rep),
             other => Err(LinkError::config(format!(
-                "未知操作 {other:?}（支持 get/put/mkdir/list/stat/move/delete）"
+                "未知操作 {other:?}（支持 get/put/mkdir/list/stat/move/delete/caps）"
             ))),
         };
         let value = match result {
@@ -132,7 +134,7 @@ fn write_result(rep: &mut Reporter, value: Value) {
 fn op_get(
     request: &Value,
     config: &Config,
-    clients: &mut HashMap<String, DavClient>,
+    clients: &mut HashMap<String, Box<dyn Storage>>,
     rep: &mut Reporter,
 ) -> Result<Value> {
     let segments = request_path(request)?;
@@ -160,7 +162,7 @@ fn op_get(
 fn op_put(
     request: &Value,
     config: &Config,
-    clients: &mut HashMap<String, DavClient>,
+    clients: &mut HashMap<String, Box<dyn Storage>>,
     rep: &mut Reporter,
 ) -> Result<Value> {
     let segments = request_path(request)?;
@@ -184,7 +186,7 @@ fn op_put(
 fn op_mkdir(
     request: &Value,
     config: &Config,
-    clients: &mut HashMap<String, DavClient>,
+    clients: &mut HashMap<String, Box<dyn Storage>>,
     rep: &mut Reporter,
 ) -> Result<Value> {
     let segments = request_path(request)?;
@@ -197,7 +199,7 @@ fn op_mkdir(
 fn op_list(
     request: &Value,
     config: &Config,
-    clients: &mut HashMap<String, DavClient>,
+    clients: &mut HashMap<String, Box<dyn Storage>>,
     rep: &mut Reporter,
 ) -> Result<Value> {
     let segments = request_path(request)?;
@@ -216,7 +218,7 @@ fn op_list(
 fn op_stat(
     request: &Value,
     config: &Config,
-    clients: &mut HashMap<String, DavClient>,
+    clients: &mut HashMap<String, Box<dyn Storage>>,
     rep: &mut Reporter,
 ) -> Result<Value> {
     let segments = request_path(request)?;
@@ -231,7 +233,7 @@ fn op_stat(
 fn op_move(
     request: &Value,
     config: &Config,
-    clients: &mut HashMap<String, DavClient>,
+    clients: &mut HashMap<String, Box<dyn Storage>>,
     rep: &mut Reporter,
 ) -> Result<Value> {
     let from = request_path_field(request, "from")?;
@@ -249,7 +251,7 @@ fn op_move(
 fn op_delete(
     request: &Value,
     config: &Config,
-    clients: &mut HashMap<String, DavClient>,
+    clients: &mut HashMap<String, Box<dyn Storage>>,
     rep: &mut Reporter,
 ) -> Result<Value> {
     let segments = request_path(request)?;
@@ -257,6 +259,31 @@ fn op_delete(
     let client = client_for(config, storage.as_deref(), clients, rep)?;
     let deleted = client.delete(rep, &refs(&segments))?;
     Ok(json!({"op": "delete", "ok": true, "deleted": deleted}))
+}
+
+/// Capability negotiation (additive `op`; v1 clients ignore unknown results).
+fn op_caps(
+    request: &Value,
+    config: &Config,
+    clients: &mut HashMap<String, Box<dyn Storage>>,
+    rep: &mut Reporter,
+) -> Result<Value> {
+    let storage = request_storage(request);
+    let client = client_for(config, storage.as_deref(), clients, rep)?;
+    let caps = client.capabilities();
+    Ok(json!({
+        "op": "caps",
+        "ok": true,
+        "caps": {
+            "get": caps.get,
+            "put": caps.put,
+            "mkdir": caps.mkdir,
+            "list": caps.list,
+            "stat": caps.stat,
+            "delete": caps.delete,
+            "rename": caps.rename,
+        },
+    }))
 }
 
 fn entry_json(entry: &DavEntry) -> Value {
@@ -338,23 +365,30 @@ fn refs(segments: &[String]) -> Vec<&str> {
 fn client_for<'a>(
     config: &Config,
     storage: Option<&str>,
-    clients: &'a mut HashMap<String, DavClient>,
+    clients: &'a mut HashMap<String, Box<dyn Storage>>,
     rep: &mut Reporter,
-) -> Result<&'a DavClient> {
+) -> Result<&'a dyn Storage> {
     let key = storage.unwrap_or("").to_string();
     if !clients.contains_key(&key) {
         let client = build_client(config, storage, rep)?;
         clients.insert(key.clone(), client);
     }
-    Ok(clients.get(&key).expect("client was just inserted"))
+    Ok(clients
+        .get(&key)
+        .expect("client was just inserted")
+        .as_ref())
 }
 
-fn build_client(config: &Config, storage: Option<&str>, rep: &mut Reporter) -> Result<DavClient> {
+fn build_client(
+    config: &Config,
+    storage: Option<&str>,
+    rep: &mut Reporter,
+) -> Result<Box<dyn Storage>> {
     let Some(id) = storage.map(str::trim).filter(|id| !id.is_empty()) else {
-        return DavClient::new(config, rep);
+        return crate::storage::open_webdav(config, rep);
     };
     if id == config.active_storage_id() {
-        return DavClient::new(config, rep);
+        return crate::storage::open_webdav(config, rep);
     }
     let entry = config
         .all_storages()
@@ -379,7 +413,7 @@ fn build_client(config: &Config, storage: Option<&str>, rep: &mut Reporter) -> R
         timeout_secs: config.sync_cfg().timeout_secs,
         label: "remote",
     };
-    DavClient::from_target(&target, rep)
+    crate::storage::open_webdav_target(&target, rep)
 }
 
 /// Standard-alphabet base64 with padding (the inverse of

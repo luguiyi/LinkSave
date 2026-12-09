@@ -1,4 +1,4 @@
-//! Local sync cache: `<root>/linkSlot/Config/cache/<sha256(unit key)>.json`.
+//! Local sync cache: `<data-dir>/Config/cache/<sha256(unit key)>.json`.
 //!
 //! The key follows [`UnitSpec::key`] and therefore carries every identity
 //! dimension — `kind`, `platform`, the core scope (or `-` for the core-free
@@ -26,11 +26,10 @@ use serde::{Deserialize, Serialize};
 use crate::error::{fs_error, LinkError, Result};
 use crate::hash;
 use crate::meta::{Meta, MetaFile, MetaUnit};
+use crate::paths;
 use crate::store;
 use crate::unit::{Kind, Unit, UnitSpec};
 use crate::util;
-
-pub const CACHE_DIR_REL: &str = "linkSlot/Config/cache";
 
 /// Which cloud target a cache entry belongs to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,7 +55,7 @@ pub struct Cache {
 impl Cache {
     pub fn from_meta(meta: &Meta, unit: &Unit, remote: RemoteRef) -> Cache {
         Cache {
-            kind: meta.kind,
+            kind: meta.kind.clone(),
             core: meta.core.clone(),
             unit: MetaUnit::from_unit(unit),
             version: meta.version,
@@ -86,7 +85,7 @@ pub struct CacheLoad {
 }
 
 pub fn cache_dir(root: &Path) -> PathBuf {
-    root.join(CACHE_DIR_REL)
+    paths::cache_dir(root)
 }
 
 /// `<sha256(unit key)>.json` keeps Chinese names, case and FAT illegal

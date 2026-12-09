@@ -9,7 +9,11 @@
 
 - 通过 **argv 数组**启动 `linksave`，一次调用做一件事；不要把参数拼成 shell 字符串（游戏名可能含中文/空格）。
 - 设备上 FAT32 卡没有执行位，经 `/bin/sh System/linkSlot/shell/linkslot.sh` 启动；桌面直接执行。
-- 存档根目录：`--root <DIR>`，否则 `SLOT_ROOT`，否则 `/mnt/sdcard`。
+- 存档根目录：`--root <DIR>`，否则 `LINKSAVE_ROOT`，否则 `SLOT_ROOT`，否则 `/mnt/sdcard`。
+- 私有数据目录：`--data-dir <DIR>`，默认 `<root>/linksave`（配置/缓存/锁/设备号/日志）；公共存档目录由 profile 决定（`generic` 为 `states/`/`saves/`/`roms/`，`linkslot` 为 `States/`/`Saves/`/`Games/`）。
+- 日志：`--log-file <FILE>`（默认 `<data-dir>/Logs/linksave.log`，`none` 关闭）、`--log-level error|warn|info|debug`；也可用 `LINKSAVE_LOG_FILE` / `LINKSAVE_LOG_LEVEL`。
+- 设备侧联网与身份：联网由前端/主机负责；`--user-agent <STR>`（默认 `linksave/<版本>`）可用 `LINKSAVE_USER_AGENT` 覆盖。
+- 前端档案：`--profile generic|linkslot|<JSON 文件>`（也可用 `LINKSAVE_PROFILE`）；缺省 `generic`，linkSlot 卡显式传 `linkslot`。`profile show --json` 看当前生效档案，`profile validate <文件>` 只校验不安装。
 - stdout 只放机器输出；人类可读文本走 stderr。
 - 不想自己解析行协议就始终加 `--json`，按 NDJSON 解析。
 
@@ -23,8 +27,8 @@ linksave version --json
 
 ```json
 {"schema":"linksave/v1","protocol":1,"event":"result","action":"version","ok":true,
- "result":"ok","error":"none","version":"0.0.2",
- "features":["sync","status","resolve","state","sav","conflict-resolve","remote-batch","custom-models","custom-layout"]}
+ "result":"ok","error":"none","version":"0.0.3",
+ "features":["sync","status","resolve","state","sav","conflict-resolve","remote-batch","custom-models","custom-layout","data-dir","log-control","user-agent","profile","storage-trait","config-owned","rom-sha256","hash-cache"]}
 ```
 
 - 用 `features` 判断能力，**不要比较版本号**。
@@ -41,7 +45,7 @@ linksave version --json
 linksave config init --root /mnt/sdcard
 ```
 
-然后编辑 `<root>/linkSlot/Config/config.toml`，或逐项写入：
+然后编辑 `<data-dir>/Config/config.toml`（默认 `<root>/linksave/Config/config.toml`），或逐项写入：
 
 ```bash
 printf '%s' "$WEBDAV_PASSWORD" | linksave config set \
@@ -120,13 +124,11 @@ linksave sync --platform GBA --emulator mgba --game "合金弹头" --json
 
 | 参数 | 用途 |
 |---|---|
-| `--only state\|sav` | 只处理一个单元 |
+| `--only <unit>` | 只处理一个单元（state/sav 或附加 unit） |
 | `--resolve upload\|download` | 冲突时覆盖云端 / 覆盖本地 |
 | `--resolve state=upload,sav=download` | 按单元指定方向 |
 | `--expect state=12,sav=7` | 提交前校验云端版本，变化则 `changed-since` 中止 |
 | `--full` | 忽略差量，整单元重传/重下 |
-| `--net-up` | 网络不可用时按需联网 |
-| `--timeout <秒>` | 联网等待上限（不是 HTTP 超时） |
 
 单方向命令：`push`（本地→云端）、`pull`（云端→本地）；`--force` 强制覆盖并先备份被覆盖方。
 
@@ -182,7 +184,7 @@ linksave sync --platform GBA --emulator mgba --game "合金弹头" \
 | `remote-rollback` | 云端版本回退：不要自动覆盖，提示人工确认 |
 | `changed-since` | `--expect` 已过时：重新 `status` 后再让用户选 |
 | `busy` | 另一个 LinkSave 正在同步：稍后重试，不要并行跑 |
-| `net` / `timeout` | 检查网络；设备上可 `net up` 或给同步加 `--net-up` |
+| `net` / `timeout` | 检查前端/主机的联网状态；LinkSave 不再管理 Wi-Fi |
 | `auth` / `cert` / `clock` | 检查账号/证书/设备时间 |
 | `server` | 服务端 4xx/5xx；可重试，持续失败查 WebDAV |
 | `fs` / `verify` | 本地存储或校验失败；`verify` 建议重新 `pull` |
