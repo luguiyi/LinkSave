@@ -11,9 +11,13 @@
    * ========================================================================= */
 
   const API = Object.freeze({
+    backends: '/v1/web/backends',
     overview: '/v1/web/overview',
     games: '/v1/web/games',
     game: '/v1/web/game',
+    sav: '/v1/web/sav',
+    state: '/v1/web/state',
+    trash: '/v1/web/trash',
     unit: '/v1/web/unit',
     download: '/v1/web/download',
     preview: '/v1/web/preview',
@@ -35,6 +39,11 @@
       title: '文件',
       subtitle: '只读浏览云端目录，下载存档文件。',
       nav: 'files'
+    },
+    trash: {
+      title: '回收站',
+      subtitle: '网页删除的存档会暂时放在这里；回收站不参与 LinkSave 同步。',
+      nav: 'trash'
     },
     about: {
       title: '关于',
@@ -88,6 +97,11 @@
   const API_REFERENCE = Object.freeze([
     {
       method: 'GET',
+      path: '/v1/web/backends',
+      desc: '列出管理员配置的本地/WebDAV 后端。'
+    },
+    {
+      method: 'GET',
       path: '/v1/web/overview',
       desc: '读取服务信息、统计、平台分布、最近更新和运行提示。'
     },
@@ -112,9 +126,29 @@
       desc: '以内联图片返回存档缩略图；只接受 png/jpeg/webp/gif。'
     },
     {
+      method: 'POST',
+      path: '/v1/web/sav?platform=…&sha=…',
+      desc: '上传/替换电池存档；请求体为 .sav 原始字节。'
+    },
+    {
+      method: 'POST',
+      path: '/v1/web/state?platform=…&sha=…&scope=…&template=…',
+      desc: '上传/替换即时存档；单文件用 .state，环状用 zip。'
+    },
+    {
+      method: 'GET',
+      path: '/v1/web/trash',
+      desc: '列出当前后端的回收站条目。'
+    },
+    {
+      method: 'DELETE',
+      path: '/v1/web/trash?name=…',
+      desc: '永久删除回收站条目；请求头必须包含 X-LinkSave-Web: 1。'
+    },
+    {
       method: 'DELETE',
       path: '/v1/web/unit?platform=…&sha=…&unit=…&scope=…',
-      desc: '删除指定存档单元，其它单元保留；请求头必须包含 X-LinkSave-Web: 1。'
+      desc: '将指定存档单元移入回收站；请求头必须包含 X-LinkSave-Web: 1。'
     },
     {
       method: 'DELETE',
@@ -130,6 +164,12 @@
 
   const state = {
     booted: false,
+    backends: [],
+    backend: '',
+    trash: {
+      entries: [],
+      loaded: false
+    },
     route: {
       name: 'overview',
       filePath: '',
@@ -424,11 +464,11 @@
   }
 
   function downloadHref(path) {
-    return `${API.download}?${new URLSearchParams({ path }).toString()}`;
+    return `${API.download}?${new URLSearchParams(backendQuery({ path })).toString()}`;
   }
 
   function previewHref(path) {
-    return `${API.preview}?${new URLSearchParams({ path }).toString()}`;
+    return `${API.preview}?${new URLSearchParams(backendQuery({ path })).toString()}`;
   }
 
   function formatMetaValue(value) {
@@ -666,17 +706,24 @@
     const settings = options || {};
     const method = settings.method || 'GET';
     const headers = { Accept: 'application/json' };
-    if (method === 'DELETE') {
+    if (method !== 'GET' && method !== 'HEAD') {
       headers[WEB_GUARD_HEADER] = '1';
+    }
+    if (settings.headers) {
+      Object.assign(headers, settings.headers);
+    }
+    const fetchOptions = {
+      method,
+      credentials: 'same-origin',
+      cache: 'no-store',
+      headers
+    };
+    if (settings.body !== undefined) {
+      fetchOptions.body = settings.body;
     }
     let response;
     try {
-      response = await fetch(buildURL(path, settings.query), {
-        method,
-        credentials: 'same-origin',
-        cache: 'no-store',
-        headers
-      });
+      response = await fetch(buildURL(path, settings.query), fetchOptions);
     } catch (error) {
       if (error && error.name === 'AbortError') {
         throw error;
@@ -747,12 +794,27 @@
     return payload;
   }
 
+  function backendQuery(query) {
+    const result = query || {};
+    if (state.backend) {
+      result.backend = state.backend;
+    }
+    return result;
+  }
+
   const api = Object.freeze({
+    async getBackends() {
+      const payload = await requestJSON(API.backends);
+      if (!Array.isArray(payload.backends)) {
+        throw apiError('后端列表格式不正确。', { code: 'invalid_response' });
+      }
+      return payload;
+    },
     async getOverview() {
-      return requestJSON(API.overview);
+      return requestJSON(API.overview, { query: backendQuery() });
     },
     async getGames() {
-      const payload = await requestJSON(API.games);
+      const payload = await requestJSON(API.games, { query: backendQuery() });
       if (!Array.isArray(payload.games)) {
         throw apiError('游戏列表格式不正确。', { code: 'invalid_response' });
       }
@@ -760,7 +822,7 @@
     },
     async getGame(platform, sha) {
       const payload = await requestJSON(API.game, {
-        query: { platform, sha }
+        query: backendQuery({ platform, sha })
       });
       if (!payload.game || typeof payload.game !== 'object') {
         throw apiError('游戏详情格式不正确。', { code: 'invalid_response' });
@@ -770,17 +832,53 @@
     async deleteGame(platform, sha) {
       return requestJSON(API.game, {
         method: 'DELETE',
-        query: { platform, sha }
+        query: backendQuery({ platform, sha })
       });
     },
     async deleteUnit(platform, sha, unit, scope) {
-      const query = { platform, sha, unit };
+      const query = backendQuery({ platform, sha, unit });
       if (typeof scope === 'string' && scope !== '') {
         query.scope = scope;
       }
       return requestJSON(API.unit, {
         method: 'DELETE',
         query
+      });
+    },
+    async uploadSav(platform, sha, file) {
+      return requestJSON(API.sav, {
+        method: 'POST',
+        query: backendQuery({ platform, sha }),
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: file
+      });
+    },
+    async uploadState(platform, sha, scope, template, file) {
+      const query = backendQuery({ platform, sha });
+      if (typeof scope === 'string' && scope !== '') {
+        query.scope = scope;
+      }
+      if (typeof template === 'string' && template !== '') {
+        query.template = template;
+      }
+      return requestJSON(API.state, {
+        method: 'POST',
+        query,
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: file
+      });
+    },
+    async getTrash() {
+      const payload = await requestJSON(API.trash, { query: backendQuery() });
+      if (!Array.isArray(payload.entries)) {
+        throw apiError('回收站列表格式不正确。', { code: 'invalid_response' });
+      }
+      return payload;
+    },
+    async purgeTrash(name) {
+      return requestJSON(API.trash, {
+        method: 'DELETE',
+        query: backendQuery({ name })
       });
     },
     async listObjects(path) {
@@ -797,6 +895,103 @@
   /* =========================================================================
    * 页头、提示、连接状态
    * ========================================================================= */
+
+  function currentBackend() {
+    return asArray(state.backends).find((backend) => backend.id === state.backend) || null;
+  }
+
+  function backendReadOnly() {
+    const backend = currentBackend();
+    return Boolean(backend && backend.read_only);
+  }
+
+  function backendStorageGet() {
+    try {
+      return window.localStorage.getItem('linksave.backend') || '';
+    } catch (error) {
+      return '';
+    }
+  }
+
+  function backendStorageSet(value) {
+    try {
+      window.localStorage.setItem('linksave.backend', value);
+    } catch (error) {
+      // Ignore private-mode storage failures.
+    }
+  }
+
+  async function loadBackends() {
+    try {
+      const payload = await api.getBackends();
+      state.backends = payload.backends;
+      const saved = backendStorageGet();
+      const ids = state.backends.map((backend) => backend.id);
+      if (saved && ids.includes(saved)) {
+        state.backend = saved;
+      } else if (payload.default && ids.includes(payload.default)) {
+        state.backend = payload.default;
+      } else if (ids.length) {
+        state.backend = ids[0];
+      }
+    } catch (error) {
+      state.backends = [];
+      state.backend = '';
+    }
+    renderBackendPicker();
+    syncBackendVisibility();
+  }
+
+  function renderBackendPicker() {
+    if (!dom.backendPicker || !dom.backendSelect) {
+      return;
+    }
+    const select = dom.backendSelect;
+    if (state.backends.length <= 1) {
+      dom.backendPicker.hidden = true;
+      select.replaceChildren();
+      return;
+    }
+    const options = state.backends.map((backend) => h('option', {
+      value: backend.id,
+      text: backend.name || backend.id
+    }));
+    select.replaceChildren(...options);
+    select.value = state.backend;
+    dom.backendPicker.hidden = false;
+  }
+
+  function syncBackendVisibility() {
+    const hasLocal = asArray(state.backends).some((backend) => backend.kind === 'local');
+    asArray(dom.navLinks).forEach((link) => {
+      if (link.getAttribute('data-nav') === 'files') {
+        link.hidden = !hasLocal;
+      }
+    });
+  }
+
+  function handleBackendChange(event) {
+    const target = event.target;
+    if (!(target instanceof HTMLSelectElement) || target.id !== 'backend-select') {
+      return;
+    }
+    const next = target.value;
+    if (!next || next === state.backend) {
+      return;
+    }
+    state.backend = next;
+    backendStorageSet(next);
+    if (state.confirm.open) {
+      closeConfirm({ restoreFocus: false });
+    }
+    if (state.detail.open) {
+      closeDetail({ restoreFocus: false });
+    }
+    if (state.route.name === 'files') {
+      router.goFiles('');
+    }
+    router.show({ scroll: false });
+  }
 
   function setConnection(status) {
     if (!CONNECTION_META[status] || state.connection === status) {
@@ -1433,15 +1628,17 @@
             'aria-label': `查看「${displayName}」的详情`,
             text: '详情'
           }),
-          h('button', {
-            class: 'btn btn-danger btn-sm',
-            type: 'button',
-            'data-action': 'open-delete',
-            'data-platform': platform,
-            'data-sha': sha,
-            'aria-label': `删除「${displayName}」的云端存档`,
-            text: '删除'
-          })
+          backendReadOnly()
+            ? null
+            : h('button', {
+              class: 'btn btn-danger btn-sm',
+              type: 'button',
+              'data-action': 'open-delete',
+              'data-platform': platform,
+              'data-sha': sha,
+              'aria-label': `删除「${displayName}」的云端存档`,
+              text: '删除'
+            })
         )
       )
     );
@@ -1826,6 +2023,63 @@
     );
   }
 
+  function renderTrashPage() {
+    const entries = asArray(state.trash.entries);
+    const readOnly = backendReadOnly();
+    const head = pageHead('回收站', ROUTE_META.trash.subtitle);
+    if (!entries.length) {
+      return fragment(
+        head,
+        h('section', { class: 'card section-card' },
+          h('p', { class: 'detail-empty', text: '回收站是空的。' })
+        )
+      );
+    }
+    const rows = entries.map((entry) => {
+      const original = typeof entry.original === 'string' && entry.original !== ''
+        ? entry.original
+        : '未知路径';
+      const deletedAt = entry.deleted_at || entry.modified || '';
+      return h('div', { class: 'trash-item' },
+        h('div', { class: 'trash-item-main' },
+          h('code', { class: 'trash-path', text: original }),
+          h('p', {
+            class: 'trash-meta',
+            text: deletedAt ? `删除于 ${formatDateTime(deletedAt)}` : '删除时间未知'
+          })
+        ),
+        readOnly
+          ? h('span', { class: 'badge badge-neutral', text: '只读' })
+          : h('button', {
+            class: 'btn btn-danger btn-sm',
+            type: 'button',
+            'data-action': 'purge-trash',
+            'data-name': entry.id,
+            text: '永久删除'
+          })
+      );
+    });
+    return fragment(
+      head,
+      h('p', {
+        class: 'result-hint',
+        text: '回收站不参与 LinkSave 同步；清理后不可恢复。'
+      }),
+      h('section', { class: 'card section-card trash-card' },
+        h('div', { class: 'trash-list' }, rows)
+      )
+    );
+  }
+
+  function renderTrashSkeleton() {
+    return fragment(
+      pageHead('回收站', ROUTE_META.trash.subtitle),
+      h('section', { class: 'card section-card' },
+        h('p', { class: 'boot-state', role: 'status', text: '正在加载回收站…' })
+      )
+    );
+  }
+
   function renderAboutPage(overview, options) {
     const settings = options || {};
     const repoLink = h('a', {
@@ -2120,7 +2374,7 @@
       return other.path.startsWith(`${data.path}/`);
     });
     const canDelete = typeof data.unit === 'string' && data.unit !== ''
-      && typeof data.path === 'string' && data.path !== '' && !nested;
+      && typeof data.path === 'string' && data.path !== '' && !nested && !backendReadOnly();
     const scopeSuffix = data.scope ? `（${scopeText(data.scope)}）` : '';
     const deleteButton = canDelete
       ? h('button', {
@@ -2140,6 +2394,16 @@
           text: '删除此存档'
         })
         : null);
+    const uploadButton = (rawUnit === 'sav' || rawUnit === 'state') && !backendReadOnly()
+      ? h('button', {
+        class: 'btn btn-sm',
+        type: 'button',
+        'data-modal-action': rawUnit === 'sav' ? 'upload-sav' : 'upload-state',
+        'data-unit-index': String(index),
+        'aria-label': `上传并替换「${displayName || '该游戏'}」的${unitLabel(rawUnit)}`,
+        text: '上传/替换'
+      })
+      : null;
     return h('section', { class: 'unit-panel', 'aria-labelledby': titleId },
       h('div', { class: 'unit-panel-header' },
         h('h4', { class: 'unit-title', id: titleId },
@@ -2151,6 +2415,7 @@
             versionBadge(data.version),
             h('span', { class: 'badge badge-neutral', text: `作用域 ${scopeText(data.scope)}` })
           ),
+          uploadButton,
           deleteButton
         )
       ),
@@ -2391,8 +2656,8 @@
           h('span', { class: 'danger-note-icon', 'aria-hidden': 'true', text: '!' }),
           h('span', {
             text: isUnit
-              ? '只删除这个存档单元，其它单元会保留，且不可撤销。'
-              : '会删除云端该游戏的全部存档，且不可撤销。请确认这确实是你要删除的游戏。'
+              ? '只删除这个存档单元，其它单元会保留；删除后先进入回收站。'
+              : '会删除云端该游戏的全部存档；删除后先进入回收站。请确认这确实是你要删除的游戏。'
           })
         ),
         summary,
@@ -2407,7 +2672,7 @@
         )
       ),
       h('div', { class: 'modal-footer' },
-        h('p', { class: 'modal-footer-note', text: '删除后无法恢复，也不会保留回收站。' }),
+        h('p', { class: 'modal-footer-note', text: '删除后先进入回收站，可在回收站永久删除。' }),
         h('div', { class: 'modal-actions' }, cancelButton, confirmButton)
       )
     );
@@ -2469,9 +2734,175 @@
     return { overlay, panel, body, footer, subtitle, closeButton };
   }
 
+  function pickLocalFile(accept, callback) {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = accept;
+    input.hidden = true;
+    input.addEventListener('change', () => {
+      const file = input.files && input.files[0] ? input.files[0] : null;
+      input.remove();
+      if (file) {
+        callback(file);
+      }
+    }, { once: true });
+    document.body.appendChild(input);
+    input.click();
+  }
+
+  async function uploadSav(game, file) {
+    if (!game || !file || backendReadOnly()) {
+      return;
+    }
+    const units = gameUnits(game);
+    const hasSav = units.some((unit) => unit && unit.unit === 'sav');
+    const message = hasSav
+      ? `上传 ${file.name} 并替换「${displayGameName(game)}」的云端电池存档？旧版本会进入回收站。`
+      : `上传 ${file.name}，为「${displayGameName(game)}」补一个电池存档？`;
+    if (!window.confirm(message)) {
+      return;
+    }
+    try {
+      const result = await api.uploadSav(rawPlatform(game), rawSha(game), file);
+      showToast(
+        `${hasSav ? '已替换' : '已补建'}「${displayGameName(game)}」的电池存档（v${result.version}）。`,
+        'success'
+      );
+      if (state.detail.open) {
+        await loadDetailContent({ manual: false });
+      } else {
+        await router.show({ scroll: false });
+      }
+    } catch (error) {
+      const info = describeError(error);
+      showToast(`上传失败：${info.message}`, 'error');
+    }
+  }
+
+  async function uploadState(game, scope, file, template) {
+    if (!game || !file || backendReadOnly()) {
+      return;
+    }
+    const target = scope ? `（${scope}）` : '';
+    const message = template
+      ? `用 ${file.name} 为「${displayGameName(game)}」补即时存档${target}？身份将复制自所选模板。`
+      : `上传 ${file.name}，替换「${displayGameName(game)}」的云端即时存档${target}？旧版本会进入回收站。`;
+    if (!window.confirm(message)) {
+      return;
+    }
+    try {
+      const result = await api.uploadState(rawPlatform(game), rawSha(game), scope, template, file);
+      showToast(
+        `已${result.action === 'created' ? '补建' : '替换'}「${displayGameName(game)}」的即时存档（v${result.version}）。`,
+        'success'
+      );
+      if (state.detail.open) {
+        await loadDetailContent({ manual: false });
+      } else {
+        await router.show({ scroll: false });
+      }
+    } catch (error) {
+      const info = describeError(error);
+      showToast(`上传失败：${info.message}`, 'error');
+    }
+  }
+
+  function handleSavUploadAction() {
+    const game = state.detail.game;
+    if (!game || backendReadOnly()) {
+      return;
+    }
+    pickLocalFile('.sav', (file) => uploadSav(game, file));
+  }
+
+  function handleStateUploadAction(actionTarget) {
+    const game = state.detail.game;
+    if (!game || backendReadOnly()) {
+      return;
+    }
+    const index = Number(actionTarget.getAttribute('data-unit-index'));
+    const units = gameUnits(game);
+    const unit = Number.isInteger(index) && index >= 0 && index < units.length ? units[index] : null;
+    if (!unit || unit.unit !== 'state') {
+      return;
+    }
+    pickLocalFile('.state,.zip', (file) => uploadState(game, unit.scope || '', file, ''));
+  }
+
+  async function handleCreateStateAction() {
+    const game = state.detail.game;
+    if (!game || backendReadOnly()) {
+      return;
+    }
+    let games = [];
+    try {
+      const payload = await api.getGames();
+      games = asArray(payload.games);
+    } catch (error) {
+      const info = describeError(error);
+      showToast(`读取即时存档模板失败：${info.message}`, 'error');
+      return;
+    }
+    const templates = [];
+    games.forEach((item) => {
+      gameUnits(item).forEach((unit) => {
+        if (unit && unit.unit === 'state' && typeof unit.path === 'string' && unit.path !== '') {
+          templates.push({ game: item, unit });
+        }
+      });
+    });
+    if (!templates.length) {
+      showToast('没有可用的即时存档模板；请先在客户端同步一个即时存档。', 'info');
+      return;
+    }
+    const lines = templates.map((item, index) => {
+      const scope = item.unit.scope ? ` / ${item.unit.scope}` : ' / 默认';
+      return `${index + 1}. ${displayGameName(item.game)}${scope}`;
+    });
+    const answer = window.prompt(
+      `选择要复制身份的即时存档模板（输入编号）：\n${lines.join('\n')}`,
+      '1'
+    );
+    if (answer === null) {
+      return;
+    }
+    const index = Number(answer) - 1;
+    if (!Number.isInteger(index) || index < 0 || index >= templates.length) {
+      showToast('模板编号无效。', 'error');
+      return;
+    }
+    const template = templates[index];
+    pickLocalFile('.state,.zip', (file) => {
+      uploadState(game, '', file, template.unit.path);
+    });
+  }
+
   function buildDetailFooter() {
+    const readOnly = backendReadOnly();
+    const units = gameUnits(state.detail.game);
+    const hasSav = units.some((unit) => unit && unit.unit === 'sav');
+    const hasState = units.some((unit) => unit && unit.unit === 'state');
+    const createSav = !readOnly && !hasSav
+      ? h('button', {
+        class: 'btn',
+        type: 'button',
+        'data-modal-action': 'create-sav',
+        text: '补电池存档'
+      })
+      : null;
+    const createState = !readOnly && !hasState
+      ? h('button', {
+        class: 'btn',
+        type: 'button',
+        'data-modal-action': 'create-state',
+        text: '补即时存档'
+      })
+      : null;
     return fragment(
-      h('p', { class: 'modal-footer-note', text: '删除仅作用于云端，且不可撤销。' }),
+      h('p', {
+        class: 'modal-footer-note',
+        text: readOnly ? '当前后端为只读模式。' : '删除会先移入云端回收站，可在回收站永久删除。'
+      }),
       h('div', { class: 'modal-actions' },
         h('button', {
           class: 'btn',
@@ -2479,7 +2910,9 @@
           'data-modal-action': 'close-detail',
           text: '关闭'
         }),
-        h('button', {
+        createSav,
+        createState,
+        readOnly ? null : h('button', {
           class: 'btn btn-danger',
           type: 'button',
           'data-modal-action': 'ask-delete',
@@ -2678,7 +3111,7 @@
   }
 
   function openDeleteConfirm(game, unit, trigger) {
-    if (!game || state.confirm.busy) {
+    if (!game || state.confirm.busy || backendReadOnly()) {
       return;
     }
     if (state.confirm.open) {
@@ -2747,14 +3180,14 @@
         setDeleteBusy(false);
         closeConfirm({ restoreFocus: false });
         const scope = unit.scope ? `（${scopeText(unit.scope)}）` : '';
-        showToast(`已删除「${displayName}」的${unitLabel(unit.unit)}${scope}。`, 'success');
+        showToast(`已把「${displayName}」的${unitLabel(unit.unit)}${scope}移入回收站。`, 'success');
         await loadDetailContent({ manual: false });
         return;
       }
       await api.deleteGame(platform, sha);
       setDeleteBusy(false);
       closeAllModals({ restoreFocus: false });
-      showToast(`已删除「${displayName}」的云端存档。`, 'success');
+      showToast(`已把「${displayName}」的云端存档移入回收站。`, 'success');
       await router.show({ scroll: false });
     } catch (error) {
       if (state.confirm.open && state.confirm.refs) {
@@ -2852,6 +3285,9 @@
     if (pathname === '/saves') {
       return { name: 'saves', filePath: '', filesPathError: '' };
     }
+    if (pathname === '/trash') {
+      return { name: 'trash', filePath: '', filesPathError: '' };
+    }
     if (pathname === '/about') {
       return { name: 'about', filePath: '', filesPathError: '' };
     }
@@ -2943,6 +3379,26 @@
     }
   }
 
+  async function loadTrashRoute(token) {
+    dom.view.replaceChildren(renderTrashSkeleton());
+    try {
+      const payload = await api.getTrash();
+      if (token !== state.routeToken || state.route.name !== 'trash') {
+        return false;
+      }
+      state.trash.entries = payload.entries;
+      state.trash.loaded = true;
+      dom.view.replaceChildren(renderTrashPage());
+      return true;
+    } catch (error) {
+      if (token !== state.routeToken || state.route.name !== 'trash') {
+        return false;
+      }
+      dom.view.replaceChildren(buildRouteErrorPage('trash', error));
+      return false;
+    }
+  }
+
   async function loadAboutRoute(token) {
     dom.view.replaceChildren(renderAboutPage(state.overview, { loading: true }));
     try {
@@ -2988,6 +3444,8 @@
           ok = await loadSavesRoute(token);
         } else if (state.route.name === 'files') {
           ok = await loadFilesRoute(token);
+        } else if (state.route.name === 'trash') {
+          ok = await loadTrashRoute(token);
         } else if (state.route.name === 'about') {
           ok = await loadAboutRoute(token);
         } else {
@@ -3062,7 +3520,7 @@
     }
   }
 
-  function handleViewClick(event) {
+  async function handleViewClick(event) {
     const target = event.target;
     if (!(target instanceof Element)) {
       return;
@@ -3098,7 +3556,33 @@
         openGameDetail(platform, sha, actionTarget);
         return;
       }
+      if (action === 'purge-trash') {
+        if (backendReadOnly()) {
+          showToast('当前后端为只读模式。', 'info');
+          return;
+        }
+        const name = actionTarget.getAttribute('data-name') || '';
+        if (!name) {
+          return;
+        }
+        if (!window.confirm('永久删除这个回收站条目？此操作不可恢复。')) {
+          return;
+        }
+        try {
+          await api.purgeTrash(name);
+          showToast('回收站条目已永久删除。', 'success');
+          await router.show({ scroll: false });
+        } catch (error) {
+          const info = describeError(error);
+          showToast(`清理失败：${info.message}`, 'error');
+        }
+        return;
+      }
       if (action === 'open-delete') {
+        if (backendReadOnly()) {
+          showToast('当前后端为只读模式。', 'info');
+          return;
+        }
         const platform = actionTarget.getAttribute('data-platform') || '';
         const sha = actionTarget.getAttribute('data-sha') || '';
         const game = findGameByKey(platform, sha);
@@ -3177,13 +3661,33 @@
       closeConfirm();
       return;
     }
+    if (action === 'upload-sav' || action === 'create-sav') {
+      handleSavUploadAction();
+      return;
+    }
+    if (action === 'upload-state') {
+      handleStateUploadAction(actionTarget);
+      return;
+    }
+    if (action === 'create-state') {
+      handleCreateStateAction();
+      return;
+    }
     if (action === 'ask-delete') {
+      if (backendReadOnly()) {
+        showToast('当前后端为只读模式。', 'info');
+        return;
+      }
       if (state.detail.game) {
         openDeleteConfirm(state.detail.game, null, actionTarget);
       }
       return;
     }
     if (action === 'ask-delete-unit') {
+      if (backendReadOnly()) {
+        showToast('当前后端为只读模式。', 'info');
+        return;
+      }
       const game = state.detail.game;
       const units = gameUnits(game);
       const index = Number(actionTarget.getAttribute('data-unit-index'));
@@ -3282,6 +3786,9 @@
 
   function bindEvents() {
     dom.refreshButton.addEventListener('click', handleRefreshClick);
+    if (dom.backendSelect) {
+      dom.backendSelect.addEventListener('change', handleBackendChange);
+    }
     dom.view.addEventListener('click', handleViewClick);
     dom.view.addEventListener('input', handleViewInput);
     dom.view.addEventListener('keydown', handleViewKeydown);
@@ -3305,10 +3812,12 @@
     overview: renderOverviewPage,
     saves: renderSavesPage,
     files: renderFilesPage,
+    trash: renderTrashPage,
     about: renderAboutPage,
     overviewSkeleton: buildOverviewSkeleton,
     savesSkeleton: renderSavesSkeleton,
     filesSkeleton: renderFilesSkeleton,
+    trashSkeleton: renderTrashSkeleton,
     notFound: renderNotFoundPage,
     routeError: buildRouteErrorPage,
     detailLoading: renderDetailLoadingBody,
@@ -3319,6 +3828,8 @@
   function cacheDom() {
     dom = {
       view: document.getElementById('view'),
+      backendPicker: document.getElementById('backend-picker'),
+      backendSelect: document.getElementById('backend-select'),
       connectionStatus: document.getElementById('connection-status'),
       connectionLabel: document.getElementById('connection-label'),
       refreshButton: document.getElementById('refresh-button'),
@@ -3331,7 +3842,7 @@
     };
   }
 
-  function init() {
+  async function init() {
     if (state.booted) {
       return;
     }
@@ -3346,6 +3857,8 @@
       window.history.replaceState(null, '', '#/overview');
     }
     setConnection(state.connection);
+    await loadBackends();
+    syncBackendVisibility();
     router.show({});
   }
 

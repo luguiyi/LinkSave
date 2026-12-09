@@ -36,13 +36,21 @@ Endpoints:
 | POST | `/v1/objects/mkdir?path=...` | create directory and parents |
 | POST | `/v1/objects/move` | rename with optional overwrite |
 | GET | `/` | embedded web console |
+| GET | `/v1/web/backends` | list local/WebDAV console backends |
 | GET | `/v1/web/overview` | console overview counters |
 | GET | `/v1/web/games` | game/unit list |
 | GET | `/v1/web/game?platform=&sha=` | one game with raw `meta.json` |
 | GET | `/v1/web/download?path=...` | download one object as an attachment |
 | GET | `/v1/web/preview?path=...` | inline save-state thumbnail (png/jpeg/webp/gif) |
-| DELETE | `/v1/web/unit?platform=&sha=&unit=&scope=` | delete one save unit (requires `X-LinkSave-Web: 1`) |
-| DELETE | `/v1/web/game?platform=&sha=` | delete one whole game (requires `X-LinkSave-Web: 1`) |
+| POST | `/v1/web/sav?platform=&sha=` | upload/replace a battery save (raw `.sav`) |
+| POST | `/v1/web/state?platform=&sha=&scope=&template=` | upload/replace a save state (`.state` or ring zip) |
+| GET | `/v1/web/trash` | list trash entries |
+| DELETE | `/v1/web/trash?name=` | permanently purge a trash entry (requires `X-LinkSave-Web: 1`) |
+| DELETE | `/v1/web/unit?platform=&sha=&unit=&scope=` | move one save unit to trash (requires `X-LinkSave-Web: 1`) |
+| DELETE | `/v1/web/game?platform=&sha=` | move one whole game to trash (requires `X-LinkSave-Web: 1`) |
+
+Web-console endpoints accept `backend=<id>`; without it the first backend is
+used. Writes also require `X-LinkSave-Web: 1`.
 
 `path` is slash-separated, relative to the server `-root`, and must not contain
 absolute paths, `..`, empty segments or control characters.
@@ -52,9 +60,50 @@ absolute paths, `..`, empty segments or control characters.
 Open `http://127.0.0.1:8788/` (or the actual `-listen` address):
 
 - **Overview**: game/unit/file counts, storage usage, platform breakdown, recent updates and server information.
-- **Saves**: filter by platform, search by game name or SHA; inspect each game's `state`/`sav`/extra units with versions, devices, timestamps and file lists; preview thumbnails when present; download individual files; delete one save unit or a whole game after typing its name to confirm.
-- **Files**: read-only browse of the cloud tree with per-file downloads.
+- **Saves**: filter by platform, search by game name or SHA; inspect each game's `state`/`sav`/extra units with versions, devices, timestamps and file lists; preview thumbnails when present; download individual files; upload/replace battery saves and save states; add a missing `sav` or a state from an existing state-lane template; delete one save unit or a whole game after typing its name to confirm. Deletes move to the trash.
+- **Trash**: web deletes move to the backend's hidden `.linksave-trash/` directory, which LinkSave ignores; entries can be permanently purged there.
+- **Files**: read-only browse of the local backend tree with per-file downloads; when WebDAV backends are configured this page still shows the local `-root`.
 - **About**: server version, storage root, authentication state and API list.
+
+### WebDAV backends
+
+Pass `-backends backends.json` to let the console manage one or more WebDAV
+clouds in addition to the local `-root`. The JSON file is administrator-owned:
+
+```json
+{
+  "backends": [
+    {
+      "id": "nextcloud",
+      "name": "Nextcloud",
+      "url": "https://cloud.example.com/remote.php/dav/files/user/linksave",
+      "username": "user",
+      "password_env": "LINKSAVE_WEBDAV_NEXTCLOUD_PASSWORD",
+      "read_only": false,
+      "index": "",
+      "timeout_seconds": 30
+    }
+  ]
+}
+```
+
+- `url` is the WebDAV collection containing `layout.json`; the server stays
+  inside that collection and rejects `..`, absolute paths and control
+  characters.
+- `password_env` is preferred; the `password` field is only an emergency local
+  option. WebDAV credentials never reach the browser.
+- Each backend gets its own SQLite index (`linksave-server-<id>.sqlite` next to
+  the main index by default) and its own trash. `read_only: true` hides and
+  rejects all writes.
+- Without `-backends`, the console keeps using the local `-root`. The HTTP API
+  v1 (`/v1/objects`) always operates on the local `-root`.
+- Uploads are limited to LinkSave saves: `.sav` for battery saves, `.state` or
+  a linkSlot ring zip (`resume.state` plus timestamped `.state`/`.png`) for save
+  states. The server validates schema/paths and regenerates `meta.json` with a
+  new version and hashes; it is not a generic WebDAV file uploader.
+- Deletes/replacements move the old unit to the hidden trash. This is not a
+  tombstone: a device that still has a local save may push it back on its next
+  sync.
 
 Authentication is the same HTTP Basic as the API: with `-username` set, both the
 console and the API require credentials; without it the console is anonymous

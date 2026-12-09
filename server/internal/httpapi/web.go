@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/luguiyi/linksave-server/internal/catalog"
+	"github.com/luguiyi/linksave-server/internal/storage"
 	"github.com/luguiyi/linksave-server/internal/webui"
 )
 
@@ -27,9 +28,13 @@ const webCSP = "default-src 'self'; script-src 'self'; style-src 'self'; " +
 	"form-action 'none'; frame-ancestors 'none'"
 
 func (s *Server) registerWebRoutes() {
+	s.mux.HandleFunc("/v1/web/backends", s.auth(s.handleWebBackends))
 	s.mux.HandleFunc("/v1/web/overview", s.auth(s.handleWebOverview))
 	s.mux.HandleFunc("/v1/web/games", s.auth(s.handleWebGames))
 	s.mux.HandleFunc("/v1/web/game", s.auth(s.handleWebGame))
+	s.mux.HandleFunc("/v1/web/sav", s.auth(s.handleWebSavUpload))
+	s.mux.HandleFunc("/v1/web/state", s.auth(s.handleWebStateUpload))
+	s.mux.HandleFunc("/v1/web/trash", s.auth(s.handleWebTrash))
 	s.mux.HandleFunc("/v1/web/unit", s.auth(s.handleWebUnit))
 	s.mux.HandleFunc("/v1/web/download", s.auth(s.handleWebDownload))
 	s.mux.HandleFunc("/v1/web/preview", s.auth(s.handleWebPreview))
@@ -81,11 +86,90 @@ func (s *Server) handleWebAsset(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) handleWebBackends(w http.ResponseWriter, r *http.Request) {
+	if !allowRead(w, r) {
+		return
+	}
+	backends := make([]map[string]any, 0, len(s.webOrder))
+	for _, id := range s.webOrder {
+		state := s.webBackends[id]
+		backends = append(backends, map[string]any{
+			"id":        state.cfg.ID,
+			"name":      state.cfg.Name,
+			"kind":      state.cfg.Kind,
+			"root":      state.cfg.Backend.Root(),
+			"max_body":  state.cfg.Backend.MaxBody(),
+			"read_only": state.cfg.ReadOnly,
+			"default":   id == s.webDefault,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"backends": backends,
+		"default":  s.webDefault,
+	})
+}
+
+func (s *Server) selectWebBackend(w http.ResponseWriter, r *http.Request) (*webBackendState, bool) {
+	id := strings.TrimSpace(r.URL.Query().Get("backend"))
+	if id == "" {
+		id = s.webDefault
+	}
+	state := s.webBackends[id]
+	if state == nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "unknown backend")
+		return nil, false
+	}
+	return state, true
+}
+
+func (s *Server) loadGames(backend *webBackendState) ([]catalog.Game, *catalog.LayoutInfo, []string, error) {
+	if backend.cfg.Index != nil {
+		games, layout, warnings, err := backend.cfg.Index.Games()
+		if err == nil {
+			return games, layout, warnings, nil
+		}
+		if s.logger != nil {
+			s.logger.Printf("web: index query for %s failed, falling back to scan: %v", backend.cfg.ID, err)
+		}
+	}
+	return backend.catalog.Games()
+}
+
+func (s *Server) loadGame(backend *webBackendState, platform, sha string) (*catalog.Game, *catalog.LayoutInfo, []string, error) {
+	if backend.cfg.Index != nil {
+		game, layout, warnings, err := backend.cfg.Index.Game(platform, sha)
+		if err == nil {
+			return game, layout, warnings, nil
+		}
+		if s.logger != nil {
+			s.logger.Printf("web: index query for %s failed, falling back to scan: %v", backend.cfg.ID, err)
+		}
+	}
+	return backend.catalog.Game(platform, sha)
+}
+
+func (s *Server) webNamespace(backend *webBackendState, games []catalog.Game) string {
+	if backend.cfg.Index != nil {
+		if namespace, err := backend.cfg.Index.Namespace(); err == nil {
+			return namespace
+		}
+	}
+	if len(games) > 0 {
+		return games[0].Namespace
+	}
+	return backend.catalog.CloudRoot()
+}
+
 func (s *Server) handleWebOverview(w http.ResponseWriter, r *http.Request) {
 	if !allowRead(w, r) {
 		return
 	}
-	games, layout, warnings, err := s.loadGames()
+	backend, ok := s.selectWebBackend(w, r)
+	if !ok {
+		return
+	}
+	games, layout, warnings, err := s.loadGames(backend)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "io", err.Error())
 		return
@@ -97,16 +181,20 @@ func (s *Server) handleWebOverview(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":           true,
 		"version":      Version,
-		"root":         s.store.Root(),
-		"namespace":    s.webNamespace(games),
+		"root":         backend.cfg.Backend.Root(),
+		"namespace":    s.webNamespace(backend, games),
 		"auth":         s.username != "",
-		"max_body":     s.store.MaxBody(),
+		"max_body":     backend.cfg.Backend.MaxBody(),
 		"layout":       layout,
 		"stats":        summary.Stats,
 		"platforms":    summary.Platforms,
 		"recent":       summary.Recent,
 		"warnings":     summary.Warnings,
 		"generated_at": time.Now().UTC().Format(time.RFC3339),
+		"backend":      backend.cfg.ID,
+		"backend_name": backend.cfg.Name,
+		"backend_kind": backend.cfg.Kind,
+		"read_only":    backend.cfg.ReadOnly,
 	})
 }
 
@@ -114,7 +202,11 @@ func (s *Server) handleWebGames(w http.ResponseWriter, r *http.Request) {
 	if !allowRead(w, r) {
 		return
 	}
-	games, layout, warnings, err := s.loadGames()
+	backend, ok := s.selectWebBackend(w, r)
+	if !ok {
+		return
+	}
+	games, layout, warnings, err := s.loadGames(backend)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "io", err.Error())
 		return
@@ -135,6 +227,7 @@ func (s *Server) handleWebGames(w http.ResponseWriter, r *http.Request) {
 		"games":    games,
 		"layout":   layout,
 		"warnings": warnings,
+		"backend":  backend.cfg.ID,
 	})
 }
 
@@ -149,12 +242,39 @@ func (s *Server) handleWebGame(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) markBackendIndexDirty(backend *webBackendState) {
+	if backend.cfg.Index != nil {
+		backend.cfg.Index.MarkDirty()
+	}
+}
+
+func (s *Server) ensureNewUnitPath(backend *webBackendState, target string) *storage.Error {
+	entries, err := backend.cfg.Backend.List(target)
+	if err == nil {
+		if len(entries) > 0 {
+			return &storage.Error{Status: 409, Code: "conflict", Message: "target directory already has content"}
+		}
+		return nil
+	}
+	if err.Status == http.StatusNotFound {
+		return nil
+	}
+	if err.Status == http.StatusConflict {
+		return &storage.Error{Status: 409, Code: "conflict", Message: "target path is not an empty directory"}
+	}
+	return err
+}
+
 func (s *Server) handleWebGameDetail(w http.ResponseWriter, r *http.Request) {
+	backend, ok := s.selectWebBackend(w, r)
+	if !ok {
+		return
+	}
 	platform, sha, ok := webGameID(w, r)
 	if !ok {
 		return
 	}
-	game, layout, warnings, err := s.loadGame(platform, sha)
+	game, layout, warnings, err := s.loadGame(backend, platform, sha)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "io", err.Error())
 		return
@@ -168,6 +288,7 @@ func (s *Server) handleWebGameDetail(w http.ResponseWriter, r *http.Request) {
 		"game":     game,
 		"layout":   layout,
 		"warnings": warnings,
+		"backend":  backend.cfg.ID,
 	})
 }
 
@@ -177,11 +298,19 @@ func (s *Server) handleWebGameDelete(w http.ResponseWriter, r *http.Request) {
 			"missing "+webCSRFHeader+": 1 header")
 		return
 	}
+	backend, ok := s.selectWebBackend(w, r)
+	if !ok {
+		return
+	}
+	if backend.cfg.ReadOnly {
+		writeError(w, http.StatusForbidden, "read_only", "backend is read-only")
+		return
+	}
 	platform, sha, ok := webGameID(w, r)
 	if !ok {
 		return
 	}
-	game, _, _, err := s.loadGame(platform, sha)
+	game, _, _, err := s.loadGame(backend, platform, sha)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "io", err.Error())
 		return
@@ -190,22 +319,21 @@ func (s *Server) handleWebGameDelete(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "game not found")
 		return
 	}
-	removed, removeErr := s.store.RemoveTree(game.Dir)
+	trashed, removeErr := s.moveToTrash(backend, game.Dir)
 	if removeErr != nil {
 		writeStoreError(w, removeErr)
 		return
 	}
-	if !removed {
-		writeError(w, http.StatusNotFound, "not_found", "game directory not found")
-		return
-	}
-	s.markIndexDirty()
+	s.markBackendIndexDirty(backend)
 	if s.logger != nil {
-		s.logger.Printf("web: deleted game %s remote=%s", game.Dir, r.RemoteAddr)
+		s.logger.Printf("web: trashed game %s -> %s backend=%s remote=%s",
+			game.Dir, trashed, backend.cfg.ID, r.RemoteAddr)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
 		"removed": game.Dir,
+		"trashed": trashed,
+		"backend": backend.cfg.ID,
 	})
 }
 
@@ -219,6 +347,14 @@ func (s *Server) handleWebUnit(w http.ResponseWriter, r *http.Request) {
 			"missing "+webCSRFHeader+": 1 header")
 		return
 	}
+	backend, ok := s.selectWebBackend(w, r)
+	if !ok {
+		return
+	}
+	if backend.cfg.ReadOnly {
+		writeError(w, http.StatusForbidden, "read_only", "backend is read-only")
+		return
+	}
 	platform, sha, ok := webGameID(w, r)
 	if !ok {
 		return
@@ -229,7 +365,7 @@ func (s *Server) handleWebUnit(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid unit or scope")
 		return
 	}
-	game, _, _, err := s.loadGame(platform, sha)
+	game, _, _, err := s.loadGame(backend, platform, sha)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "io", err.Error())
 		return
@@ -270,31 +406,33 @@ func (s *Server) handleWebUnit(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "io", "unit path is outside the game directory")
 		return
 	}
-	removed, removeErr := s.store.RemoveTree(target.Path)
+	trashed, removeErr := s.moveToTrash(backend, target.Path)
 	if removeErr != nil {
 		writeStoreError(w, removeErr)
 		return
 	}
-	if !removed {
-		writeError(w, http.StatusNotFound, "not_found", "unit directory not found")
-		return
-	}
-	s.markIndexDirty()
+	s.markBackendIndexDirty(backend)
 	if s.logger != nil {
-		s.logger.Printf("web: deleted unit kind=%s scope=%q path=%s remote=%s",
-			target.Kind, target.Scope, target.Path, r.RemoteAddr)
+		s.logger.Printf("web: trashed unit backend=%s kind=%s scope=%q path=%s -> %s remote=%s",
+			backend.cfg.ID, target.Kind, target.Scope, target.Path, trashed, r.RemoteAddr)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
 		"removed": target.Path,
+		"trashed": trashed,
 		"unit":    target.Kind,
 		"scope":   target.Scope,
+		"backend": backend.cfg.ID,
 	})
 }
 
 func (s *Server) handleWebPreview(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		methodNotAllowed(w, "GET, HEAD")
+		return
+	}
+	backend, ok := s.selectWebBackend(w, r)
+	if !ok {
 		return
 	}
 	rel := strings.TrimSpace(r.URL.Query().Get("path"))
@@ -308,7 +446,7 @@ func (s *Server) handleWebPreview(w http.ResponseWriter, r *http.Request) {
 			"only image previews are supported")
 		return
 	}
-	data, getErr := s.store.Get(rel)
+	data, getErr := backend.cfg.Backend.Get(rel)
 	if getErr != nil {
 		writeStoreError(w, getErr)
 		return
@@ -344,12 +482,16 @@ func (s *Server) handleWebDownload(w http.ResponseWriter, r *http.Request) {
 		methodNotAllowed(w, "GET, HEAD")
 		return
 	}
+	backend, ok := s.selectWebBackend(w, r)
+	if !ok {
+		return
+	}
 	rel := strings.TrimSpace(r.URL.Query().Get("path"))
 	if rel == "" {
 		writeError(w, http.StatusBadRequest, "bad_path", "path is required")
 		return
 	}
-	data, getErr := s.store.Get(rel)
+	data, getErr := backend.cfg.Backend.Get(rel)
 	if getErr != nil {
 		writeStoreError(w, getErr)
 		return
@@ -368,46 +510,6 @@ func (s *Server) handleWebDownload(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodHead {
 		_, _ = w.Write(data)
 	}
-}
-
-func (s *Server) loadGames() ([]catalog.Game, *catalog.LayoutInfo, []string, error) {
-	if s.index != nil {
-		games, layout, warnings, err := s.index.Games()
-		if err == nil {
-			return games, layout, warnings, nil
-		}
-		if s.logger != nil {
-			s.logger.Printf("sqlite index query failed, falling back to filesystem: %v", err)
-		}
-	}
-	return s.catalog.Games()
-}
-
-func (s *Server) loadGame(platform, sha string) (*catalog.Game, *catalog.LayoutInfo, []string, error) {
-	if s.index != nil {
-		game, layout, warnings, err := s.index.Game(platform, sha)
-		if err == nil {
-			return game, layout, warnings, nil
-		}
-		if s.logger != nil {
-			s.logger.Printf("sqlite index query failed, falling back to filesystem: %v", err)
-		}
-	}
-	return s.catalog.Game(platform, sha)
-}
-
-func (s *Server) webNamespace(games []catalog.Game) string {
-	if s.index != nil {
-		if namespace, err := s.index.Namespace(); err == nil {
-			return namespace
-		} else if s.logger != nil {
-			s.logger.Printf("sqlite index namespace failed: %v", err)
-		}
-	}
-	if len(games) > 0 {
-		return games[0].Namespace
-	}
-	return s.catalog.CloudRoot()
 }
 
 func allowRead(w http.ResponseWriter, r *http.Request) bool {

@@ -29,13 +29,20 @@
 | POST | `/v1/objects/mkdir?path=...` | 创建目录及父目录 |
 | POST | `/v1/objects/move` | 重命名，可覆盖目标 |
 | GET | `/` | 内置 Web 管理页 |
+| GET | `/v1/web/backends` | 列出本地/WebDAV 管理后端 |
 | GET | `/v1/web/overview` | 管理页概览统计 |
 | GET | `/v1/web/games` | 游戏/单元列表 |
 | GET | `/v1/web/game?platform=&sha=` | 单个游戏详情（含 `meta.json`） |
 | GET | `/v1/web/download?path=...` | 以附件下载文件 |
 | GET | `/v1/web/preview?path=...` | 以内联图片返回存档缩略图（png/jpeg/webp/gif） |
-| DELETE | `/v1/web/unit?platform=&sha=&unit=&scope=` | 删除指定存档单元（需 `X-LinkSave-Web: 1`） |
-| DELETE | `/v1/web/game?platform=&sha=` | 删除整游戏（需 `X-LinkSave-Web: 1`） |
+| POST | `/v1/web/sav?platform=&sha=` | 上传/替换电池存档（原始 `.sav`） |
+| POST | `/v1/web/state?platform=&sha=&scope=&template=` | 上传/替换即时存档（`.state` 或环状 zip） |
+| GET | `/v1/web/trash` | 回收站列表 |
+| DELETE | `/v1/web/trash?name=` | 永久删除回收站条目（需 `X-LinkSave-Web: 1`） |
+| DELETE | `/v1/web/unit?platform=&sha=&unit=&scope=` | 删除指定存档单元到回收站（需 `X-LinkSave-Web: 1`） |
+| DELETE | `/v1/web/game?platform=&sha=` | 删除整游戏到回收站（需 `X-LinkSave-Web: 1`） |
+
+Web 管理页接口可用 `backend=<id>` 选择后端；不传时使用第一个后端。写操作还需要 `X-LinkSave-Web: 1`。
 
 `path` 是相对服务端 `-root` 的斜杠路径，不能包含绝对路径、`..`、空路径段或控制字符。
 
@@ -44,9 +51,48 @@
 浏览器打开 `http://127.0.0.1:8788/`（或实际 `-listen` 地址）即可：
 
 - **概览**：游戏/单元/文件数量、占用空间、平台分布、最近更新、服务信息。
-- **存档库**：按平台筛选、按游戏名/SHA 搜索；查看每个游戏的 `state`/`sav`/附加单元版本、设备、更新时间与文件列表；有缩略图时直接预览；下载单个文件；删除指定存档单元或整游戏（需输入游戏名确认）。
-- **文件**：只读浏览云端目录树，逐层进入并下载文件。
+- **存档库**：按平台筛选、按游戏名/SHA 搜索；查看每个游戏的 `state`/`sav`/附加单元版本、设备、更新时间与文件列表；有缩略图时直接预览；下载单个文件；上传/替换电池存档和即时存档；在已有游戏下补 `sav`，或从已有 state lane 模板补即时存档；删除指定存档单元或整游戏（需输入游戏名确认，删除会进入回收站）。
+- **回收站**：网页删除的单元/整游戏先移到后端根目录的 `.linksave-trash/`，不参与 LinkSave 同步；可在此永久删除。
+- **文件**：只读浏览本地后端的目录树，逐层进入并下载文件；配置 WebDAV 后端时该页仍只显示本地 `-root`。
 - **关于**：服务端版本、存储根、认证状态和 API 列表。
+
+### WebDAV 后端
+
+除本地 `-root` 外，可通过 `-backends backends.json` 让 Web 管理页管理多个 WebDAV 云端。配置文件是管理员维护的 JSON，例如：
+
+```json
+{
+  "backends": [
+    {
+      "id": "nextcloud",
+      "name": "Nextcloud",
+      "url": "https://cloud.example.com/remote.php/dav/files/user/linksave",
+      "username": "user",
+      "password_env": "LINKSAVE_WEBDAV_NEXTCLOUD_PASSWORD",
+      "read_only": false,
+      "index": "",
+      "timeout_seconds": 30
+    },
+    {
+      "id": "fnos",
+      "name": "fnOS",
+      "url": "http://192.168.1.10:5005/linksave",
+      "username": "linksave",
+      "password_env": "LINKSAVE_WEBDAV_FNOS_PASSWORD",
+      "read_only": false
+    }
+  ]
+}
+```
+
+- `url` 是包含 `layout.json` 的 WebDAV collection；服务端只访问该 collection 内部，拒绝 `..`、绝对路径和控制字符。
+- 密码优先从 `password_env` 指定的环境变量读取；`password` 字段只建议在受限权限的本地配置里应急使用。
+- 每个后端有独立 SQLite 索引（默认 `linksave-server-<id>.sqlite`，与主索引同目录）和独立回收站；`read_only: true` 时页面隐藏写操作，服务端也会拒绝写请求。
+- Web 管理页顶部出现后端选择器；不配置 `-backends` 时仍使用本地 `-root`。
+- HTTP API v1（`/v1/objects`）仍只操作本地 `-root`，与 WebDAV 管理互不影响。
+- 网页上传只接受 LinkSave 存档：电池存档为 `.sav`；即时存档为单文件 `.state` 或 linkSlot 环状 zip（`resume.state` + 时间戳 `.state`/`.png`）。服务端会校验路径/文件名/meta/schema，并重新生成 `meta.json`、递增 version、计算哈希；不会上传任意 WebDAV 文件。
+- 删除/替换会先移到隐藏回收站；LinkSave 客户端看不到回收站。但删除不是 tombstone：仍有本地存档的设备下次同步可能重新推送，页面会明确提示。
+- 凭据只在服务端使用，不下发浏览器；管理页仍使用服务端自己的 Basic 认证。生产环境请配置 `-username`/`-password` 并使用 HTTPS。
 
 认证与 HTTP API 共用一套 Basic 认证：配置了 `-username` 后，页面和 API 都需要登录；未配置时页面匿名可访问（仅适合本机/可信网络）。删除请求必须携带页面自动发送的 `X-LinkSave-Web: 1`，避免跨站请求借 Basic 凭据误删。删除不可撤销，请先确认云端已有备份。
 

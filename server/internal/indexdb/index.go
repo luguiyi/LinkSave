@@ -22,7 +22,6 @@ import (
 	_ "modernc.org/sqlite"
 
 	"github.com/luguiyi/linksave-server/internal/catalog"
-	"github.com/luguiyi/linksave-server/internal/storage"
 )
 
 const (
@@ -110,12 +109,12 @@ type Index struct {
 }
 
 // Open opens (creating when needed) the index database at path.
-func Open(path string, store *storage.Store, options Options) (*Index, error) {
+func Open(path string, source catalog.Source, options Options) (*Index, error) {
 	path = strings.TrimSpace(path)
 	if path == "" {
 		return nil, errors.New("index path is required")
 	}
-	if store == nil {
+	if source == nil {
 		return nil, errors.New("storage is required")
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
@@ -155,7 +154,7 @@ func Open(path string, store *storage.Store, options Options) (*Index, error) {
 	idx := &Index{
 		db:        db,
 		path:      path,
-		catalog:   catalog.New(store),
+		catalog:   catalog.New(source),
 		logger:    options.Logger,
 		refreshIn: ttl,
 	}

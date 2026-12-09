@@ -21,13 +21,42 @@ import (
 // -ldflags "-X .../internal/httpapi.Version=<version>".
 var Version = "0.3.2"
 
+// WebBackend is the read/write storage surface used by the web console. The
+// local filesystem store and the WebDAV client both implement it.
+type WebBackend interface {
+	catalog.Source
+	Root() string
+	MaxBody() int64
+	Put(rel string, data []byte) (created bool, e *storage.Error)
+	Mkdir(rel string) (created bool, e *storage.Error)
+	Move(from, to string, overwrite bool) (moved bool, e *storage.Error)
+	MoveTree(from, to string, overwrite bool) (moved bool, e *storage.Error)
+	RemoveTree(rel string) (bool, *storage.Error)
+}
+
+// WebBackendConfig registers one web-console backend.
+type WebBackendConfig struct {
+	ID       string
+	Name     string
+	Kind     string // "local" or "webdav"
+	Backend  WebBackend
+	Index    *indexdb.Index
+	ReadOnly bool
+}
+
 // Config is the immutable HTTP server configuration.
 type Config struct {
-	Store    *storage.Store
-	Index    *indexdb.Index
-	Username string
-	Password string
-	Logger   *log.Logger
+	Store       *storage.Store
+	Index       *indexdb.Index
+	Username    string
+	Password    string
+	Logger      *log.Logger
+	WebBackends []WebBackendConfig
+}
+
+type webBackendState struct {
+	cfg     WebBackendConfig
+	catalog *catalog.Catalog
 }
 
 // Server implements http.Handler.
@@ -39,19 +68,66 @@ type Server struct {
 	password string
 	logger   *log.Logger
 	mux      *http.ServeMux
+
+	webBackends map[string]*webBackendState
+	webOrder    []string
+	webDefault  string
 }
 
 // New builds the API handler.
 func New(cfg Config) *Server {
 	s := &Server{
-		store:    cfg.Store,
-		catalog:  catalog.New(cfg.Store),
-		index:    cfg.Index,
-		username: cfg.Username,
-		password: cfg.Password,
-		logger:   cfg.Logger,
-		mux:      http.NewServeMux(),
+		store:       cfg.Store,
+		catalog:     catalog.New(cfg.Store),
+		index:       cfg.Index,
+		username:    cfg.Username,
+		password:    cfg.Password,
+		logger:      cfg.Logger,
+		mux:         http.NewServeMux(),
+		webBackends: map[string]*webBackendState{},
 	}
+	if len(cfg.WebBackends) == 0 {
+		cfg.WebBackends = []WebBackendConfig{{
+			ID:      "local",
+			Name:    "本地存储",
+			Kind:    "local",
+			Backend: cfg.Store,
+			Index:   cfg.Index,
+		}}
+	}
+	for _, backend := range cfg.WebBackends {
+		if backend.Backend == nil || strings.TrimSpace(backend.ID) == "" {
+			continue
+		}
+		id := strings.TrimSpace(backend.ID)
+		if backend.Name == "" {
+			backend.Name = id
+		}
+		if backend.Kind == "" {
+			backend.Kind = "webdav"
+		}
+		s.webBackends[id] = &webBackendState{
+			cfg:     backend,
+			catalog: catalog.New(backend.Backend),
+		}
+		s.webOrder = append(s.webOrder, id)
+	}
+	if len(s.webOrder) == 0 {
+		// Keep the server usable even if a caller supplied only invalid
+		// entries: fall back to the local store.
+		s.webBackends["local"] = &webBackendState{
+			cfg: WebBackendConfig{
+				ID:      "local",
+				Name:    "本地存储",
+				Kind:    "local",
+				Backend: cfg.Store,
+				Index:   cfg.Index,
+			},
+			catalog: catalog.New(cfg.Store),
+		}
+		s.webOrder = []string{"local"}
+	}
+	s.webDefault = s.webOrder[0]
 	s.mux.HandleFunc("/v1/health", s.auth(s.handleHealth))
 	s.mux.HandleFunc("/v1/objects", s.auth(s.handleObject))
 	s.mux.HandleFunc("/v1/objects/mkdir", s.auth(func(w http.ResponseWriter, r *http.Request) {

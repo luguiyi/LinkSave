@@ -121,13 +121,20 @@ type Summary struct {
 	Warnings  []string       `json:"warnings"`
 }
 
-// Catalog reads the cloud layout through the server's confined store.
-type Catalog struct {
-	store *storage.Store
+// Source is the read-only storage surface the catalog needs. It is satisfied
+// by the local filesystem store and by remote WebDAV backends.
+type Source interface {
+	Get(rel string) ([]byte, *storage.Error)
+	List(rel string) ([]storage.Entry, *storage.Error)
 }
 
-// New returns a catalog backed by store.
-func New(store *storage.Store) *Catalog {
+// Catalog reads the cloud layout through a confined storage source.
+type Catalog struct {
+	store Source
+}
+
+// New returns a catalog backed by source.
+func New(store Source) *Catalog {
 	return &Catalog{store: store}
 }
 

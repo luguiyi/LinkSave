@@ -396,6 +396,48 @@ func (s *Store) Move(from, to string, overwrite bool) (moved bool, e *Error) {
 	return true, nil
 }
 
+// MoveTree renames a file or directory tree. The destination parent must
+// already exist. Unlike Move it is intentionally allowed to move directories;
+// the web console's hidden trash uses it.
+func (s *Store) MoveTree(from, to string, overwrite bool) (bool, *Error) {
+	if from == "" || to == "" {
+		return false, errBadPath("move paths must not be empty")
+	}
+	src, bad := s.path(from)
+	if bad != nil {
+		return false, bad
+	}
+	dst, bad := s.path(to)
+	if bad != nil {
+		return false, bad
+	}
+	if src == s.root || dst == s.root {
+		return false, errBadPath("cannot move the storage root")
+	}
+	if _, err := os.Lstat(src); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, errNotFound("source object not found")
+		}
+		return false, errIO(err.Error())
+	}
+	if _, err := os.Lstat(dst); err == nil {
+		if !overwrite {
+			return false, errConflict("destination already exists")
+		}
+		if err := os.RemoveAll(dst); err != nil {
+			return false, errIO(err.Error())
+		}
+	}
+	parentInfo, err := os.Stat(filepath.Dir(dst))
+	if err != nil || !parentInfo.IsDir() {
+		return false, errConflict("destination parent does not exist")
+	}
+	if err := os.Rename(src, dst); err != nil {
+		return false, errIO(err.Error())
+	}
+	return true, nil
+}
+
 func entryFromInfo(name string, info fs.FileInfo) Entry {
 	return Entry{
 		Name:     name,
