@@ -132,3 +132,66 @@ func TestListMissing(t *testing.T) {
 		t.Fatalf("expected conflict, got %v", err)
 	}
 }
+
+func TestIndexFilesAreReservedAndHidden(t *testing.T) {
+	s := newStore(t)
+	for _, name := range []string{IndexFileName, IndexFileName + "-wal", IndexFileName + "-shm"} {
+		if err := os.WriteFile(filepath.Join(s.Root(), name), []byte("db"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(s.Root(), "layout.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := s.List("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if entry.Name == IndexFileName || entry.Name == IndexFileName+"-wal" || entry.Name == IndexFileName+"-shm" {
+			t.Fatalf("index file leaked through List: %+v", entries)
+		}
+	}
+	if len(entries) != 1 || entries[0].Name != "layout.json" {
+		t.Fatalf("entries = %+v", entries)
+	}
+	for _, name := range []string{IndexFileName, IndexFileName + "-wal"} {
+		if _, err := s.Get(name); err == nil || err.Status != 400 {
+			t.Fatalf("Get(%q) = %v, want bad_path", name, err)
+		}
+		if _, err := s.Stat(name); err == nil || err.Status != 400 {
+			t.Fatalf("Stat(%q) = %v, want bad_path", name, err)
+		}
+		if _, err := s.Delete(name); err == nil || err.Status != 400 {
+			t.Fatalf("Delete(%q) = %v, want bad_path", name, err)
+		}
+	}
+}
+
+func TestRemoveTree(t *testing.T) {
+	s := newStore(t)
+	if _, err := s.Mkdir("GBA/abc/state"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put("GBA/abc/state/meta.json", []byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put("GBA/abc/state/resume.state", []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if removed, err := s.RemoveTree("GBA/abc"); err != nil || !removed {
+		t.Fatalf("remove tree: removed=%v err=%v", removed, err)
+	}
+	if _, err := s.List("GBA/abc"); err == nil || err.Status != 404 {
+		t.Fatalf("tree should be gone: %v", err)
+	}
+	if removed, err := s.RemoveTree("GBA/abc"); err != nil || removed {
+		t.Fatalf("second remove: removed=%v err=%v", removed, err)
+	}
+	if _, err := s.RemoveTree(""); err == nil || err.Status != 400 {
+		t.Fatalf("root must not be removable: %v", err)
+	}
+	if _, err := s.RemoveTree("../escape"); err == nil || err.Status != 400 {
+		t.Fatalf("traversal must be rejected: %v", err)
+	}
+}

@@ -1,0 +1,9 @@
+# fnOS package scripts and templates must keep Unix line endings: they run under
+# bash on the NAS and a CRLF shebang would fail. Windows .bat files and the
+# vendored fnpack binary are kept byte-for-byte.
+server/build/fnos/template/cmd/* text eol=lf
+server/build/fnos/template/manifest text eol=lf
+server/build/fnos/*.sh text eol=lf
+server/build/fnos/*.bat -text
+server/build/fnos/fnpack-* -text
+*.png binary

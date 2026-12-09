@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#1a1a2e">
+  <meta name="description" content="LinkSave 云端存档管理：查看、下载与删除整游戏存档。">
+  <title>概览 · LinkSave</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
+  <link rel="stylesheet" href="/assets/app.css">
+  <script src="/assets/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">跳到主要内容</a>
+
+  <header class="app-header">
+    <div class="header-bar">
+      <a class="brand" href="#/overview" aria-label="LinkSave 云端存档管理概览">
+        <span class="brand-mark" aria-hidden="true">L</span>
+        <span class="brand-copy">
+          <span class="brand-name">LinkSave</span>
+          <span class="brand-subtitle">云端存档管理</span>
+        </span>
+      </a>
+
+      <nav class="main-nav" aria-label="主导航">
+        <a class="nav-tab" href="#/overview" data-nav="overview" aria-current="page">概览</a>
+        <a class="nav-tab" href="#/saves" data-nav="saves">存档库</a>
+        <a class="nav-tab" href="#/files" data-nav="files">文件</a>
+        <a class="nav-tab" href="#/about" data-nav="about">关于</a>
+      </nav>
+
+      <div class="header-actions">
+        <div class="connection" id="connection-status" data-state="checking" role="status"
+             aria-live="polite" title="连接状态">
+          <span class="connection-dot" aria-hidden="true"></span>
+          <span class="connection-label" id="connection-label">检测中</span>
+        </div>
+        <button class="refresh-button" id="refresh-button" type="button"
+                title="刷新当前页面" aria-label="刷新当前页面">
+          <span class="refresh-glyph" aria-hidden="true">&#8635;</span>
+          <span class="refresh-text">刷新</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="app-main" id="main-content" tabindex="-1">
+    <div class="route-view" id="view" aria-busy="true">
+      <div class="boot-state" role="status">
+        <span class="boot-spinner" aria-hidden="true"></span>
+        <p>正在加载管理页面…</p>
+      </div>
+    </div>
+  </main>
+
+  <footer class="app-footer">
+    <p>LinkSave · 云端存档管理</p>
+    <p class="footer-hint">静态界面由服务端内嵌提供</p>
+  </footer>
+
+  <div class="route-announcer sr-only" id="route-announcer"
+       aria-live="polite" aria-atomic="true"></div>
+  <div class="toast-region" id="toast-region" aria-live="polite" aria-atomic="false"></div>
+  <div class="modal-root" id="modal-root" hidden></div>
+
+  <noscript>
+    <div class="noscript-banner">需要启用 JavaScript 才能使用 LinkSave 管理页面。</div>
+  </noscript>
+</body>
+</html>

@@ -6,6 +6,10 @@ info:
     Thin HTTP object API used by LinkSave's optional `kind = "http"` backend.
     The server stores LinkSave's V2 cloud layout unchanged; version arbitration
     and conflict handling stay in the LinkSave client.
+
+    The same binary serves an embedded web console at `/`. The `/web/*`
+    endpoints below are its read-only aggregate API; the console reuses the
+    object API for file browsing.
 servers:
   - url: http://127.0.0.1:8788/v1
 security:
@@ -26,7 +30,7 @@ paths:
                   ok: { type: boolean, example: true }
                   service: { type: string, example: linksave-server }
                   api: { type: integer, example: 1 }
-                  version: { type: string, example: "0.1.0" }
+                  version: { type: string, example: "0.3.0" }
         "401":
           $ref: "#/components/responses/Unauthorized"
   /objects:
@@ -66,7 +70,7 @@ paths:
           $ref: "#/components/responses/Conflict"
     put:
       summary: Create or replace an object
-      description: Parent directories must already exist. Writes are atomic.
+      description: Parent directories must already exist. Writes use a temp file and rename; replacement is atomic on Unix and has a small window on Windows.
       requestBody:
         required: true
         content:
@@ -136,6 +140,95 @@ paths:
           $ref: "#/components/responses/NotFound"
         "409":
           $ref: "#/components/responses/Conflict"
+  /web/overview:
+    get:
+      summary: Management page overview
+      description: Counters, platform breakdown and recent updates for the embedded web console.
+      responses:
+        "200":
+          description: Overview payload
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Overview" }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /web/games:
+    get:
+      summary: List every game in the cloud layout
+      responses:
+        "200":
+          description: Games grouped by platform and ROM SHA-256
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/GameList" }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /web/game:
+    get:
+      summary: Read one game with unit metadata and file lists
+      parameters:
+        - $ref: "#/components/parameters/Platform"
+        - $ref: "#/components/parameters/SHA256"
+      responses:
+        "200":
+          description: One game
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/GameDetail" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    delete:
+      summary: Delete one game's whole cloud directory
+      description: |
+        Destructive. Deletes `<platform>/<sha256>` including every unit. The
+        embedded page sends `X-LinkSave-Web: 1`; the header is required so a
+        cross-site request cannot trigger a Basic-auth-backed delete.
+      parameters:
+        - $ref: "#/components/parameters/Platform"
+        - $ref: "#/components/parameters/SHA256"
+        - $ref: "#/components/parameters/WebHeader"
+      responses:
+        "200":
+          description: Deleted
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DeleteResult" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Missing X-LinkSave-Web header
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /web/download:
+    get:
+      summary: Download one object as an attachment
+      parameters:
+        - name: path
+          in: query
+          required: true
+          description: Slash-separated object path relative to the storage root.
+          schema: { type: string }
+      responses:
+        "200":
+          description: Object bytes
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
 components:
   securitySchemes:
     basicAuth:
@@ -148,6 +241,24 @@ components:
       required: false
       description: Slash-separated path relative to the storage root.
       schema: { type: string }
+    Platform:
+      name: platform
+      in: query
+      required: true
+      description: Cloud platform segment, e.g. GBA.
+      schema: { type: string }
+    SHA256:
+      name: sha
+      in: query
+      required: true
+      description: Lowercase ROM SHA-256 (64 hex characters).
+      schema: { type: string, pattern: "^[0-9a-fA-F]{64}$" }
+    WebHeader:
+      name: X-LinkSave-Web
+      in: header
+      required: true
+      description: Set to 1 by the embedded management page.
+      schema: { type: string, enum: ["1"] }
   schemas:
     Entry:
       type: object
@@ -165,6 +276,143 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/Entry"
+    Layout:
+      type: object
+      required: [layout, app, units]
+      properties:
+        layout: { type: integer, example: 2 }
+        app: { type: string, example: linksave }
+        units:
+          type: array
+          items: { type: string }
+    WebFile:
+      type: object
+      required: [name, size]
+      properties:
+        name: { type: string, example: resume.state }
+        size: { type: integer, format: int64 }
+        sha256: { type: string }
+        modified: { type: string, format: date-time }
+    WebUnit:
+      type: object
+      required: [unit, path, version, bytes, files]
+      properties:
+        unit: { type: string, example: state }
+        scope: { type: string, example: mgba }
+        path: { type: string, example: GBA/abc/state/mgba }
+        version: { type: integer, format: int64 }
+        previous_version: { type: integer, format: int64, nullable: true }
+        device_id: { type: string }
+        updated_at: { type: string, format: date-time }
+        bytes: { type: integer, format: int64 }
+        files:
+          type: array
+          items: { $ref: "#/components/schemas/WebFile" }
+        error: { type: string }
+        meta:
+          type: object
+          additionalProperties: true
+          description: Raw meta.json; returned by the detail endpoint only.
+    Game:
+      type: object
+      required: [platform, rom_sha256, game, bytes, units]
+      properties:
+        platform: { type: string }
+        rom_sha256: { type: string }
+        game: { type: string }
+        namespace:
+          type: string
+          description: Discovered `remote_root` prefix inside the server root, empty when layout.json is at the top level.
+        bytes: { type: integer, format: int64 }
+        updated_at: { type: string, format: date-time }
+        units:
+          type: array
+          items: { $ref: "#/components/schemas/WebUnit" }
+    Stats:
+      type: object
+      properties:
+        games: { type: integer }
+        units: { type: integer }
+        files: { type: integer }
+        bytes: { type: integer, format: int64 }
+        platforms: { type: integer }
+    PlatformStat:
+      type: object
+      properties:
+        name: { type: string }
+        games: { type: integer }
+        units: { type: integer }
+        files: { type: integer }
+        bytes: { type: integer, format: int64 }
+    Recent:
+      type: object
+      properties:
+        platform: { type: string }
+        game: { type: string }
+        rom_sha256: { type: string }
+        unit: { type: string }
+        scope: { type: string }
+        version: { type: integer, format: int64 }
+        device_id: { type: string }
+        updated_at: { type: string, format: date-time }
+        bytes: { type: integer, format: int64 }
+    Overview:
+      type: object
+      required: [ok, version, root, auth, max_body, stats, platforms, recent, warnings]
+      properties:
+        ok: { type: boolean, example: true }
+        version: { type: string, example: "0.3.0" }
+        root: { type: string }
+        namespace: { type: string, description: Discovered remote_root prefix. }
+        auth: { type: boolean }
+        max_body: { type: integer, format: int64 }
+        layout:
+          allOf: [{ $ref: "#/components/schemas/Layout" }]
+          nullable: true
+        stats: { $ref: "#/components/schemas/Stats" }
+        platforms:
+          type: array
+          items: { $ref: "#/components/schemas/PlatformStat" }
+        recent:
+          type: array
+          items: { $ref: "#/components/schemas/Recent" }
+        warnings:
+          type: array
+          items: { type: string }
+        generated_at: { type: string, format: date-time }
+    GameList:
+      type: object
+      required: [ok, count, games]
+      properties:
+        ok: { type: boolean, example: true }
+        count: { type: integer }
+        games:
+          type: array
+          items: { $ref: "#/components/schemas/Game" }
+        layout:
+          allOf: [{ $ref: "#/components/schemas/Layout" }]
+          nullable: true
+        warnings:
+          type: array
+          items: { type: string }
+    GameDetail:
+      type: object
+      required: [ok, game]
+      properties:
+        ok: { type: boolean, example: true }
+        game: { $ref: "#/components/schemas/Game" }
+        layout:
+          allOf: [{ $ref: "#/components/schemas/Layout" }]
+          nullable: true
+        warnings:
+          type: array
+          items: { type: string }
+    DeleteResult:
+      type: object
+      required: [ok, removed]
+      properties:
+        ok: { type: boolean, example: true }
+        removed: { type: string, example: GBA/abc }
     Error:
       type: object
       required: [ok, error, detail]

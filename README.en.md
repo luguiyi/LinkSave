@@ -104,12 +104,9 @@ Run `linksave --help` for the full list.
 linksave resolve --profile linkslot --data-dir linkSlot \
   --platform GBA --emulator mgba --game "Metal Slug" --rom run.gba --json
 
-# Neutral profile: a state unit without a core dimension
+# Neutral profile: a state unit without a core dimension (GBA is a built-in platform)
 linksave sync --profile generic \
-  --platform XYZ --game Demo --rom demo.xyz --json
-
-# Sync only an extra unit and read NDJSON output
-linksave push --only notes --platform XYZ --game Demo --rom demo.xyz --json
+  --platform GBA --game Demo --rom demo.gba --json
 ```
 
 `resolve --json` lists every unit declared by the active profile:
@@ -117,6 +114,7 @@ linksave push --only notes --platform XYZ --game Demo --rom demo.xyz --json
 ```json
 {"schema":"linksave/v1","protocol":1,"event":"result","action":"resolve","ok":true,
  "data":{"unit":{"platform":"GBA","emulator":"mgba","game":"Metal Slug","rom_sha256":"a06b…"},
+         "profile":"linkslot",
          "local":{"state_dir":"…/States/GBA/mgba/Metal Slug","sav_path":"…/Saves/GBA/Metal Slug.sav"},
          "remote":{"game_dir":"GBA/a06b…","state_dir":"GBA/a06b…/state/mgba","sav_dir":"GBA/a06b…/sav"},
          "units":[{"kind":"state","local":"…","remote":"…"},{"kind":"sav","local":"…","remote":"…"}]}}
@@ -166,6 +164,12 @@ password = ""
 
 Select it with `linksave sync --storage http ...`; without `--storage`, the
 `active` entry is used. See [server/README.en.md](server/README.en.md).
+
+The server also ships a built-in web console: open `http://127.0.0.1:8788/` to
+inspect games/unit versions, download saves and delete whole games. The page
+assets are embedded into the binary at build time and queries use a
+runtime-generated pure-Go SQLite index. For fnOS (Feiniu) NAS deployments,
+`server/build/fnos/` builds a `.fpk` containing both x86 and arm binaries.
 
 - The password may come from `LINKSAVE_WEBDAV_PASSWORD` (legacy: `LINKSLOT_WEBDAV_PASSWORD`) or `config set --password-stdin`.
 - Every deployment sharing one cloud root must use the same `app`; when different frontends share a cloud, their `platforms[].cloud` values and game names must also agree.
@@ -220,7 +224,7 @@ Optional features:
 A FAT32 card has no executable bit, so launch the binary through `/bin/sh`:
 
 ```text
-System/linkSlot/bin/linkslot_sync      ← linksave binary
+System/linkSlot/bin/linksave            ← linksave binary (legacy linkslot_sync also recognized)
 System/linkSlot/shell/linkslot.sh      ← launcher (exec /lib/ld-linux-aarch64.so.1 …)
 linksave/Config/config.toml            ← config (linkSlot cards use --data-dir linkSlot)
 ```

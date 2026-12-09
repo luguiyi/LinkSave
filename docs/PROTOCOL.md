@@ -26,7 +26,7 @@
 | User-Agent | `--user-agent <STR>` | `LINKSAVE_USER_AGENT` | `linksave/<version>` |
 | WebDAV 密码 | `config set --password-stdin` | `LINKSAVE_WEBDAV_PASSWORD` → `LINKSLOT_WEBDAV_PASSWORD` | 配置文件 |
 | 机种/核心表 | `--models-file <FILE>` | `LINKSAVE_MODELS_FILE` | 内置表 |
-| 本地布局 | `--layout <linkslot\|FILE>` | `LINKSAVE_LAYOUT` | `linkslot` 预设 |
+| 本地布局 | `--layout <linkslot\|generic\|FILE>` | `LINKSAVE_LAYOUT` | 未设置；默认 profile 为 `generic` |
 | 前端 profile | `--profile <name\|FILE>` | `LINKSAVE_PROFILE` | 内置 `generic`（见 §5.7） |
 | 设备身份 | — | `LINKSAVE_DEVICE_TARGET`/`LINKSAVE_DEVICE_MODEL` → `LINKSLOT_DEVICE_*` | `/etc/baseos-release` |
 | `meta.json` 构建标记 | — | `LINKSAVE_META_BUILD`/`LINKSAVE_META_FORK` → `LINKSLOT_SLOT_BUILD`/`LINKSLOT_SLOT_FORK` | 不写 |
@@ -80,11 +80,11 @@
 ### 3.2 进度事件（可丢失、可重复）
 
 ```json
-{"schema":"linksave/v1","protocol":1,"event":"stage","stage":"net"}
+{"schema":"linksave/v1","protocol":1,"event":"stage","stage":"connect"}
 {"schema":"linksave/v1","protocol":1,"event":"direction","direction":"upload"}
 ```
 
-`stage` 取值：`net` `connect` `upload` `download` `verify` `commit`
+`stage` 取值：`connect` `upload` `download` `verify` `commit`；`net` 是旧版保留值，当前版本不再发出。
 `direction` 取值：`upload` `download`
 
 进度事件是**尽力而为**的：前端必须允许一条都不出现，也必须允许重复。只有 `result` 有保证。
@@ -118,7 +118,7 @@
 
 | 字段 | 出现条件 | 说明 |
 |---|---|---|
-| `action` | 总是 | `sync` `push` `pull` `status` `resolve` `cache` `migrate` `config` `version`；`remote batch` 不套信封，见 §5 |
+| `action` | 总是 | `sync` `push` `pull` `status` `resolve` `cache` `migrate` `config` `profile` `version`；`remote batch` 不套信封，见 §5 |
 | `ok` | 总是 | `result` 为 `ok`/`noop` 时为 true |
 | `result` | 总是 | `ok` `noop` `partial` `conflict` `error` |
 | `error` | 总是 | 错误分类，见 §4 |
@@ -360,6 +360,8 @@ HTTP backend 是可选存储适配器，不改变 CLI 的 `schema`/`protocol` �
 
 逐行修改 `config.toml`（有 `[[storage]]` 时改当前 active 条目；没有时改旧 `[webdav]`，`--active` 则改旧 sidecar），**保留注释与未涉及的键**。至少指定一项。
 
+> 旧 `storages.toml` 兼容限制：当主配置没有 `[[storage]]`、仍使用 sidecar 时，除 `--active` 外的 URL/用户/密码/remote_root/kind/app 改动写的是 `[webdav]`，而实际同步优先读 sidecar；应直接编辑 sidecar，或迁移到主配置 `[[storage]]`。
+
 | 参数 | 作用 |
 |---|---|
 | `--url` | 当前同步方式的 `url`；空串表示禁用 |
@@ -487,32 +489,35 @@ HTTP backend 是可选存储适配器，不改变 CLI 的 `schema`/`protocol` �
 
 ---
 
-## 7. 本地布局（`--layout`）
+## 7. 本地布局（`--layout`，legacy）
 
-所有命令都接受 `--layout <linkslot|文件>`。默认 `linkslot` 就是卡上布局：
+`--layout` 是旧版本地布局选择器，不是默认 profile；新代码优先使用 `--profile`。可用值：`linkslot`（`default` 同义）、`generic`，或一个布局 JSON 文件。
 
-```
-States/<platform>/<core>/<game>/     # 存档状态（resume.state + 时间戳环）
-Saves/<platform>/<game>.sav          # 电池存档（回退 .srm）
-Games/<platform>/                    # ROM 自动发现
-```
+- 不传 `--profile` / `--layout`：使用内置 `generic` profile —— 小写根目录 `states/`/`saves/`/`roms/`，单文件 state。
+- `--layout linkslot`：linkSlot 卡布局，`States/<platform>/<core>/<game>/`、`Saves/<platform>/<game>.sav`、`Games/<platform>/`，state 为 ring。
+- `--layout generic`：legacy 单文件布局，根目录仍为 `States`/`Saves`/`Games`，只是 state 变成 `<game>.state`；它和内置 `generic` profile 的**小写根目录不同**。
+- `--layout <JSON 文件>`：由文件覆盖 roots 与 `state_layout`。
+
+优先级：显式 `--profile` ＞ 显式 `--layout`/`--models-file` ＞ 配置 `[profile]` ＞ 内置 `generic`。
+
+只给 `--models-file`（没有 `--layout`/`--profile`）时仍是 legacy linkSlot 本地布局；需要中性布局请显式 `--profile generic`，或用 `--layout generic`（注意后者根目录仍是大写）。
 
 内置预设：
 
-| 预设 | 即时存档 | 电池存档 |
+| 来源 | 即时存档 | 电池存档 |
 |---|---|---|
-| `linkslot`（默认） | `States/<platform>/<core>/<game>/`（`resume.state` + 时间戳环） | `Saves/<platform>/<game>.sav` |
-| `generic` | `States/<platform>/<game>.state`（单文件，无环） | `Saves/<platform>/<game>.sav`（不变） |
+| `--layout linkslot` / `default` | `States/<platform>/<core>/<game>/`（`resume.state` + 时间戳环） | `Saves/<platform>/<game>.sav` |
+| `--layout generic` | `States/<platform>/<game>.state`（单文件，无环） | `Saves/<platform>/<game>.sav` |
+| 默认 profile `generic` | `states/<platform>/<game>.state`（单文件，无环） | `saves/<platform>/<game>.sav` |
 
-第三方前端若目录不同，给一个 JSON 文件覆盖这些项：
+布局文件示例：
 
 ```json
 {"states_root":"emu/states","saves_root":"emu/saves","games_root":"emu/roms",
  "state_layout":"ring"}
 ```
 
-`state_layout` 取 `ring`（默认）或 `single`；`generic` 等价于 `state_layout: "single"` 加默认根目录。
-单文件状态的云端名始终是 `resume.state`，云端布局不随本地布局变化。
+`state_layout` 取 `ring`（默认）或 `single`。`single` 只改变本地即时存档形态；云端的 state 文件名仍为 `resume.state`，电池存档仍为 `<game>.sav`，云端布局不随本地布局变化。
 
 | 项 | 约定 |
 |---|---|
@@ -528,7 +533,7 @@ Games/<platform>/                    # ROM 自动发现
 云端是**所有前端共享的格式**，由根目录的 `layout.json` 声明版本：
 
 ```json
-{"layout": 2, "app": "linkSlot", "units": ["state", "sav", "cheats"]}
+{"layout": 2, "app": "linksave", "units": ["state", "sav", "cheats"]}
 ```
 
 | 单元 | 云端目录 | 数据文件 |
@@ -553,7 +558,7 @@ Games/<platform>/                    # ROM 自动发现
 
 | 档 | 内容 |
 |---|---|
-| **稳定** | `schema`、`protocol`、事件名、命令名、参数名（含 `--models-file`、`--layout`、`--data-dir`、`--log-file`、`--log-level`、`--user-agent`、`--scope`、`--rom-sha256`）、退出码、`result`/`units` 字段与取值、`error` 取值集合（只增不减）、`remote batch` 的 `op` 名与请求/结果字段 |
+| **稳定** | `schema`、`protocol`、事件名、命令名、参数名（含 `--models-file`、`--layout`、`--data-dir`、`--log-file`、`--log-level`、`--user-agent`、`--scope`、`--rom-sha256`、`--storage`）、退出码、`result`/`units` 字段与取值、`error` 取值集合（只增不减）、`remote batch` 的 `op` 名与请求/结果字段 |
 | **实验** | `stage` 的取值集合、进度事件的有无/频率、`detail` 文本、`data` 中新增字段 |
 | **不承诺** | 人类可读文本、日志格式、`config.toml` / 缓存 / `meta.json` / `layout.json` 的内部结构 |
 
@@ -562,7 +567,7 @@ Games/<platform>/                    # ROM 自动发现
 ## 10. 行协议（旧格式，仍支持）
 
 ```
-LINKSLOT_STAGE=net                    ← 进度，可多行
+LINKSLOT_STAGE=connect                ← 进度，可多行（旧版可能为 net）
 LINKSLOT_DIRECTION=upload             ← 早于传输
 ...
 LINKSLOT_ACTION=sync                  ← 最终块，固定顺序

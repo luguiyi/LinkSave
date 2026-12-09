@@ -1,0 +1,169 @@
+#!/bin/bash
+# fnOS (飞牛) lifecycle entry point for LinkSave.
+#
+# fnOS calls this script as `main start|stop|status`.
+#
+# Environment provided by fnOS:
+#   TRIM_APPDEST       installed program directory (read-only package target)
+#   TRIM_PKGVAR        persistent per-app data directory (survives upgrades)
+#   TRIM_TEMP_LOGFILE  file for lifecycle error messages
+#   TRIM_SERVICE_PORT  manifest service_port (8788)
+#
+# LinkSave keeps its object store, SQLite index and service log under
+# TRIM_PKGVAR so an app upgrade (which replaces the program directory) never
+# touches user data.
+
+set -u
+
+APP_DIR="${TRIM_APPDEST:-}"
+VAR_DIR="${TRIM_PKGVAR:-}"
+MSG_FILE="${TRIM_TEMP_LOGFILE:-/dev/null}"
+PORT="${TRIM_SERVICE_PORT:-8788}"
+LOG_FILE="${VAR_DIR}/service.log"
+PID_FILE="${VAR_DIR}/app.pid"
+ENV_FILE="${VAR_DIR}/server.env"
+CRED_FILE="${VAR_DIR}/credentials.txt"
+
+fail() {
+    echo "LinkSave: $*" >> "${MSG_FILE}"
+    exit 1
+}
+
+if [ -z "${APP_DIR}" ] || [ -z "${VAR_DIR}" ]; then
+    fail "TRIM_APPDEST / TRIM_PKGVAR 未设置，无法启动"
+fi
+
+mkdir -p "${VAR_DIR}/data" || fail "无法创建数据目录 ${VAR_DIR}/data"
+
+# First start: create an authenticated admin account. The generated password is
+# written to credentials.txt because fnOS opens the page directly on the port
+# and the browser will ask for HTTP Basic credentials.
+if [ ! -f "${ENV_FILE}" ]; then
+    umask 077
+    PASSWORD="$(head -c 48 /dev/urandom 2>/dev/null | base64 2>/dev/null | tr -dc 'A-Za-z0-9' | head -c 20)"
+    if [ -z "${PASSWORD}" ]; then
+        PASSWORD="linksave-$(date +%s)"
+    fi
+    cat > "${ENV_FILE}" <<EOF
+# LinkSave HTTP backend environment. Restart the app after editing.
+# Leave LINKSAVE_SERVER_USERNAME empty to disable authentication (not recommended).
+LINKSAVE_SERVER_USERNAME=admin
+LINKSAVE_SERVER_PASSWORD=${PASSWORD}
+EOF
+    cat > "${CRED_FILE}" <<EOF
+LinkSave 初始登录信息
+=====================
+用户名: admin
+密码: ${PASSWORD}
+
+修改账号或密码: ${ENV_FILE}
+修改后重启应用生效。
+EOF
+fi
+
+set -a
+# shellcheck disable=SC1090
+. "${ENV_FILE}" || fail "无法读取 ${ENV_FILE}"
+set +a
+
+case "$(uname -m)" in
+    x86_64 | amd64) ARCH=amd64 ;;
+    aarch64 | arm64) ARCH=arm64 ;;
+    *)
+        fail "不支持的 CPU 架构: $(uname -m)"
+        ;;
+esac
+BIN="${APP_DIR}/server/linksave-server-${ARCH}"
+
+log_msg() {
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "${LOG_FILE}"
+}
+
+check_process() {
+    kill -0 "$1" 2>/dev/null
+}
+
+status() {
+    if [ -f "${PID_FILE}" ]; then
+        pid="$(head -n 1 "${PID_FILE}" | tr -d '[:space:]')"
+        if check_process "${pid}"; then
+            return 0
+        fi
+        rm -f "${PID_FILE}"
+    fi
+    return 1
+}
+
+start_process() {
+    if status; then
+        return 0
+    fi
+    # Windows-built fnpack packages lose the executable bit; restore it here.
+    if [ ! -x "${BIN}" ]; then
+        chmod +x "${BIN}" 2>/dev/null || true
+    fi
+    if [ ! -x "${BIN}" ]; then
+        fail "找不到可执行文件 ${BIN}"
+    fi
+
+    log_msg "启动 ${BIN} (arch=${ARCH}, port=${PORT}, data=${VAR_DIR})"
+    # The env file is already exported above; the server reads
+    # LINKSAVE_SERVER_USERNAME / LINKSAVE_SERVER_PASSWORD / ... from it.
+    bash -c "cd '${VAR_DIR}' && exec '${BIN}' \
+        -listen '0.0.0.0:${PORT}' \
+        -root '${VAR_DIR}/data' \
+        -index '${VAR_DIR}/linksave-server.sqlite'" >> "${LOG_FILE}" 2>&1 &
+    printf '%s' "$!" > "${PID_FILE}"
+
+    sleep 1
+    if ! status; then
+        fail "启动失败，详见 ${LOG_FILE}"
+    fi
+    return 0
+}
+
+stop_process() {
+    if [ ! -r "${PID_FILE}" ]; then
+        return 0
+    fi
+    pid="$(head -n 1 "${PID_FILE}" | tr -d '[:space:]')"
+    if ! check_process "${pid}"; then
+        rm -f "${PID_FILE}"
+        return 0
+    fi
+
+    log_msg "停止进程 ${pid}"
+    kill -TERM "${pid}" >> "${LOG_FILE}" 2>&1
+
+    count=0
+    while check_process "${pid}" && [ ${count} -lt 10 ]; do
+        sleep 1
+        count=$((count + 1))
+    done
+
+    if check_process "${pid}"; then
+        log_msg "进程未响应 TERM，改用 KILL"
+        kill -KILL "${pid}" >> "${LOG_FILE}" 2>&1
+        sleep 1
+    fi
+    rm -f "${PID_FILE}"
+    return 0
+}
+
+case "${1:-}" in
+    start)
+        start_process
+        ;;
+    stop)
+        stop_process
+        ;;
+    status)
+        if status; then
+            exit 0
+        fi
+        exit 3
+        ;;
+    *)
+        exit 1
+        ;;
+esac

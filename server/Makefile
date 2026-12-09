@@ -1,10 +1,11 @@
-.PHONY: build test fmt vet clean docker
+.PHONY: build test fmt vet clean docker fnos
 
 BINARY := bin/linksave-server
-VERSION ?= 0.1.0
+VERSION ?= $(shell cat build/version.txt)
+LDFLAGS := -s -w -X github.com/luguiyi/linksave-server/internal/httpapi.Version=$(VERSION)
 
 build:
-	go build -trimpath -ldflags "-s -w" -o $(BINARY) ./cmd/linksave-server
+	go build -trimpath -ldflags "$(LDFLAGS)" -o $(BINARY) ./cmd/linksave-server
 
 test:
 	go test ./...
@@ -20,3 +21,6 @@ clean:
 
 docker:
 	docker build -t linksave-server:$(VERSION) .
+
+fnos:
+	sh build/fnos/build-fnos.sh

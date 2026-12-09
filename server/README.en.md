@@ -6,6 +6,11 @@
 self-contained Go object server; LinkSave remains responsible for the V2 cloud
 layout, version arbitration, caching and conflict handling.
 
+It also ships a built-in **web console** (`http://host:port/`) for browsing,
+downloading and deleting cloud saves. HTML/CSS/JS are embedded into the binary
+with `//go:embed`, and queries use a runtime-generated pure-Go SQLite index, so
+deployment is still a single executable with no runtime asset directory.
+
 It is **not** a WebDAV server and it does not replace a WebDAV provider for
 existing deployments. The default LinkSave backend remains `kind = "webdav"`.
 
@@ -30,9 +35,37 @@ Endpoints:
 | DELETE | `/v1/objects?path=...` | delete file or empty directory |
 | POST | `/v1/objects/mkdir?path=...` | create directory and parents |
 | POST | `/v1/objects/move` | rename with optional overwrite |
+| GET | `/` | embedded web console |
+| GET | `/v1/web/overview` | console overview counters |
+| GET | `/v1/web/games` | game/unit list |
+| GET | `/v1/web/game?platform=&sha=` | one game with raw `meta.json` |
+| GET | `/v1/web/download?path=...` | download one object as an attachment |
+| DELETE | `/v1/web/game?platform=&sha=` | delete one whole game (requires `X-LinkSave-Web: 1`) |
 
 `path` is slash-separated, relative to the server `-root`, and must not contain
 absolute paths, `..`, empty segments or control characters.
+
+## Web console
+
+Open `http://127.0.0.1:8788/` (or the actual `-listen` address):
+
+- **Overview**: game/unit/file counts, storage usage, platform breakdown, recent updates and server information.
+- **Saves**: filter by platform, search by game name or SHA; inspect each game's `state`/`sav`/extra units with versions, devices, timestamps and file lists; download individual files; delete a whole game after typing its name to confirm.
+- **Files**: read-only browse of the cloud tree with per-file downloads.
+- **About**: server version, storage root, authentication state and API list.
+
+Authentication is the same HTTP Basic as the API: with `-username` set, both the
+console and the API require credentials; without it the console is anonymous
+and should only be exposed on loopback or a trusted network. Delete requests
+must carry `X-LinkSave-Web: 1` (the page sends it automatically) so a cross-site
+request cannot delete saves through cached Basic credentials. Deletes are
+irreversible; keep a backup.
+
+The LinkSave client's `remote_root` (for example `/linksave`) is a client-side
+namespace: the server looks for `layout.json` in `-root`, one level down, then
+two levels down to locate the cloud root automatically. Keep one LinkSave cloud
+per server `-root`; when several are found the lexically first one is used and a
+warning is shown.
 
 ## Build
 
@@ -77,10 +110,58 @@ Flags / environment:
 | `-max-body` | `LINKSAVE_SERVER_MAX_BODY` | `67108864` (64 MiB) |
 | `-tls-cert` | `LINKSAVE_SERVER_CERT` | empty |
 | `-tls-key` | `LINKSAVE_SERVER_KEY` | empty |
+| `-index` | `LINKSAVE_SERVER_INDEX` | `linksave-server.sqlite` next to the executable; `off` disables |
 
 `-tls-cert` and `-tls-key` must be supplied together. For a LAN or public
 deployment, put the server behind a TLS terminator or use these flags and
 configure LinkSave's `ca_cert` if the CA is private.
+
+## SQLite index
+
+The web console and `/v1/web/*` queries use a runtime-generated SQLite index
+(`modernc.org/sqlite`, **pure Go, no CGO**):
+
+- By default the database is `linksave-server.sqlite` **next to the server
+  executable**. The file and schema are created at startup, and the data is
+  built on the first web query.
+- `-index FILE` / `LINKSAVE_SERVER_INDEX` changes the path; `-index off`
+  disables the index and makes the console scan the filesystem instead.
+- The index is a **derived cache**: the cloud files remain the only source of
+  truth. Deleting the database is safe and the next query rebuilds it.
+- Server writes (`PUT`, `DELETE`, `MKCOL`, `MOVE`, whole-game delete) mark the
+  index dirty; the next query rebuilds it. External filesystem edits are picked
+  up after roughly 30 seconds.
+- If the executable directory is read-only (for example a systemd install in
+  `/usr/local/bin`), point `-index` at a writable directory. The systemd and
+  Docker examples in this repository already do that.
+- Index files found inside `-root` are hidden from the object API and file
+  browser. They are safe to exclude from backups; they can always be rebuilt.
+  A custom `-index` placed inside `-root` should use the default file name or
+  live outside the root, otherwise it is not hidden.
+
+## fnOS (Feiniu) package
+
+`build/fnos/` follows SaveContinue's fnOS packaging and produces one `.fpk`
+containing both architectures:
+
+```bash
+# Windows
+build\fnos\build-fnos.bat
+
+# Linux / macOS / Git Bash
+sh build/fnos/build-fnos.sh
+```
+
+The output is `dist/fnos/linksave.fpk`. It contains
+`linksave-server-amd64` and `linksave-server-arm64`; `cmd/main` picks one with
+`uname -m` at startup. The object store, SQLite index, logs and generated
+`server.env` live in fnOS's persistent `TRIM_PKGVAR`, so upgrades keep them.
+The first start generates an `admin` password and writes it to
+`credentials.txt`.
+
+Packaging needs `fnpack` (a Windows build is vendored as
+`build/fnos/fnpack-*`). See [build/fnos/README.md](build/fnos/README.md) for
+details.
 
 ## LinkSave configuration
 
@@ -121,14 +202,20 @@ so existing configurations keep working.
 
 - The server is a file-service process: run it as a dedicated user, with a
   dedicated `-root`, and do not expose it without authentication and TLS.
-- Path traversal is rejected; symlinks are not followed for regular objects.
-- Writes use a temp file + rename in the same directory.
+- Path traversal is rejected; symlinks used as the object itself are not followed. Do not place symlinks that escape the root inside `-root` (parent directories are an operator responsibility).
+- Writes use a temp file + rename in the same directory (atomic replace on
+  Unix; Windows has a small window when replacing an existing target).
 - `move` is atomic on one filesystem; an optional `overwrite` replaces the
   destination.
 - There is no built-in multi-user ACL. Use one server account per deployment or
   isolate storage roots.
 - LinkSave still enforces its own app layout, conflict detection and backups;
   the server only stores bytes.
+- The console can delete a whole game and has no recycle bin. Configure
+  `-username`/`-password` for any non-loopback deployment and never expose an
+  anonymous server to an untrusted network.
+- The console only reads the cloud layout; it never rewrites `layout.json` or
+  `meta.json`.
 
 ## Documentation
 
@@ -138,6 +225,6 @@ so existing configurations keep working.
 
 ## Versioning
 
-The server binary has its own `Version` (`internal/httpapi.Version`) and its own
-release cadence. It does **not** change LinkSave's CLI `protocol` or the V2
-cloud layout.
+The server binary has its own `Version` (`internal/httpapi.Version`, currently
+`0.3.0`) and its own release cadence. It does **not** change LinkSave's CLI
+`protocol` or the V2 cloud layout.

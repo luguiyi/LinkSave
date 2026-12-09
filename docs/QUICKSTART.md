@@ -84,23 +84,29 @@ go build -o bin/linksave-server ./cmd/linksave-server
 ## 3. 解析存档单元
 
 ```bash
-linksave resolve --platform GBA --emulator mgba --game "合金弹头" --json
+linksave resolve --platform GBA --game "合金弹头" --json
 ```
 
 ```json
 {"schema":"linksave/v1","protocol":1,"event":"result","action":"resolve","ok":true,
  "data":{
-   "unit":{"platform":"GBA","emulator":"mgba","game":"合金弹头","rom_sha256":"a06b…"},
+   "unit":{"platform":"GBA","emulator":"","scope":null,"game":"合金弹头","rom_sha256":"a06b…"},
    "models_source":"builtin",
+   "profile":"generic",
    "device_id":"rg34xx-a1b2c3d4",
-   "local":{"state_dir":"…/States/GBA/mgba/合金弹头","sav_path":"…/Saves/GBA/合金弹头.sav"},
-   "remote":{"game_dir":"GBA/a06b…","state_dir":"GBA/a06b…/state/mgba","sav_dir":"GBA/a06b…/sav"}}}
+   "local":{"state_dir":"…/states/GBA/合金弹头.state","sav_path":"…/saves/GBA/合金弹头.sav"},
+   "remote":{"game_dir":"GBA/a06b…","state_dir":"GBA/a06b…/state","sav_dir":"GBA/a06b…/sav"},
+   "units":[
+     {"kind":"state","local":"…/states/GBA/合金弹头.state","remote":"GBA/a06b…/state"},
+     {"kind":"sav","local":"…/saves/GBA/合金弹头.sav","remote":"GBA/a06b…/sav"}
+   ]}}
 ```
 
 - **不联网、不写盘**，可以对列表里的每个游戏调用。
 - `rom_sha256` 是云端身份；改名不改单元。
-- 省略 `--rom` 时会在 `<root>/Games/<platform>/` 下按游戏名找唯一 ROM；找不到或找到多个会以退出码 3 报错，这时传 `--rom`。
+- 省略 `--rom` 时会在 `<root>/roms/<platform>/` 下按游戏名找唯一 ROM；找不到或找到多个会以退出码 3 报错，这时传 `--rom`。
 - 配置存在时只读取 `[device].id`，不会因为配置缺失而失败。
+- 以上是默认 `generic` profile；linkSlot 卡需加 `--profile linkslot --data-dir linkSlot`，`units.state.scope=core` 的 profile 还要加 `--emulator <core>`。
 
 ---
 
@@ -108,10 +114,10 @@ linksave resolve --platform GBA --emulator mgba --game "合金弹头" --json
 
 ```bash
 # 联网对比
-linksave status --platform GBA --emulator mgba --game "合金弹头" --json
+linksave status --platform GBA --game "合金弹头" --json
 
 # 完全不访问网络，只看本地缓存
-linksave status --platform GBA --emulator mgba --game "合金弹头" --offline --json
+linksave status --platform GBA --game "合金弹头" --offline --json
 ```
 
 - 联网时看结果里的 `units` 数组：每个单元（`state`/`sav`）的 `result`、`version`、`cloud`/`local`。
@@ -123,7 +129,7 @@ linksave status --platform GBA --emulator mgba --game "合金弹头" --offline -
 ## 5. 同步
 
 ```bash
-linksave sync --platform GBA --emulator mgba --game "合金弹头" --json
+linksave sync --platform GBA --game "合金弹头" --json
 ```
 
 一次 `sync` 会：
@@ -165,7 +171,7 @@ linksave sync --platform GBA --emulator mgba --game "合金弹头" --json
 
 ```bash
 # 即时存档用本地覆盖云端，电池存档用云端覆盖本地
-linksave sync --platform GBA --emulator mgba --game "合金弹头" \
+linksave sync --platform GBA --game "合金弹头" \
   --resolve state=upload,sav=download --json
 ```
 
@@ -232,9 +238,9 @@ linksave sync --platform GBA --emulator mgba --game "合金弹头" \
 ```bash
 linksave version --json
 linksave config show --json
-linksave resolve --platform GBA --emulator mgba --game "合金弹头" --json
-linksave status  --platform GBA --emulator mgba --game "合金弹头" --json
-linksave sync    --platform GBA --emulator mgba --game "合金弹头" --json
+linksave resolve --platform GBA --game "合金弹头" --json
+linksave status  --platform GBA --game "合金弹头" --json
+linksave sync    --platform GBA --game "合金弹头" --json
 ```
 
 每一步都检查最后一条 `result` 和进程退出码；失败时优先看 `error`，`detail` 只用于展示。

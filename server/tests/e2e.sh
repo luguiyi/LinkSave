@@ -28,7 +28,8 @@ trap cleanup EXIT INT TERM
 [ -x "$LINKSAVE_BIN" ] || { echo "missing linksave binary: $LINKSAVE_BIN" >&2; exit 1; }
 
 mkdir -p "$ROOT/data" "$ROOT/sd/linksave/Config"
-"$SERVER_BIN" -listen "127.0.0.1:$PORT" -root "$ROOT/data" \
+LINKSAVE_SERVER_INDEX="$ROOT/index.sqlite" \
+	"$SERVER_BIN" -listen "127.0.0.1:$PORT" -root "$ROOT/data" \
 	-username alice -password secret >"$SERVER_LOG" 2>&1 &
 SERVER_PID=$!
 
@@ -96,6 +97,25 @@ rm -rf "$ROOT/sd/linksave/Config/cache"
 grep -q '"result":"ok"' "$ROOT/sync2.out" || { cat "$ROOT/sync2.out"; exit 1; }
 [ "$(cat "$ROOT/sd/states/GBA/Demo.state")" = "STATE-BYTES" ] || {
 	echo "state was not restored" >&2
+	exit 1
+}
+
+# Embedded web console + its read-only API (same Basic auth as the object API).
+curl -fsS -u alice:secret "http://127.0.0.1:$PORT/" | grep -q "LinkSave" || {
+	echo "web console is not served" >&2
+	exit 1
+}
+curl -fsS -u alice:secret "http://127.0.0.1:$PORT/assets/app.js" | grep -q "fetch" || {
+	echo "embedded app.js is not served" >&2
+	exit 1
+}
+OVERVIEW=$(curl -fsS -u alice:secret "http://127.0.0.1:$PORT/v1/web/overview")
+printf '%s' "$OVERVIEW" | grep -q '"games":1' || { echo "$OVERVIEW"; exit 1; }
+printf '%s' "$OVERVIEW" | grep -q '"units":' || { echo "$OVERVIEW"; exit 1; }
+GAMES=$(curl -fsS -u alice:secret "http://127.0.0.1:$PORT/v1/web/games")
+printf '%s' "$GAMES" | grep -q '"count":1' || { echo "$GAMES"; exit 1; }
+[ -f "$ROOT/index.sqlite" ] || {
+	echo "sqlite index was not created" >&2
 	exit 1
 }
 

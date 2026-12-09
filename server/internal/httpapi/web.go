@@ -1,0 +1,308 @@
+// Web management page and its JSON API.
+//
+// The page itself is embedded in the binary (see internal/webui); these
+// handlers only expose read-only catalog data plus a guarded "delete one
+// game" operation. All mutating UI requests must carry X-LinkSave-Web: 1 so a
+// cross-site page cannot trigger a Basic-auth-backed delete.
+
+package httpapi
+
+import (
+	"mime"
+	"net/http"
+	"path"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/luguiyi/linksave-server/internal/catalog"
+	"github.com/luguiyi/linksave-server/internal/webui"
+)
+
+const webCSRFHeader = "X-LinkSave-Web"
+
+const webCSP = "default-src 'self'; script-src 'self'; style-src 'self'; " +
+	"img-src 'self' data:; connect-src 'self'; base-uri 'none'; " +
+	"form-action 'none'; frame-ancestors 'none'"
+
+func (s *Server) registerWebRoutes() {
+	s.mux.HandleFunc("/v1/web/overview", s.auth(s.handleWebOverview))
+	s.mux.HandleFunc("/v1/web/games", s.auth(s.handleWebGames))
+	s.mux.HandleFunc("/v1/web/game", s.auth(s.handleWebGame))
+	s.mux.HandleFunc("/v1/web/download", s.auth(s.handleWebDownload))
+	s.mux.HandleFunc("/assets/", s.auth(s.handleWebAsset))
+	// The catch-all serves the SPA; unknown /v1/ paths still return JSON 404.
+	s.mux.HandleFunc("/", s.auth(s.handleWebIndex))
+}
+
+func (s *Server) handleWebIndex(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/v1/") {
+		writeError(w, http.StatusNotFound, "not_found", "unknown API endpoint")
+		return
+	}
+	if r.URL.Path == "/favicon.ico" {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		methodNotAllowed(w, "GET, HEAD")
+		return
+	}
+	setWebHeaders(w)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(webui.Index())
+	}
+}
+
+func (s *Server) handleWebAsset(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		methodNotAllowed(w, "GET, HEAD")
+		return
+	}
+	name := strings.TrimPrefix(r.URL.Path, "/assets/")
+	data, contentType, ok := webui.Asset(name)
+	if !ok {
+		writeError(w, http.StatusNotFound, "not_found", "asset not found")
+		return
+	}
+	setWebHeaders(w)
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", "private, max-age=600")
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(data)
+	}
+}
+
+func (s *Server) handleWebOverview(w http.ResponseWriter, r *http.Request) {
+	if !allowRead(w, r) {
+		return
+	}
+	games, layout, warnings, err := s.loadGames()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "io", err.Error())
+		return
+	}
+	summary := catalog.Summarize(games, warnings)
+	if summary.Warnings == nil {
+		summary.Warnings = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"version":      Version,
+		"root":         s.store.Root(),
+		"namespace":    s.webNamespace(games),
+		"auth":         s.username != "",
+		"max_body":     s.store.MaxBody(),
+		"layout":       layout,
+		"stats":        summary.Stats,
+		"platforms":    summary.Platforms,
+		"recent":       summary.Recent,
+		"warnings":     summary.Warnings,
+		"generated_at": time.Now().UTC().Format(time.RFC3339),
+	})
+}
+
+func (s *Server) handleWebGames(w http.ResponseWriter, r *http.Request) {
+	if !allowRead(w, r) {
+		return
+	}
+	games, layout, warnings, err := s.loadGames()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "io", err.Error())
+		return
+	}
+	if games == nil {
+		games = []catalog.Game{}
+	}
+	// The list endpoint stays small; raw meta.json is only returned by the
+	// per-game detail endpoint.
+	for i := range games {
+		for j := range games[i].Units {
+			games[i].Units[j].Meta = nil
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"count":    len(games),
+		"games":    games,
+		"layout":   layout,
+		"warnings": warnings,
+	})
+}
+
+func (s *Server) handleWebGame(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		s.handleWebGameDetail(w, r)
+	case http.MethodDelete:
+		s.handleWebGameDelete(w, r)
+	default:
+		methodNotAllowed(w, "GET, HEAD, DELETE")
+	}
+}
+
+func (s *Server) handleWebGameDetail(w http.ResponseWriter, r *http.Request) {
+	platform, sha, ok := webGameID(w, r)
+	if !ok {
+		return
+	}
+	game, layout, warnings, err := s.loadGame(platform, sha)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "io", err.Error())
+		return
+	}
+	if game == nil {
+		writeError(w, http.StatusNotFound, "not_found", "game not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"game":     game,
+		"layout":   layout,
+		"warnings": warnings,
+	})
+}
+
+func (s *Server) handleWebGameDelete(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get(webCSRFHeader) != "1" {
+		writeError(w, http.StatusForbidden, "forbidden",
+			"missing "+webCSRFHeader+": 1 header")
+		return
+	}
+	platform, sha, ok := webGameID(w, r)
+	if !ok {
+		return
+	}
+	game, _, _, err := s.loadGame(platform, sha)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "io", err.Error())
+		return
+	}
+	if game == nil {
+		writeError(w, http.StatusNotFound, "not_found", "game not found")
+		return
+	}
+	removed, removeErr := s.store.RemoveTree(game.Dir)
+	if removeErr != nil {
+		writeStoreError(w, removeErr)
+		return
+	}
+	if !removed {
+		writeError(w, http.StatusNotFound, "not_found", "game directory not found")
+		return
+	}
+	s.markIndexDirty()
+	if s.logger != nil {
+		s.logger.Printf("web: deleted game %s remote=%s", game.Dir, r.RemoteAddr)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"removed": game.Dir,
+	})
+}
+
+func (s *Server) handleWebDownload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		methodNotAllowed(w, "GET, HEAD")
+		return
+	}
+	rel := strings.TrimSpace(r.URL.Query().Get("path"))
+	if rel == "" {
+		writeError(w, http.StatusBadRequest, "bad_path", "path is required")
+		return
+	}
+	data, getErr := s.store.Get(rel)
+	if getErr != nil {
+		writeStoreError(w, getErr)
+		return
+	}
+	name := path.Base(rel)
+	disposition := mime.FormatMediaType("attachment", map[string]string{"filename": name})
+	if disposition == "" {
+		disposition = "attachment"
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", disposition)
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(data)
+	}
+}
+
+func (s *Server) loadGames() ([]catalog.Game, *catalog.LayoutInfo, []string, error) {
+	if s.index != nil {
+		games, layout, warnings, err := s.index.Games()
+		if err == nil {
+			return games, layout, warnings, nil
+		}
+		if s.logger != nil {
+			s.logger.Printf("sqlite index query failed, falling back to filesystem: %v", err)
+		}
+	}
+	return s.catalog.Games()
+}
+
+func (s *Server) loadGame(platform, sha string) (*catalog.Game, *catalog.LayoutInfo, []string, error) {
+	if s.index != nil {
+		game, layout, warnings, err := s.index.Game(platform, sha)
+		if err == nil {
+			return game, layout, warnings, nil
+		}
+		if s.logger != nil {
+			s.logger.Printf("sqlite index query failed, falling back to filesystem: %v", err)
+		}
+	}
+	return s.catalog.Game(platform, sha)
+}
+
+func (s *Server) webNamespace(games []catalog.Game) string {
+	if s.index != nil {
+		if namespace, err := s.index.Namespace(); err == nil {
+			return namespace
+		} else if s.logger != nil {
+			s.logger.Printf("sqlite index namespace failed: %v", err)
+		}
+	}
+	if len(games) > 0 {
+		return games[0].Namespace
+	}
+	return s.catalog.CloudRoot()
+}
+
+func allowRead(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		methodNotAllowed(w, "GET, HEAD")
+		return false
+	}
+	return true
+}
+
+func webGameID(w http.ResponseWriter, r *http.Request) (string, string, bool) {
+	platform := strings.TrimSpace(r.URL.Query().Get("platform"))
+	sha := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("sha")))
+	if !catalog.ValidPlatform(platform) {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid platform")
+		return "", "", false
+	}
+	if !catalog.IsSHA(sha) {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid sha256")
+		return "", "", false
+	}
+	return platform, sha, true
+}
+
+func setWebHeaders(w http.ResponseWriter) {
+	w.Header().Set("Content-Security-Policy", webCSP)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+}

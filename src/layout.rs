@@ -138,7 +138,7 @@ pub fn resolve(spec: &str) -> Result<LocalLayout> {
         return LocalLayout::parse(&text);
     }
     Err(LinkError::config(format!(
-        "--layout 取值为 linkslot 或一个布局 JSON 文件，收到 {spec:?}"
+        "--layout 取值为 linkslot、generic 或一个布局 JSON 文件，收到 {spec:?}"
     )))
 }
 

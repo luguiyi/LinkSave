@@ -75,7 +75,7 @@ pub const USAGE: &str = "\
   --models-file <文件>  自定义机种/核心表（JSON），覆盖内置表；见 docs/PROTOCOL.md
                     （与 --profile 同时出现时忽略；profile 优先）
                     也可用环境变量 LINKSAVE_MODELS_FILE
-  --layout <linkslot|文件>  本地布局根目录（linkslot 预设为 States/Saves/Games）；JSON 文件可覆盖
+  --layout <linkslot|generic|文件>  本地布局根目录（legacy；默认 profile 为 generic）；JSON 文件可覆盖
                     也可用环境变量 LINKSAVE_LAYOUT
   --rom <文件>     指定游戏 ROM 文件（按全文件 SHA-256 识别游戏）；省略时在 <root>/<games-root>/<平台>/ 下自动查找与 --game 同名的唯一 ROM
   --rom-sha256 <HEX>  直接给出 ROM 的 SHA-256（前端已有 identity 时跳过全文哈希）；与 --rom 互斥

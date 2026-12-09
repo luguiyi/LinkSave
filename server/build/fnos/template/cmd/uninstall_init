@@ -1,0 +1,5 @@
+#!/bin/bash
+# Run before uninstall: stop the server so it stops writing the object store.
+HERE="$(dirname "$0")"
+[ -x "${HERE}/main" ] && bash "${HERE}/main" stop || true
+exit 0

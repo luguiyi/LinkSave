@@ -1,4 +1,7 @@
 /bin/
 /dist/
 *.exe
+!build/fnos/fnpack-*.exe
 *.test
+linksave-server.sqlite
+linksave-server.sqlite-*

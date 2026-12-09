@@ -48,7 +48,7 @@ only suitable for a loopback development server. LinkSave sends the configured
 Returns `200` and:
 
 ```json
-{"ok":true,"service":"linksave-server","api":1,"version":"0.1.0"}
+{"ok":true,"service":"linksave-server","api":1,"version":"0.3.0"}
 ```
 
 Used as the LinkSave `probe()`.
@@ -74,7 +74,8 @@ Query flags:
 ### `PUT /v1/objects?path=PATH`
 
 Raw body. Parent directories must exist; the server writes via a temp file and
-rename. `201` created, `204` replaced, `409` missing parent, `413` too large.
+rename (atomic replace on Unix; Windows has a small window when replacing an
+existing target). `201` created, `204` replaced, `409` missing parent, `413` too large.
 
 ### `DELETE /v1/objects?path=PATH`
 
@@ -94,6 +95,39 @@ Creates the directory and parents. `201` created, `204` already exists.
 destination exists with `overwrite=false`. The client sends `overwrite=true` for
 LinkSave's upload temp-file commit; on `405/501/409` LinkSave falls back to a
 direct PUT (same as WebDAV).
+
+## Web console
+
+The server serves an embedded single-page console at `/` (HTML/CSS/JS are
+compiled into the binary) using the same HTTP Basic authentication as the API.
+It aggregates the cloud layout into these read-only JSON endpoints:
+
+Console queries use a local SQLite index (`modernc.org/sqlite`, pure Go). The
+index lives next to the server executable by default; use `-index` to move it or
+`-index off` to disable it. It is derived and rebuilds automatically.
+
+The server locates the client's `remote_root` (for example `/linksave`) by
+looking for `layout.json` in `-root`, one level down, then two levels down. Keep
+one LinkSave cloud per server `-root`.
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/v1/web/overview` | counters, platform breakdown, recent updates, server info |
+| GET | `/v1/web/games` | games grouped by platform + ROM SHA-256 |
+| GET | `/v1/web/game?platform=GBA&sha=...` | one game; units include raw `meta.json` |
+| GET | `/v1/web/download?path=...` | download one file as an attachment |
+
+The only write operation deletes a whole game:
+
+```text
+DELETE /v1/web/game?platform=GBA&sha=<64 hex>
+X-LinkSave-Web: 1
+```
+
+A missing `X-LinkSave-Web: 1` returns `403 forbidden`. The call removes the
+entire `<platform>/<sha256>` directory and cannot be undone; the page asks the
+operator to type the game name first. There is deliberately no single-file
+upload/replace: that would bypass LinkSave's version, hash and conflict checks.
 
 ## Errors
 

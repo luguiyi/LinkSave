@@ -1,0 +1,3 @@
+#!/bin/bash
+# Run before installation: nothing to do.
+exit 0

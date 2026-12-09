@@ -1,0 +1,3 @@
+#!/bin/bash
+# Run after uninstall: the data directory is kept by fnOS convention.
+exit 0

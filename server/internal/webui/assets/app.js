@@ -1,0 +1,3197 @@
+/*!
+ * LinkSave Web 管理页
+ * 纯原生 ES2020，无框架、无构建步骤。
+ * 页面受 CSP 限制：不使用内联脚本、内联样式或内联事件。
+ */
+(function () {
+  'use strict';
+
+  /* =========================================================================
+   * 常量与状态
+   * ========================================================================= */
+
+  const API = Object.freeze({
+    overview: '/v1/web/overview',
+    games: '/v1/web/games',
+    game: '/v1/web/game',
+    download: '/v1/web/download',
+    objects: '/v1/objects'
+  });
+
+  const ROUTE_META = Object.freeze({
+    overview: {
+      title: '概览',
+      subtitle: '查看云端存档规模、平台分布与最近同步活动。',
+      nav: 'overview'
+    },
+    saves: {
+      title: '存档库',
+      subtitle: '按游戏浏览云端存档，查看详情、下载文件或删除整游戏存档。',
+      nav: 'saves'
+    },
+    files: {
+      title: '文件',
+      subtitle: '只读浏览云端目录，下载存档文件。',
+      nav: 'files'
+    },
+    about: {
+      title: '关于',
+      subtitle: '服务信息、接口参考与项目链接。',
+      nav: 'about'
+    },
+    notfound: {
+      title: '页面不存在',
+      subtitle: '这个地址没有对应的管理页面。',
+      nav: ''
+    }
+  });
+
+  const UNIT_LABELS = Object.freeze({
+    state: '即时存档',
+    sav: '电池存档'
+  });
+
+  const ERROR_LABELS = Object.freeze({
+    auth: '需要登录',
+    bad_path: '路径无效',
+    not_found: '未找到资源',
+    body_too_large: '数据超过服务器上限',
+    bad_request: '请求无效',
+    method_not_allowed: '请求方法不受支持',
+    conflict: '操作冲突',
+    invalid_response: '服务端返回了无法识别的数据',
+    offline: '无法连接服务器'
+  });
+
+  const CONNECTION_META = Object.freeze({
+    checking: '检测中',
+    online: '在线',
+    offline: '离线',
+    auth: '需要登录'
+  });
+
+  const REPO_URL = 'https://github.com/luguiyi/LinkSave';
+  const WEB_GUARD_HEADER = 'X-LinkSave-Web';
+  const BOOLEAN_ATTRIBUTES = new Set([
+    'disabled',
+    'hidden',
+    'checked',
+    'selected',
+    'readonly',
+    'required',
+    'autofocus',
+    'multiple'
+  ]);
+
+  const API_REFERENCE = Object.freeze([
+    {
+      method: 'GET',
+      path: '/v1/web/overview',
+      desc: '读取服务信息、统计、平台分布、最近更新和运行提示。'
+    },
+    {
+      method: 'GET',
+      path: '/v1/web/games',
+      desc: '列出全部游戏、存档单元和文件摘要。'
+    },
+    {
+      method: 'GET',
+      path: '/v1/web/game?platform=…&sha=…',
+      desc: '读取单个游戏的单元、文件列表和 meta.json。'
+    },
+    {
+      method: 'GET',
+      path: '/v1/web/download?path=…',
+      desc: '下载指定云端文件，返回二进制内容。'
+    },
+    {
+      method: 'DELETE',
+      path: '/v1/web/game?platform=…&sha=…',
+      desc: '删除整游戏存档；请求头必须包含 X-LinkSave-Web: 1。'
+    },
+    {
+      method: 'GET',
+      path: '/v1/objects?path=…&list=1',
+      desc: '只读列出云端目录内容，用于文件浏览。'
+    }
+  ]);
+
+  const state = {
+    booted: false,
+    route: {
+      name: 'overview',
+      filePath: '',
+      filesPathError: ''
+    },
+    routeToken: 0,
+    refreshing: false,
+    connection: 'checking',
+    overview: null,
+    saves: {
+      games: [],
+      loaded: false
+    },
+    files: {
+      path: '',
+      entries: []
+    },
+    filters: {
+      query: '',
+      platform: 'all'
+    },
+    detail: {
+      open: false,
+      token: 0,
+      loading: false,
+      error: null,
+      platform: '',
+      sha: '',
+      game: null,
+      overlay: null,
+      refs: null,
+      returnFocus: null
+    },
+    confirm: {
+      open: false,
+      busy: false,
+      game: null,
+      expected: '',
+      kind: 'name',
+      overlay: null,
+      refs: null,
+      returnFocus: null
+    },
+    toastSeq: 0
+  };
+
+  let dom = {};
+
+  const numberFormatter = new Intl.NumberFormat('zh-CN');
+  const dateFormatter = new Intl.DateTimeFormat('zh-CN', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false
+  });
+  const nameCollator = new Intl.Collator('zh-CN', {
+    numeric: true,
+    sensitivity: 'base'
+  });
+
+  /* =========================================================================
+   * 基础工具
+   * ========================================================================= */
+
+  function isBlank(value) {
+    return value === null || value === undefined || value === '';
+  }
+
+  function blankDash(value) {
+    if (isBlank(value)) {
+      return '—';
+    }
+    return String(value);
+  }
+
+  function formatNumber(value) {
+    if (isBlank(value)) {
+      return '—';
+    }
+    const number = Number(value);
+    if (!Number.isFinite(number)) {
+      return '—';
+    }
+    return numberFormatter.format(number);
+  }
+
+  function formatBytes(value) {
+    if (isBlank(value)) {
+      return '—';
+    }
+    let number = Number(value);
+    if (!Number.isFinite(number) || number < 0) {
+      return '—';
+    }
+    const units = ['B', 'KiB', 'MiB', 'GiB'];
+    let index = 0;
+    while (number >= 1024 && index < units.length - 1) {
+      number /= 1024;
+      index += 1;
+    }
+    const maximumFractionDigits = index === 0 ? 0 : (number < 10 ? 1 : 0);
+    const formatted = new Intl.NumberFormat('zh-CN', {
+      maximumFractionDigits
+    }).format(number);
+    return `${formatted} ${units[index]}`;
+  }
+
+  function formatDateTime(value) {
+    if (isBlank(value)) {
+      return '—';
+    }
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) {
+      return '—';
+    }
+    return dateFormatter.format(date);
+  }
+
+  function dateTimeAttribute(value) {
+    if (isBlank(value)) {
+      return null;
+    }
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) {
+      return null;
+    }
+    return date.toISOString();
+  }
+
+  function formatVersion(value) {
+    if (isBlank(value)) {
+      return '—';
+    }
+    const number = Number(value);
+    if (!Number.isFinite(number) || number < 0) {
+      return '—';
+    }
+    return `v${numberFormatter.format(number)}`;
+  }
+
+  function asArray(value) {
+    return Array.isArray(value) ? value : [];
+  }
+
+  function rawPlatform(game) {
+    if (!game || typeof game !== 'object') {
+      return '';
+    }
+    return typeof game.platform === 'string' ? game.platform : '';
+  }
+
+  function displayPlatform(value) {
+    return typeof value === 'string' && value.trim() !== '' ? value : '未知平台';
+  }
+
+  function rawGameName(game) {
+    if (!game || typeof game !== 'object') {
+      return '';
+    }
+    return typeof game.game === 'string' ? game.game : '';
+  }
+
+  function displayGameName(game) {
+    const name = rawGameName(game);
+    return name.trim() === '' ? '未知游戏' : name;
+  }
+
+  function rawSha(game) {
+    if (!game || typeof game !== 'object') {
+      return '';
+    }
+    return typeof game.rom_sha256 === 'string' ? game.rom_sha256 : '';
+  }
+
+  function shortSha(value, length) {
+    if (typeof value !== 'string' || value === '') {
+      return '—';
+    }
+    return value.slice(0, length || 8);
+  }
+
+  function unitLabel(value) {
+    if (typeof value === 'string' && UNIT_LABELS[value]) {
+      return UNIT_LABELS[value];
+    }
+    return typeof value === 'string' && value !== '' ? value : '未知单元';
+  }
+
+  function gameUnits(game) {
+    return game && Array.isArray(game.units) ? game.units : [];
+  }
+
+  function gameFilesCount(game) {
+    return gameUnits(game).reduce((total, unit) => {
+      return total + (unit && Array.isArray(unit.files) ? unit.files.length : 0);
+    }, 0);
+  }
+
+  function gameBytes(game) {
+    if (!game || typeof game !== 'object') {
+      return null;
+    }
+    if (!isBlank(game.bytes) && Number.isFinite(Number(game.bytes))) {
+      return Number(game.bytes);
+    }
+    const units = gameUnits(game);
+    if (!units.length) {
+      return null;
+    }
+    return units.reduce((total, unit) => {
+      const size = Number(unit && unit.bytes);
+      return total + (Number.isFinite(size) && size >= 0 ? size : 0);
+    }, 0);
+  }
+
+  function gameUpdatedAt(game) {
+    if (game && !isBlank(game.updated_at)) {
+      return game.updated_at;
+    }
+    const units = gameUnits(game);
+    for (let index = 0; index < units.length; index += 1) {
+      if (units[index] && !isBlank(units[index].updated_at)) {
+        return units[index].updated_at;
+      }
+    }
+    return '';
+  }
+
+  function scopeText(value) {
+    return typeof value === 'string' && value !== '' ? value : '—';
+  }
+
+  function deviceText(value) {
+    return typeof value === 'string' && value !== '' ? value : '—';
+  }
+
+  function normalizeCloudPathInput(value) {
+    if (value === null || value === undefined) {
+      return { ok: true, path: '' };
+    }
+    if (typeof value !== 'string') {
+      return { ok: false, error: '路径参数必须是文本。' };
+    }
+    if (value.includes('\0')) {
+      return { ok: false, error: '路径中包含无效字符。' };
+    }
+    if (value.includes('\\')) {
+      return { ok: false, error: '路径不能包含反斜杠。' };
+    }
+    const trimmed = value.replace(/^\/+/, '').replace(/\/+$/, '');
+    if (trimmed === '') {
+      return { ok: true, path: '' };
+    }
+    const parts = trimmed.split('/').filter((part) => part !== '');
+    if (!parts.length) {
+      return { ok: true, path: '' };
+    }
+    if (parts.some((part) => part === '.' || part === '..')) {
+      return { ok: false, error: '路径不能包含 . 或 .. 片段。' };
+    }
+    return { ok: true, path: parts.join('/') };
+  }
+
+  function joinCloudPath(base, name) {
+    const left = typeof base === 'string' ? base.replace(/\/+$/, '') : '';
+    const right = typeof name === 'string' ? name.replace(/^\/+/, '') : '';
+    if (left === '') {
+      return right;
+    }
+    if (right === '') {
+      return left;
+    }
+    return `${left}/${right}`;
+  }
+
+  function parentCloudPath(path) {
+    if (typeof path !== 'string' || path === '') {
+      return '';
+    }
+    const index = path.lastIndexOf('/');
+    return index < 0 ? '' : path.slice(0, index);
+  }
+
+  function filesHash(path) {
+    if (!path) {
+      return '#/files';
+    }
+    return `#/files?${new URLSearchParams({ path }).toString()}`;
+  }
+
+  function downloadHref(path) {
+    return `${API.download}?${new URLSearchParams({ path }).toString()}`;
+  }
+
+  function formatMetaValue(value) {
+    if (value === null || value === undefined) {
+      return '—';
+    }
+    if (typeof value === 'string') {
+      return value === '' ? '—' : value;
+    }
+    if (typeof value === 'number' || typeof value === 'boolean') {
+      return String(value);
+    }
+    if (Array.isArray(value)) {
+      return `[${value.length} 项]`;
+    }
+    if (typeof value === 'object') {
+      return `{${Object.keys(value).length} 个字段}`;
+    }
+    return String(value);
+  }
+
+  function metaJSON(value) {
+    if (!value || typeof value !== 'object') {
+      return null;
+    }
+    try {
+      return JSON.stringify(value, null, 2);
+    } catch (error) {
+      return null;
+    }
+  }
+
+  function createElement(tag, attributes) {
+    const node = document.createElement(tag);
+    if (!attributes) {
+      return node;
+    }
+    Object.keys(attributes).forEach((key) => {
+      const value = attributes[key];
+      if (value === null || value === undefined) {
+        return;
+      }
+      if (key === 'class') {
+        node.className = String(value);
+        return;
+      }
+      if (key === 'text') {
+        node.textContent = String(value);
+        return;
+      }
+      if (key === 'dataset') {
+        Object.keys(value).forEach((datasetKey) => {
+          if (value[datasetKey] !== null && value[datasetKey] !== undefined) {
+            node.dataset[datasetKey] = String(value[datasetKey]);
+          }
+        });
+        return;
+      }
+      if (key === 'value') {
+        node.value = value;
+        return;
+      }
+      if (key === 'style' || /^on/i.test(key)) {
+        throw new Error('管理页不允许内联样式或内联事件属性。');
+      }
+      if (BOOLEAN_ATTRIBUTES.has(key)) {
+        if (value) {
+          node.setAttribute(key, '');
+        } else {
+          node.removeAttribute(key);
+        }
+        return;
+      }
+      node.setAttribute(key, value === true ? '' : String(value));
+    });
+    return node;
+  }
+
+  function appendChildren(parent) {
+    const children = Array.prototype.slice.call(arguments, 1);
+    children.forEach((child) => {
+      if (child === null || child === undefined || child === false) {
+        return;
+      }
+      if (Array.isArray(child)) {
+        appendChildren.apply(null, [parent].concat(child));
+        return;
+      }
+      if (child instanceof Node) {
+        parent.appendChild(child);
+        return;
+      }
+      parent.appendChild(document.createTextNode(String(child)));
+    });
+  }
+
+  function h(tag, attributes) {
+    const node = createElement(tag, attributes);
+    appendChildren.apply(null, [node].concat(Array.prototype.slice.call(arguments, 2)));
+    return node;
+  }
+
+  function fragment() {
+    const node = document.createDocumentFragment();
+    appendChildren.apply(null, [node].concat(Array.prototype.slice.call(arguments)));
+    return node;
+  }
+
+  function textNode(tag, className, text) {
+    return h(tag, { class: className, text });
+  }
+
+  function platformBadge(value) {
+    return h('span', { class: 'badge badge-platform', text: displayPlatform(value) });
+  }
+
+  function versionBadge(value) {
+    return h('span', { class: 'badge badge-version', text: formatVersion(value) });
+  }
+
+  function statusPill(text, kind) {
+    const className = kind ? `status-pill ${kind}` : 'status-pill';
+    return h('span', { class: className, text });
+  }
+
+  function pageHead(title, subtitle, actions) {
+    const heading = h('div', { class: 'page-heading' },
+      h('h1', { class: 'page-title', text: title }),
+      h('p', { class: 'page-subtitle', text: subtitle })
+    );
+    return h('header', { class: 'page-head' },
+      heading,
+      actions ? h('div', { class: 'page-actions' }, actions) : null
+    );
+  }
+
+  function skeletonLine(widthClass, extraClass) {
+    const className = `skeleton skeleton-line ${widthClass}${extraClass ? ` ${extraClass}` : ''}`;
+    return h('div', { class: className, 'aria-hidden': 'true' });
+  }
+
+  function loadingLabel(text) {
+    return h('p', { class: 'sr-only', role: 'status', text });
+  }
+
+  function buildEmptyState(options) {
+    const actions = asArray(options.actions);
+    return h('div', { class: 'empty-state' },
+      h('div', { class: 'empty-mark', 'aria-hidden': 'true', text: options.mark || '◇' }),
+      h('h2', { class: 'empty-title', text: options.title || '暂无内容' }),
+      h('p', { class: 'empty-text', text: options.text || '' }),
+      actions.length ? h('div', { class: 'empty-actions' }, actions) : null
+    );
+  }
+
+  function buildInfoRow(label, valueNode) {
+    return h('div', { class: 'info-row' },
+      h('dt', { class: 'info-label', text: label }),
+      h('dd', { class: 'info-value' },
+        valueNode instanceof Node ? valueNode : String(valueNode)
+      )
+    );
+  }
+
+  function apiError(message, options) {
+    const error = new Error(message);
+    const settings = options || {};
+    error.name = 'ApiError';
+    error.code = settings.code || '';
+    error.detail = settings.detail || '';
+    error.status = settings.status || 0;
+    error.auth = Boolean(settings.auth);
+    error.offline = Boolean(settings.offline);
+    return error;
+  }
+
+  function describeError(error) {
+    if (error && (error.auth || error.status === 401)) {
+      return {
+        kind: 'auth',
+        icon: '锁',
+        title: '需要登录',
+        message: '此服务要求 HTTP Basic 认证。请在浏览器弹出的登录框中输入用户名和密码，然后重新加载页面。',
+        code: 'HTTP 401'
+      };
+    }
+    if (error && (error.offline || error.code === 'offline')) {
+      return {
+        kind: 'offline',
+        icon: '!',
+        title: '无法连接服务器',
+        message: '请确认 linksave-server 正在运行，并检查当前网络能否访问该服务。',
+        code: error.code || 'offline'
+      };
+    }
+    const code = error && error.code ? String(error.code) : '';
+    const label = ERROR_LABELS[code] || '';
+    const detail = error && error.detail ? String(error.detail) : '';
+    let message = detail || (error && error.message ? String(error.message) : '请稍后重试。');
+    if (label && message.indexOf(label) !== 0) {
+      message = `${label}：${message}`;
+    }
+    if (!message) {
+      message = '请稍后重试。';
+    }
+    return {
+      kind: 'error',
+      icon: '!',
+      title: '加载失败',
+      message,
+      code: code || (error && error.status ? `HTTP ${error.status}` : '')
+    };
+  }
+
+  /* =========================================================================
+   * 网络层
+   * ========================================================================= */
+
+  function buildURL(path, query) {
+    if (!query) {
+      return path;
+    }
+    const params = new URLSearchParams();
+    Object.keys(query).forEach((key) => {
+      const value = query[key];
+      if (value !== null && value !== undefined) {
+        params.set(key, String(value));
+      }
+    });
+    const encoded = params.toString();
+    return encoded === '' ? path : `${path}?${encoded}`;
+  }
+
+  async function requestJSON(path, options) {
+    const settings = options || {};
+    const method = settings.method || 'GET';
+    const headers = { Accept: 'application/json' };
+    if (method === 'DELETE') {
+      headers[WEB_GUARD_HEADER] = '1';
+    }
+    let response;
+    try {
+      response = await fetch(buildURL(path, settings.query), {
+        method,
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers
+      });
+    } catch (error) {
+      if (error && error.name === 'AbortError') {
+        throw error;
+      }
+      setConnection('offline');
+      throw apiError('无法连接服务器。', {
+        code: 'offline',
+        offline: true
+      });
+    }
+
+    if (response.status === 401) {
+      setConnection('auth');
+      throw apiError('需要 HTTP Basic 登录。', {
+        status: 401,
+        code: 'auth',
+        auth: true,
+        detail: '需要 HTTP Basic 登录'
+      });
+    }
+
+    setConnection('online');
+    let raw = '';
+    try {
+      raw = await response.text();
+    } catch (error) {
+      throw apiError('读取服务端响应失败。', {
+        status: response.status,
+        code: 'invalid_response'
+      });
+    }
+
+    let payload = null;
+    if (raw.trim() !== '') {
+      try {
+        payload = JSON.parse(raw);
+      } catch (error) {
+        if (response.ok) {
+          throw apiError('服务端返回了无法解析的 JSON 数据。', {
+            status: response.status,
+            code: 'invalid_response'
+          });
+        }
+      }
+    }
+
+    if (!response.ok) {
+      const code = payload && typeof payload.error === 'string' ? payload.error : '';
+      const detail = payload && typeof payload.detail === 'string' ? payload.detail : '';
+      throw apiError(detail || `请求失败（HTTP ${response.status}）。`, {
+        status: response.status,
+        code,
+        detail
+      });
+    }
+
+    if (!payload || typeof payload !== 'object') {
+      throw apiError('服务端返回的数据为空或格式不正确。', {
+        status: response.status,
+        code: 'invalid_response'
+      });
+    }
+    if (payload.ok === false) {
+      const code = typeof payload.error === 'string' ? payload.error : '';
+      const detail = typeof payload.detail === 'string' ? payload.detail : '';
+      throw apiError(detail || '请求没有完成。', { code, detail });
+    }
+    return payload;
+  }
+
+  const api = Object.freeze({
+    async getOverview() {
+      return requestJSON(API.overview);
+    },
+    async getGames() {
+      const payload = await requestJSON(API.games);
+      if (!Array.isArray(payload.games)) {
+        throw apiError('游戏列表格式不正确。', { code: 'invalid_response' });
+      }
+      return payload;
+    },
+    async getGame(platform, sha) {
+      const payload = await requestJSON(API.game, {
+        query: { platform, sha }
+      });
+      if (!payload.game || typeof payload.game !== 'object') {
+        throw apiError('游戏详情格式不正确。', { code: 'invalid_response' });
+      }
+      return payload;
+    },
+    async deleteGame(platform, sha) {
+      return requestJSON(API.game, {
+        method: 'DELETE',
+        query: { platform, sha }
+      });
+    },
+    async listObjects(path) {
+      const payload = await requestJSON(API.objects, {
+        query: { path, list: 1 }
+      });
+      if (!Array.isArray(payload.entries)) {
+        throw apiError('目录列表格式不正确。', { code: 'invalid_response' });
+      }
+      return payload.entries;
+    }
+  });
+
+  /* =========================================================================
+   * 页头、提示、连接状态
+   * ========================================================================= */
+
+  function setConnection(status) {
+    if (!CONNECTION_META[status] || state.connection === status) {
+      return;
+    }
+    state.connection = status;
+    if (!dom.connectionStatus) {
+      return;
+    }
+    dom.connectionStatus.dataset.state = status;
+    dom.connectionStatus.setAttribute('title', `连接状态：${CONNECTION_META[status]}`);
+    if (dom.connectionLabel) {
+      dom.connectionLabel.textContent = CONNECTION_META[status];
+    }
+  }
+
+  function setRefreshing(value) {
+    state.refreshing = Boolean(value);
+    if (!dom.refreshButton) {
+      return;
+    }
+    dom.refreshButton.disabled = state.refreshing;
+    dom.refreshButton.classList.toggle('is-spinning', state.refreshing);
+    if (state.refreshing) {
+      dom.refreshButton.setAttribute('aria-busy', 'true');
+    } else {
+      dom.refreshButton.removeAttribute('aria-busy');
+    }
+  }
+
+  function setActiveNav(navName) {
+    asArray(dom.navLinks).forEach((link) => {
+      if (link.dataset.nav === navName && navName !== '') {
+        link.setAttribute('aria-current', 'page');
+      } else {
+        link.removeAttribute('aria-current');
+      }
+    });
+  }
+
+  function routeTitle() {
+    const meta = ROUTE_META[state.route.name] || ROUTE_META.notfound;
+    return meta.title;
+  }
+
+  function setDocumentTitle(title) {
+    document.title = title ? `${title} · LinkSave` : 'LinkSave';
+  }
+
+  function announce(message) {
+    if (!dom.routeAnnouncer) {
+      return;
+    }
+    dom.routeAnnouncer.textContent = message;
+  }
+
+  function removeToast(toast) {
+    if (toast && toast.parentNode) {
+      toast.parentNode.removeChild(toast);
+    }
+  }
+
+  function showToast(message, type) {
+    if (!dom.toastRegion) {
+      return;
+    }
+    const kind = type === 'error' || type === 'info' ? type : 'success';
+    const icons = { success: '✓', error: '!', info: 'i' };
+    const toast = h('div', {
+      class: `toast is-${kind}`,
+      role: kind === 'error' ? 'alert' : 'status'
+    },
+      h('span', { class: 'toast-icon', 'aria-hidden': 'true', text: icons[kind] }),
+      h('p', { class: 'toast-body', text: String(message || '') }),
+      h('button', {
+        class: 'toast-close',
+        type: 'button',
+        'aria-label': '关闭提示',
+        text: '×'
+      })
+    );
+    const closeButton = toast.querySelector('.toast-close');
+    const timer = window.setTimeout(() => removeToast(toast), 4800);
+    closeButton.addEventListener('click', () => {
+      window.clearTimeout(timer);
+      removeToast(toast);
+    });
+    dom.toastRegion.appendChild(toast);
+    state.toastSeq += 1;
+    const toasts = dom.toastRegion.querySelectorAll('.toast');
+    if (toasts.length > 4) {
+      removeToast(toasts[0]);
+    }
+  }
+
+  async function copyText(text) {
+    if (!text) {
+      showToast('没有可复制的内容。', 'error');
+      return;
+    }
+    let copied = false;
+    if (navigator.clipboard && window.isSecureContext) {
+      try {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      } catch (error) {
+        copied = false;
+      }
+    }
+    if (!copied) {
+      const previousFocus = document.activeElement;
+      const helper = h('textarea', {
+        class: 'clipboard-helper',
+        readonly: true,
+        tabindex: '-1',
+        'aria-hidden': 'true'
+      });
+      helper.value = text;
+      document.body.appendChild(helper);
+      try {
+        helper.focus();
+        helper.select();
+        copied = document.execCommand('copy');
+      } catch (error) {
+        copied = false;
+      }
+      helper.remove();
+      if (previousFocus && typeof previousFocus.focus === 'function') {
+        previousFocus.focus();
+      }
+    }
+    if (copied) {
+      showToast('SHA-256 已复制。', 'success');
+    } else {
+      showToast('复制失败，请手动选择 SHA-256 文本。', 'error');
+    }
+  }
+
+  /* =========================================================================
+   * 通用骨架与错误页
+   * ========================================================================= */
+
+  function skeletonPageHead(title, subtitle) {
+    return pageHead(title, subtitle);
+  }
+
+  function buildOverviewSkeleton() {
+    const stats = h('div', { class: 'skeleton-stats' });
+    for (let index = 0; index < 4; index += 1) {
+      stats.appendChild(h('div', { class: 'skeleton-stat' },
+        skeletonLine('sk-30'),
+        h('div', { class: 'skeleton skeleton-title sk-70' }),
+        skeletonLine('sk-45', 'is-sm')
+      ));
+    }
+    const main = h('div', { class: 'overview-main' },
+      h('div', { class: 'skeleton-panel' },
+        h('div', { class: 'skeleton skeleton-title sk-30' }),
+        skeletonLine('sk-100'),
+        skeletonLine('sk-90'),
+        skeletonLine('sk-75')
+      ),
+      h('div', { class: 'skeleton-panel' },
+        h('div', { class: 'skeleton skeleton-title sk-35' }),
+        skeletonLine('sk-100'),
+        skeletonLine('sk-85'),
+        skeletonLine('sk-65')
+      )
+    );
+    const side = h('div', { class: 'overview-side' },
+      h('div', { class: 'skeleton-panel' },
+        h('div', { class: 'skeleton skeleton-title sk-40' }),
+        skeletonLine('sk-100'),
+        skeletonLine('sk-100'),
+        skeletonLine('sk-60')
+      )
+    );
+    return h('div', { class: 'route-page' },
+      skeletonPageHead('概览', ROUTE_META.overview.subtitle),
+      loadingLabel('正在加载概览…'),
+      stats,
+      h('div', { class: 'overview-layout' }, main, side)
+    );
+  }
+
+  function buildRouteErrorPage(routeName, error, extraActions) {
+    const meta = ROUTE_META[routeName] || ROUTE_META.notfound;
+    const info = describeError(error);
+    const actions = [];
+    if (info.kind === 'auth') {
+      actions.push(h('button', {
+        class: 'btn btn-primary',
+        type: 'button',
+        'data-action': 'reload-page',
+        text: '重新加载'
+      }));
+      actions.push(h('button', {
+        class: 'btn',
+        type: 'button',
+        'data-action': 'retry-route',
+        text: '重试'
+      }));
+    } else {
+      actions.push(h('button', {
+        class: 'btn btn-primary',
+        type: 'button',
+        'data-action': 'retry-route',
+        text: '重试'
+      }));
+    }
+    asArray(extraActions).forEach((action) => actions.push(action));
+    const panelClass = info.kind === 'auth' ? 'state-panel is-auth' : 'state-panel is-danger';
+    return h('div', { class: 'route-page' },
+      pageHead(meta.title, meta.subtitle),
+      h('div', { class: panelClass },
+        h('div', { class: 'state-icon', 'aria-hidden': 'true', text: info.icon }),
+        h('h2', { class: 'state-title', text: info.title }),
+        h('p', { class: 'state-message', text: info.message }),
+        info.code ? h('p', { class: 'state-code', text: `错误代码：${info.code}` }) : null,
+        h('div', { class: 'state-actions' }, actions)
+      )
+    );
+  }
+
+  function buildFilesPathErrorPage(message) {
+    return buildRouteErrorPage('files', apiError(message, { code: 'bad_path' }), [
+      h('a', { class: 'btn', href: '#/files', text: '返回根目录' })
+    ]);
+  }
+
+  /* =========================================================================
+   * 概览页
+   * ========================================================================= */
+
+  function buildStatCard(options) {
+    return h('article', { class: `stat-card${options.tone ? ` ${options.tone}` : ''}` },
+      h('div', { class: 'stat-top' },
+        h('span', { class: 'stat-label', text: options.label }),
+        h('span', {
+          class: 'stat-symbol',
+          'aria-hidden': 'true',
+          text: options.symbol
+        })
+      ),
+      h('p', { class: 'stat-value', text: options.value }),
+      h('p', { class: 'stat-hint', text: options.hint })
+    );
+  }
+
+  function buildWarnings(warnings) {
+    const items = asArray(warnings)
+      .filter((warning) => typeof warning === 'string' && warning.trim() !== '')
+      .map((warning) => h('li', { text: warning }));
+    if (!items.length) {
+      return null;
+    }
+    return h('section', { class: 'warnings-banner', 'aria-label': '运行提示' },
+      h('span', { class: 'warnings-icon', 'aria-hidden': 'true', text: '!' }),
+      h('div', { class: 'warnings-content' },
+        h('p', { class: 'warnings-title', text: `运行提示（${items.length}）` }),
+        h('ul', { class: 'warnings-list' }, items)
+      )
+    );
+  }
+
+  function buildPlatformPanel(platforms) {
+    const list = h('ul', { class: 'platform-list' });
+    if (!platforms.length) {
+      return h('section', { class: 'card section-card' },
+        h('div', { class: 'card-head' },
+          h('div', { class: 'card-heading' },
+            h('h2', { class: 'card-title', text: '平台分布' }),
+            h('p', { class: 'card-subtitle', text: '按平台统计云端存档规模。' })
+          )
+        ),
+        h('div', { class: 'inline-empty', text: '暂无平台数据。' })
+      );
+    }
+    const maxUnits = platforms.reduce((max, item) => {
+      const units = Number(item && item.units);
+      return Number.isFinite(units) && units > max ? units : max;
+    }, 1);
+    platforms.forEach((platform) => {
+      const item = platform && typeof platform === 'object' ? platform : {};
+      const name = displayPlatform(item.name);
+      const units = Number.isFinite(Number(item.units)) ? Number(item.units) : 0;
+      list.appendChild(h('li', { class: 'platform-item' },
+        h('div', { class: 'platform-line' },
+          h('span', { class: 'platform-name', text: name }),
+          h('span', {
+            class: 'platform-numbers',
+            text: `${formatNumber(item.games)} 个游戏 · ${formatNumber(item.units)} 个单元`
+              + ` · ${formatNumber(item.files)} 个文件`
+          }),
+          h('span', { class: 'platform-size', text: formatBytes(item.bytes) })
+        ),
+        h('progress', {
+          class: 'platform-progress',
+          value: Math.min(Math.max(units, 0), maxUnits || 1),
+          max: maxUnits || 1,
+          'aria-label': `${name} 平台的存档单元数量`
+        })
+      ));
+    });
+    return h('section', { class: 'card section-card' },
+      h('div', { class: 'card-head' },
+        h('div', { class: 'card-heading' },
+          h('h2', { class: 'card-title', text: '平台分布' }),
+          h('p', { class: 'card-subtitle', text: '按平台统计云端存档规模。' })
+        )
+      ),
+      list
+    );
+  }
+
+  function buildRecentPanel(recent) {
+    const items = asArray(recent).filter((item) => item && typeof item === 'object');
+    let content;
+    if (!items.length) {
+      content = h('div', { class: 'inline-empty', text: '还没有最近更新记录。' });
+    } else {
+      const list = h('ul', { class: 'recent-list' });
+      items.forEach((entry) => {
+        const updatedAt = dateTimeAttribute(entry.updated_at);
+        const gameName = displayGameName({ game: entry.game });
+        list.appendChild(h('li', { class: 'recent-item' },
+          h('div', { class: 'recent-main' },
+            platformBadge(entry.platform),
+            h('span', { class: 'recent-game', text: gameName }),
+            h('span', { class: 'recent-unit', text: unitLabel(entry.unit) }),
+            versionBadge(entry.version)
+          ),
+          h('div', { class: 'recent-detail' },
+            h('span', { class: 'recent-device', text: `设备：${deviceText(entry.device_id)}` }),
+            h('time', {
+              class: 'recent-time',
+              text: formatDateTime(entry.updated_at),
+              datetime: updatedAt
+            })
+          )
+        ));
+      });
+      content = list;
+    }
+    return h('section', { class: 'card section-card' },
+      h('div', { class: 'card-head' },
+        h('div', { class: 'card-heading' },
+          h('h2', { class: 'card-title', text: '最近更新' }),
+          h('p', { class: 'card-subtitle', text: '最近同步的云端存档单元。' })
+        ),
+        h('a', {
+          class: 'text-link',
+          href: '#/saves',
+          text: '查看存档库 →'
+        })
+      ),
+      content
+    );
+  }
+
+  function buildServicePanel(overview) {
+    const data = overview && typeof overview === 'object' ? overview : {};
+    const layout = data.layout && typeof data.layout === 'object' ? data.layout : null;
+    const layoutUnits = layout && Array.isArray(layout.units) ? layout.units : [];
+    const authValue = data.auth
+      ? statusPill('已启用 HTTP Basic', 'is-ok')
+      : statusPill('未启用认证', 'is-muted');
+    const rootNode = h('code', { class: 'mono break-anywhere', text: blankDash(data.root) });
+    const layoutValue = layout
+      ? h('div', {},
+        h('span', { text: `${displayPlatform(layout.app)} · 版本 ${layout.layout ?? '—'}` }),
+        layoutUnits.length
+          ? h('div', { class: 'layout-units' },
+            layoutUnits.map((unit) => h('span', {
+              class: 'badge badge-neutral',
+              text: String(unit)
+            })))
+          : null
+      )
+      : statusPill('未找到 layout.json', 'is-warn');
+    return h('section', { class: 'card section-card' },
+      h('div', { class: 'card-head' },
+        h('div', { class: 'card-heading' },
+          h('h2', { class: 'card-title', text: '服务信息' }),
+          h('p', { class: 'card-subtitle', text: '来自当前连接的 linksave-server。' })
+        )
+      ),
+      h('dl', { class: 'info-list' },
+        buildInfoRow('根目录', rootNode),
+        buildInfoRow('服务版本', blankDash(data.version)),
+        buildInfoRow('认证状态', authValue),
+        buildInfoRow('单文件上限', formatBytes(data.max_body)),
+        buildInfoRow('云端布局', layoutValue)
+      ),
+      h('p', {
+        class: 'service-note',
+        text: '页面只读取服务端公开的 Web API；删除操作需要二次输入确认。'
+      })
+    );
+  }
+
+  function renderOverviewPage(data) {
+    const overview = data && typeof data === 'object' ? data : {};
+    const stats = overview.stats && typeof overview.stats === 'object' ? overview.stats : {};
+    const platforms = asArray(overview.platforms)
+      .filter((platform) => platform && typeof platform === 'object');
+    const recent = asArray(overview.recent)
+      .filter((entry) => entry && typeof entry === 'object');
+    const root = h('div', { class: 'route-page' });
+    root.appendChild(pageHead(
+      '概览',
+      ROUTE_META.overview.subtitle,
+      [h('a', { class: 'btn btn-ghost btn-sm', href: '#/saves', text: '打开存档库' })]
+    ));
+    const warnings = buildWarnings(overview.warnings);
+    if (warnings) {
+      root.appendChild(warnings);
+    }
+    root.appendChild(h('div', { class: 'stats-grid' },
+      buildStatCard({
+        label: '游戏',
+        value: formatNumber(stats.games),
+        hint: '云端已收录的游戏',
+        symbol: '游',
+        tone: ''
+      }),
+      buildStatCard({
+        label: '单元',
+        value: formatNumber(stats.units),
+        hint: '即时存档与电池存档',
+        symbol: '存',
+        tone: 'tone-blue'
+      }),
+      buildStatCard({
+        label: '文件',
+        value: formatNumber(stats.files),
+        hint: '可下载的云端文件',
+        symbol: '件',
+        tone: 'tone-gold'
+      }),
+      buildStatCard({
+        label: '占用',
+        value: formatBytes(stats.bytes),
+        hint: '云端存档总大小',
+        symbol: '占',
+        tone: 'tone-slate'
+      })
+    ));
+    root.appendChild(h('div', { class: 'overview-layout' },
+      h('div', { class: 'overview-main' },
+        buildPlatformPanel(platforms),
+        buildRecentPanel(recent)
+      ),
+      h('div', { class: 'overview-side' },
+        buildServicePanel(overview)
+      )
+    ));
+    return root;
+  }
+
+  /* =========================================================================
+   * 存档库
+   * ========================================================================= */
+
+  function platformsFromGames(games) {
+    const counts = new Map();
+    games.forEach((game) => {
+      const platform = rawPlatform(game);
+      if (platform === '') {
+        return;
+      }
+      counts.set(platform, (counts.get(platform) || 0) + 1);
+    });
+    return Array.from(counts.keys()).sort((left, right) => nameCollator.compare(left, right));
+  }
+
+  function normalizeFilters(games) {
+    const platforms = platformsFromGames(games);
+    if (state.filters.platform !== 'all' && !platforms.includes(state.filters.platform)) {
+      state.filters.platform = 'all';
+    }
+  }
+
+  function visibleGames() {
+    const query = state.filters.query.trim().toLowerCase();
+    const platform = state.filters.platform;
+    return asArray(state.saves.games).filter((game) => {
+      if (platform !== 'all' && rawPlatform(game) !== platform) {
+        return false;
+      }
+      if (query === '') {
+        return true;
+      }
+      const name = rawGameName(game).toLowerCase();
+      const gamePlatform = rawPlatform(game).toLowerCase();
+      const sha = rawSha(game).toLowerCase();
+      return name.includes(query) || gamePlatform.includes(query) || sha.startsWith(query);
+    });
+  }
+
+  function buildPlatformChips(games) {
+    const platforms = platformsFromGames(games);
+    const list = h('div', {
+      class: 'chip-list',
+      'data-role': 'platform-chips',
+      role: 'group',
+      'aria-label': '按平台筛选'
+    });
+    const allActive = state.filters.platform === 'all';
+    list.appendChild(h('button', {
+      class: 'chip',
+      type: 'button',
+      'data-filter-platform': 'all',
+      'aria-pressed': allActive ? 'true' : 'false'
+    },
+      h('span', { text: '全部' }),
+      h('span', { class: 'chip-count', text: formatNumber(games.length) })
+    ));
+    platforms.forEach((platform) => {
+      const count = games.filter((game) => rawPlatform(game) === platform).length;
+      list.appendChild(h('button', {
+        class: 'chip',
+        type: 'button',
+        'data-filter-platform': platform,
+        'aria-pressed': state.filters.platform === platform ? 'true' : 'false'
+      },
+        h('span', { text: platform }),
+        h('span', { class: 'chip-count', text: formatNumber(count) })
+      ));
+    });
+    return list;
+  }
+
+  function buildUnitSummary(unit) {
+    const data = unit && typeof unit === 'object' ? unit : {};
+    const rawUnit = typeof data.unit === 'string' ? data.unit : '';
+    const scope = typeof data.scope === 'string' ? data.scope : '';
+    const errorText = typeof data.error === 'string' ? data.error : '';
+    const item = h('li', { class: 'unit-summary' },
+      h('div', { class: 'unit-summary-top' },
+        h('span', { class: 'unit-label', text: unitLabel(rawUnit) }),
+        rawUnit ? h('code', { class: 'unit-raw', text: rawUnit }) : null,
+        h('span', {
+          class: 'unit-scope',
+          title: '作用域',
+          text: `作用域 ${scopeText(scope)}`
+        }),
+        errorText ? h('span', { class: 'badge badge-danger', text: '异常' }) : null
+      ),
+      h('div', { class: 'unit-summary-meta' },
+        h('span', { class: 'unit-fact' },
+          h('span', { text: `版本 ${formatVersion(data.version)}` })
+        ),
+        h('span', { class: 'unit-fact' },
+          h('span', { text: '设备 ' }),
+          h('span', { class: 'mono', text: deviceText(data.device_id) })
+        ),
+        h('span', { class: 'unit-fact' },
+          h('span', { text: formatBytes(data.bytes) })
+        )
+      )
+    );
+    if (errorText) {
+      appendChildren(item,
+        h('div', { class: 'unit-error' },
+          h('span', { class: 'unit-error-mark', 'aria-hidden': 'true', text: '!' }),
+          h('span', { text: `单元异常：${errorText}` })
+        )
+      );
+    }
+    return item;
+  }
+
+  function buildGameCard(game) {
+    const platform = rawPlatform(game);
+    const sha = rawSha(game);
+    const units = gameUnits(game);
+    const displayName = displayGameName(game);
+    const nameMissing = rawGameName(game).trim() === '';
+    const updatedAt = gameUpdatedAt(game);
+    const updatedAttr = dateTimeAttribute(updatedAt);
+    const unitList = h('ul', { class: 'unit-summary-list' });
+    if (units.length) {
+      units.forEach((unit) => unitList.appendChild(buildUnitSummary(unit)));
+    } else {
+      unitList.appendChild(h('li', { class: 'no-units', text: '没有单元信息。' }));
+    }
+    return h('article', {
+      class: 'game-card',
+      'aria-label': `${displayName} 的云端存档`
+    },
+      h('div', { class: 'game-card-main' },
+        h('div', { class: 'game-platform-line' },
+          h('div', { class: 'game-platform-tags' },
+            platformBadge(platform),
+            h('span', { class: 'badge badge-neutral', text: `${formatNumber(units.length)} 个单元` })
+          ),
+          h('span', { class: 'game-updated' },
+            '更新于 ',
+            updatedAttr
+              ? h('time', { datetime: updatedAttr, text: formatDateTime(updatedAt) })
+              : formatDateTime(updatedAt)
+          )
+        ),
+        h('h3', {
+          class: `game-title${nameMissing ? ' is-unknown' : ''}`,
+          text: displayName
+        }),
+        h('div', { class: 'game-sha' },
+          h('span', { text: 'SHA-256' }),
+          h('code', { text: shortSha(sha) })
+        ),
+        h('div', { class: 'game-meta' },
+          h('span', { class: 'game-meta-item', text: `总大小 ${formatBytes(gameBytes(game))}` }),
+          h('span', { class: 'meta-dot', 'aria-hidden': 'true' }),
+          h('span', {
+            class: 'game-meta-item',
+            text: `${formatNumber(gameFilesCount(game))} 个文件`
+          })
+        ),
+        unitList
+      ),
+      h('footer', { class: 'game-card-footer' },
+        h('div', { class: 'game-card-foot-meta' },
+          h('span', { text: `共 ${formatNumber(units.length)} 个单元` })
+        ),
+        h('div', { class: 'game-card-actions' },
+          h('button', {
+            class: 'btn btn-ghost btn-sm',
+            type: 'button',
+            'data-action': 'open-detail',
+            'data-platform': platform,
+            'data-sha': sha,
+            'aria-label': `查看「${displayName}」的详情`,
+            text: '详情'
+          }),
+          h('button', {
+            class: 'btn btn-danger btn-sm',
+            type: 'button',
+            'data-action': 'open-delete',
+            'data-platform': platform,
+            'data-sha': sha,
+            'aria-label': `删除「${displayName}」的云端存档`,
+            text: '删除'
+          })
+        )
+      )
+    );
+  }
+
+  function resultCountText(games, filtered) {
+    const total = games.length;
+    if (total === 0) {
+      return '云端暂无游戏';
+    }
+    const filteredNow = state.filters.query.trim() !== ''
+      || state.filters.platform !== 'all';
+    if (filteredNow) {
+      return `显示 ${formatNumber(filtered)} / 共 ${formatNumber(total)} 个游戏`;
+    }
+    return `共 ${formatNumber(total)} 个游戏`;
+  }
+
+  function buildGameGrid(games, filtered) {
+    if (!asArray(games).length) {
+      return buildEmptyState({
+        mark: '◇',
+        title: '存档库还是空的',
+        text: '使用 LinkSave 完成一次同步后，云端游戏存档会显示在这里。'
+      });
+    }
+    if (!filtered.length) {
+      return buildEmptyState({
+        mark: '◇',
+        title: '没有符合条件的游戏',
+        text: '试试清除搜索词，或切换到其他平台筛选。',
+        actions: [
+          h('button', {
+            class: 'btn btn-primary btn-sm',
+            type: 'button',
+            'data-action': 'clear-filters',
+            text: '清除筛选'
+          })
+        ]
+      });
+    }
+    return h('div', { class: 'games-grid' }, filtered.map((game) => buildGameCard(game)));
+  }
+
+  function updateSavesResults() {
+    if (!dom.view) {
+      return;
+    }
+    const games = asArray(state.saves.games);
+    normalizeFilters(games);
+    const filtered = visibleGames();
+    const count = dom.view.querySelector('[data-role="saves-count"]');
+    if (count) {
+      count.textContent = resultCountText(games, filtered.length);
+    }
+    const grid = dom.view.querySelector('[data-role="game-grid"]');
+    if (grid) {
+      grid.replaceChildren(buildGameGrid(games, filtered));
+    }
+    const clearButton = dom.view.querySelector('[data-action="clear-search"]');
+    if (clearButton) {
+      clearButton.hidden = state.filters.query.length === 0;
+    }
+    const chips = dom.view.querySelectorAll('[data-filter-platform]');
+    chips.forEach((chip) => {
+      const active = chip.getAttribute('data-filter-platform') === state.filters.platform;
+      chip.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+  }
+
+  function renderSavesSkeleton() {
+    const toolbar = h('section', { class: 'card library-toolbar' },
+      h('div', { class: 'search-field' },
+        h('span', { class: 'search-icon', 'aria-hidden': 'true' }),
+        h('div', { class: 'skeleton sk-50' }),
+        h('div', { class: 'skeleton skeleton-line sk-30' })
+      ),
+      h('div', { class: 'filter-row' },
+        h('span', { class: 'filter-label', text: '平台' }),
+        h('div', { class: 'chip-list' },
+          h('span', { class: 'skeleton skeleton-chip' }),
+          h('span', { class: 'skeleton skeleton-chip' }),
+          h('span', { class: 'skeleton skeleton-chip' })
+        )
+      )
+    );
+    const cards = h('div', { class: 'skeleton-grid' });
+    for (let index = 0; index < 4; index += 1) {
+      cards.appendChild(h('div', { class: 'skeleton-card' },
+        skeletonLine('sk-20'),
+        h('div', { class: 'skeleton skeleton-title sk-65' }),
+        skeletonLine('sk-35', 'is-sm'),
+        h('div', { class: 'skeleton-panel sk-100' })
+      ));
+    }
+    return h('div', { class: 'route-page' },
+      skeletonPageHead('存档库', ROUTE_META.saves.subtitle),
+      loadingLabel('正在加载存档库…'),
+      toolbar,
+      cards
+    );
+  }
+
+  function renderSavesPage() {
+    const games = asArray(state.saves.games);
+    normalizeFilters(games);
+    const filtered = visibleGames();
+    const searchInput = h('input', {
+      id: 'game-search',
+      class: 'search-input',
+      type: 'search',
+      placeholder: '搜索游戏名、平台或 SHA 前缀…',
+      autocomplete: 'off',
+      spellcheck: 'false',
+      'aria-label': '搜索游戏',
+      'aria-controls': 'game-grid',
+      'data-role': 'game-search',
+      value: state.filters.query
+    });
+    const clearButton = h('button', {
+      class: 'search-clear',
+      type: 'button',
+      'data-action': 'clear-search',
+      text: '清除',
+      hidden: state.filters.query.length === 0
+    });
+    const toolbar = h('section', {
+      class: 'card library-toolbar',
+      'aria-label': '筛选存档'
+    },
+      h('div', { class: 'search-field' },
+        h('span', { class: 'search-icon', 'aria-hidden': 'true' }),
+        searchInput,
+        clearButton
+      ),
+      h('div', { class: 'filter-row' },
+        h('span', { class: 'filter-label', text: '平台' }),
+        buildPlatformChips(games)
+      )
+    );
+    const count = h('p', {
+      class: 'result-count',
+      'data-role': 'saves-count',
+      'aria-live': 'polite',
+      text: resultCountText(games, filtered.length)
+    });
+    const hint = h('p', {
+      class: 'result-hint',
+      text: '筛选在本地完成，按游戏名、平台或 SHA-256 前缀匹配。'
+    });
+    const grid = h('div', {
+      class: 'games-grid',
+      id: 'game-grid',
+      'data-role': 'game-grid'
+    });
+    grid.replaceChildren(buildGameGrid(games, filtered));
+    return h('div', { class: 'route-page' },
+      pageHead('存档库', ROUTE_META.saves.subtitle),
+      toolbar,
+      h('div', { class: 'result-bar' }, count, hint),
+      grid
+    );
+  }
+
+  /* =========================================================================
+   * 文件浏览
+   * ========================================================================= */
+
+  function buildBreadcrumbs(path) {
+    const crumbs = h('nav', { class: 'breadcrumbs', 'aria-label': '当前路径' });
+    if (!path) {
+      crumbs.appendChild(h('span', { class: 'crumb is-current', 'aria-current': 'page', text: '根目录' }));
+      return crumbs;
+    }
+    crumbs.appendChild(h('a', { class: 'crumb', href: filesHash(''), text: '根目录' }));
+    const segments = path.split('/');
+    segments.forEach((segment, index) => {
+      crumbs.appendChild(h('span', { class: 'crumb-sep', 'aria-hidden': 'true', text: '/' }));
+      const target = segments.slice(0, index + 1).join('/');
+      if (index === segments.length - 1) {
+        crumbs.appendChild(h('span', {
+          class: 'crumb is-current',
+          'aria-current': 'page',
+          text: segment
+        }));
+      } else {
+        crumbs.appendChild(h('a', {
+          class: 'crumb',
+          href: filesHash(target),
+          text: segment
+        }));
+      }
+    });
+    return crumbs;
+  }
+
+  function buildFilesToolbar(path, note) {
+    const parentButton = h('button', {
+      class: 'btn btn-ghost btn-sm',
+      type: 'button',
+      'data-action': 'go-parent',
+      text: '← 上一级',
+      disabled: path === ''
+    });
+    return h('section', { class: 'card files-toolbar' },
+      parentButton,
+      buildBreadcrumbs(path),
+      h('span', { class: 'files-note', text: note })
+    );
+  }
+
+  function sortEntries(entries) {
+    return asArray(entries).slice().sort((left, right) => {
+      const leftDir = Boolean(left && left.is_dir);
+      const rightDir = Boolean(right && right.is_dir);
+      if (leftDir !== rightDir) {
+        return leftDir ? -1 : 1;
+      }
+      return nameCollator.compare(
+        left && typeof left.name === 'string' ? left.name : '',
+        right && typeof right.name === 'string' ? right.name : ''
+      );
+    });
+  }
+
+  function buildFilesTable(path, entries) {
+    const table = h('table', { class: 'data-table' },
+      h('caption', { class: 'sr-only', text: '目录内容' }),
+      h('thead', {},
+        h('tr', {},
+          h('th', { scope: 'col', text: '名称' }),
+          h('th', { scope: 'col', text: '大小' }),
+          h('th', { scope: 'col', text: '修改时间' }),
+          h('th', { class: 'cell-actions', scope: 'col', text: '操作' })
+        )
+      )
+    );
+    const tbody = h('tbody');
+    sortEntries(entries).forEach((entry) => {
+      const name = entry && typeof entry.name === 'string' ? entry.name : '未命名';
+      const childPath = joinCloudPath(path, name);
+      if (entry.is_dir) {
+        tbody.appendChild(h('tr', {
+          class: 'file-row-dir',
+          tabindex: '0',
+          title: '点击进入目录',
+          dataset: { dirPath: childPath }
+        },
+          h('td', { class: 'cell-name' },
+            h('div', { class: 'name-wrap' },
+              h('span', { class: 'file-kind is-dir', 'aria-hidden': 'true' }),
+              h('a', { class: 'file-dir-link', href: filesHash(childPath) },
+                h('span', { class: 'file-name', text: name }),
+                h('span', { class: 'dir-chevron', 'aria-hidden': 'true', text: '›' })
+              ),
+              h('span', { class: 'sr-only', text: '目录' })
+            )
+          ),
+          h('td', { class: 'cell-size', text: '—' }),
+          h('td', { class: 'cell-time', text: formatDateTime(entry.modified) }),
+          h('td', { class: 'cell-actions' },
+            h('span', { class: 'file-type-label', text: '目录' })
+          )
+        ));
+        return;
+      }
+      tbody.appendChild(h('tr', {},
+        h('td', { class: 'cell-name' },
+          h('div', { class: 'name-wrap' },
+            h('span', { class: 'file-kind is-file', 'aria-hidden': 'true' }),
+            h('span', { class: 'file-name', text: name }),
+            h('span', { class: 'sr-only', text: '文件' })
+          )
+        ),
+        h('td', { class: 'cell-size', text: formatBytes(entry.size) }),
+        h('td', { class: 'cell-time', text: formatDateTime(entry.modified) }),
+        h('td', { class: 'cell-actions' },
+          h('a', {
+            class: 'btn btn-sm download-link',
+            href: downloadHref(childPath),
+            'aria-label': `下载 ${name}`,
+            text: '下载'
+          })
+        )
+      ));
+    });
+    table.appendChild(tbody);
+    return table;
+  }
+
+  function renderFilesSkeleton(path) {
+    const card = h('div', { class: 'card files-card' },
+      h('div', { class: 'card files-card' },
+        h('div', { class: 'section-card' },
+          loadingLabel('正在加载目录…'),
+          skeletonLine('sk-25'),
+          skeletonLine('sk-80'),
+          skeletonLine('sk-60'),
+          skeletonLine('sk-70'),
+          skeletonLine('sk-45')
+        )
+      )
+    );
+    return h('div', { class: 'route-page' },
+      pageHead('文件', ROUTE_META.files.subtitle),
+      buildFilesToolbar(path, '只读浏览，不提供上传或文件删除'),
+      card
+    );
+  }
+
+  function renderFilesPage(path, entries) {
+    let content;
+    if (!entries.length) {
+      content = h('div', { class: 'table-empty', text: '当前目录没有文件或子目录。' });
+    } else {
+      content = h('div', { class: 'table-wrap' }, buildFilesTable(path, entries));
+    }
+    return h('div', { class: 'route-page' },
+      pageHead('文件', ROUTE_META.files.subtitle),
+      buildFilesToolbar(path, '只读浏览，不提供上传或文件删除'),
+      h('section', { class: 'card files-card' }, content)
+    );
+  }
+
+  /* =========================================================================
+   * 关于页
+   * ========================================================================= */
+
+  function buildAboutInfo(overview, options) {
+    const settings = options || {};
+    if (settings.loading) {
+      return h('div', { class: 'about-info' },
+        loadingLabel('正在加载服务信息…'),
+        skeletonLine('sk-25'),
+        skeletonLine('sk-80'),
+        skeletonLine('sk-55'),
+        skeletonLine('sk-40')
+      );
+    }
+    if (settings.error) {
+      const info = describeError(settings.error);
+      const actions = [
+        h('button', {
+          class: 'btn btn-sm',
+          type: 'button',
+          'data-action': 'retry-route',
+          text: '重试'
+        })
+      ];
+      if (info.kind === 'auth') {
+        actions.unshift(h('button', {
+          class: 'btn btn-primary btn-sm',
+          type: 'button',
+          'data-action': 'reload-page',
+          text: '重新加载'
+        }));
+      }
+      return h('div', { class: 'about-info' },
+        h('div', { class: 'state-panel is-inline' },
+          h('div', { class: 'state-icon', 'aria-hidden': 'true', text: info.icon }),
+          h('h3', { class: 'state-title', text: info.title }),
+          h('p', { class: 'state-message', text: info.message }),
+          info.code ? h('p', { class: 'state-code', text: `错误代码：${info.code}` }) : null,
+          h('div', { class: 'state-actions' }, actions)
+        )
+      );
+    }
+    const data = overview && typeof overview === 'object' ? overview : {};
+    const layout = data.layout && typeof data.layout === 'object' ? data.layout : null;
+    return h('div', { class: 'about-info' },
+      h('dl', { class: 'info-list' },
+        buildInfoRow('服务端版本', blankDash(data.version)),
+        buildInfoRow('根目录', h('code', { class: 'mono break-anywhere', text: blankDash(data.root) })),
+        buildInfoRow('认证状态', data.auth
+          ? statusPill('已启用 HTTP Basic', 'is-ok')
+          : statusPill('未启用认证', 'is-muted')),
+        buildInfoRow('单文件上限', formatBytes(data.max_body)),
+        buildInfoRow('云端布局', layout
+          ? `${displayPlatform(layout.app)} · 版本 ${layout.layout ?? '—'}`
+          : '未找到 layout.json')
+      )
+    );
+  }
+
+  function renderAboutPage(overview, options) {
+    const settings = options || {};
+    const repoLink = h('a', {
+      class: 'btn',
+      href: REPO_URL,
+      target: '_blank',
+      rel: 'noopener noreferrer',
+      'aria-label': '在新窗口打开 LinkSave GitHub 仓库'
+    },
+      h('span', { text: 'GitHub 仓库' }),
+      h('span', { class: 'external-mark', 'aria-hidden': 'true', text: '↗' })
+    );
+    const hero = h('section', { class: 'card about-hero' },
+      h('div', { class: 'about-mark', 'aria-hidden': 'true', text: 'L' }),
+      h('div', { class: 'about-copy' },
+        h('h2', { class: 'about-title', text: 'LinkSave 云端存档服务' }),
+        h('p', {
+          class: 'about-text',
+          text: 'LinkSave 用于在设备与云端之间同步游戏存档。本页面提供一个轻量的管理界面，'
+            + '可以浏览、下载存档，并在严格二次确认后删除整游戏存档。'
+        }),
+        h('div', { class: 'about-actions' },
+          repoLink,
+          h('a', { class: 'btn btn-ghost', href: '#/saves', text: '打开存档库' })
+        )
+      )
+    );
+    const apiList = h('ul', { class: 'api-list' },
+      API_REFERENCE.map((item) => h('li', { class: 'api-item' },
+        h('span', {
+          class: `method-badge${item.method === 'DELETE' ? ' is-delete' : ' is-get'}`,
+          text: item.method
+        }),
+        h('div', { class: 'api-info' },
+          h('code', { class: 'api-path', text: item.path }),
+          h('p', { class: 'api-desc', text: item.desc })
+        )
+      ))
+    );
+    const infoCard = h('section', { class: 'card section-card' },
+      h('div', { class: 'card-head' },
+        h('div', { class: 'card-heading' },
+          h('h2', { class: 'card-title', text: '服务信息' }),
+          h('p', { class: 'card-subtitle', text: '当前服务端与云端布局信息。' })
+        )
+      ),
+      buildAboutInfo(overview, { loading: settings.loading, error: settings.error })
+    );
+    const apiCard = h('section', { class: 'card section-card' },
+      h('div', { class: 'card-head' },
+        h('div', { class: 'card-heading' },
+          h('h2', { class: 'card-title', text: 'API 一览' }),
+          h('p', {
+            class: 'card-subtitle',
+            text: '所有接口均为同源请求；删除操作额外要求 X-LinkSave-Web: 1。'
+          })
+        )
+      ),
+      apiList
+    );
+    const embedNote = h('section', { class: 'embed-note', 'aria-label': '内嵌资源说明' },
+      h('span', { class: 'embed-note-icon', 'aria-hidden': 'true', text: '{}' }),
+      h('div', {},
+        h('h2', { class: 'embed-note-title', text: '页面资源已内嵌到服务端' }),
+        h('p', {
+          class: 'embed-note-text',
+          text: 'HTML/CSS/JS 在编译时嵌入 go 二进制，运行时不依赖外部文件。'
+            + '页面不引用 CDN、外部字体或外部图片。'
+        })
+      )
+    );
+    return h('div', { class: 'route-page' },
+      pageHead('关于', ROUTE_META.about.subtitle),
+      hero,
+      h('div', { class: 'about-grid' }, infoCard, apiCard),
+      embedNote,
+      h('p', {
+        class: 'about-footnote',
+        text: '仓库地址：https://github.com/luguiyi/LinkSave'
+      })
+    );
+  }
+
+  function renderNotFoundPage() {
+    return h('div', { class: 'route-page' },
+      pageHead(ROUTE_META.notfound.title, ROUTE_META.notfound.subtitle),
+      h('div', { class: 'state-panel' },
+        h('div', { class: 'state-icon', 'aria-hidden': 'true', text: '?' }),
+        h('h2', { class: 'state-title', text: '找不到这个页面' }),
+        h('p', {
+          class: 'state-message',
+          text: '请检查地址是否正确，或从下方返回概览。'
+        }),
+        h('div', { class: 'state-actions' },
+          h('a', { class: 'btn btn-primary', href: '#/overview', text: '返回概览' })
+        )
+      )
+    );
+  }
+
+  /* =========================================================================
+   * 详情与删除确认
+   * ========================================================================= */
+
+  function buildUnitMetaTable(unit) {
+    return h('table', { class: 'meta-table' },
+      h('caption', { class: 'sr-only', text: '单元信息' }),
+      h('tbody', {},
+        h('tr', {},
+          h('th', { scope: 'row', text: '单元' }),
+          h('td', {}, h('code', { text: blankDash(unit.unit) }))
+        ),
+        h('tr', {},
+          h('th', { scope: 'row', text: '作用域' }),
+          h('td', {}, h('code', { text: scopeText(unit.scope) }))
+        ),
+        h('tr', {},
+          h('th', { scope: 'row', text: '版本' }),
+          h('td', { text: formatVersion(unit.version) })
+        ),
+        h('tr', {},
+          h('th', { scope: 'row', text: '上一版本' }),
+          h('td', { text: formatVersion(unit.previous_version) })
+        ),
+        h('tr', {},
+          h('th', { scope: 'row', text: '设备' }),
+          h('td', {}, h('code', { text: deviceText(unit.device_id) }))
+        ),
+        h('tr', {},
+          h('th', { scope: 'row', text: '更新时间' }),
+          h('td', { text: formatDateTime(unit.updated_at) })
+        ),
+        h('tr', {},
+          h('th', { scope: 'row', text: '大小' }),
+          h('td', { text: formatBytes(unit.bytes) })
+        ),
+        h('tr', {},
+          h('th', { scope: 'row', text: '云端路径' }),
+          h('td', {}, h('code', { class: 'break-anywhere', text: blankDash(unit.path) }))
+        )
+      )
+    );
+  }
+
+  function buildMetaFieldsTable(meta) {
+    if (!meta || typeof meta !== 'object' || Array.isArray(meta)) {
+      return h('p', { class: 'meta-muted', text: '没有可展示的 meta.json 字段。' });
+    }
+    const entries = Object.keys(meta);
+    if (!entries.length) {
+      return h('p', { class: 'meta-muted', text: 'meta.json 为空。' });
+    }
+    return h('table', { class: 'meta-table meta-fields-table' },
+      h('caption', { class: 'sr-only', text: 'meta.json 元数据' }),
+      h('tbody', {},
+        entries.map((key) => h('tr', {},
+          h('th', { scope: 'row', text: key }),
+          h('td', { text: formatMetaValue(meta[key]) })
+        ))
+      )
+    );
+  }
+
+  function buildUnitFiles(unit) {
+    const files = asArray(unit.files);
+    if (!files.length) {
+      return h('p', { class: 'detail-empty', text: '该单元没有文件记录。' });
+    }
+    const rows = files.map((file) => {
+      const name = file && typeof file.name === 'string' ? file.name : '未命名';
+      const canDownload = typeof unit.path === 'string' && unit.path !== '';
+      const downloadPath = joinCloudPath(unit.path, name);
+      return h('tr', {},
+        h('td', { class: 'cell-name' },
+          h('div', { class: 'name-wrap' },
+            h('span', { class: 'file-kind is-file', 'aria-hidden': 'true' }),
+            h('span', { class: 'file-name', text: name })
+          )
+        ),
+        h('td', { class: 'cell-size', text: formatBytes(file.size) }),
+        h('td', { class: 'cell-time', text: formatDateTime(file.modified) }),
+        h('td', { class: 'cell-actions' },
+          canDownload
+            ? h('a', {
+              class: 'btn btn-sm download-link',
+              href: downloadHref(downloadPath),
+              'aria-label': `下载 ${name}`,
+              text: '下载'
+            })
+            : h('button', {
+              class: 'btn btn-sm download-link',
+              type: 'button',
+              disabled: true,
+              text: '下载'
+            })
+        )
+      );
+    });
+    return h('div', { class: 'table-wrap' },
+      h('table', { class: 'data-table detail-files-table' },
+        h('caption', { class: 'sr-only', text: '单元文件列表' }),
+        h('thead', {},
+          h('tr', {},
+            h('th', { scope: 'col', text: '名称' }),
+            h('th', { scope: 'col', text: '大小' }),
+            h('th', { scope: 'col', text: '修改时间' }),
+            h('th', { class: 'cell-actions', scope: 'col', text: '操作' })
+          )
+        ),
+        h('tbody', {}, rows)
+      )
+    );
+  }
+
+  function buildUnitPanel(unit, index) {
+    const data = unit && typeof unit === 'object' ? unit : {};
+    const rawUnit = typeof data.unit === 'string' ? data.unit : '';
+    const errorText = typeof data.error === 'string' ? data.error : '';
+    const metaText = metaJSON(data.meta);
+    const metaDetails = metaText !== null
+      ? h('details', { class: 'raw-meta' },
+        h('summary', { text: '查看原始 meta.json' }),
+        (() => {
+          const pre = h('pre', { class: 'meta-json' });
+          pre.textContent = metaText;
+          return pre;
+        })()
+      )
+      : null;
+    const titleId = `unit-title-${index}`;
+    return h('section', { class: 'unit-panel', 'aria-labelledby': titleId },
+      h('div', { class: 'unit-panel-header' },
+        h('h4', { class: 'unit-title', id: titleId },
+          h('span', { text: unitLabel(rawUnit) }),
+          rawUnit ? h('code', { class: 'unit-raw', text: rawUnit }) : null
+        ),
+        h('div', { class: 'unit-badges' },
+          versionBadge(data.version),
+          h('span', { class: 'badge badge-neutral', text: `作用域 ${scopeText(data.scope)}` })
+        )
+      ),
+      errorText
+        ? h('p', { class: 'unit-error-box' },
+          h('strong', { text: '单元异常' }),
+          h('span', { text: errorText })
+        )
+        : null,
+      h('div', { class: 'subsection' },
+        h('h5', { class: 'subsection-title', text: '单元信息' }),
+        buildUnitMetaTable(data)
+      ),
+      h('div', { class: 'subsection' },
+        h('h5', { class: 'subsection-title', text: 'meta.json 元数据' }),
+        buildMetaFieldsTable(data.meta)
+      ),
+      h('div', { class: 'subsection' },
+        h('h5', { class: 'subsection-title', text: `文件（${formatNumber(asArray(data.files).length)}）` }),
+        buildUnitFiles(data)
+      ),
+      metaDetails
+    );
+  }
+
+  function renderDetailLoadingBody() {
+    return h('div', { class: 'detail-skeleton' },
+      loadingLabel('正在加载游戏详情…'),
+      skeletonLine('sk-25'),
+      h('div', { class: 'skeleton skeleton-title sk-55' }),
+      skeletonLine('sk-70'),
+      h('div', { class: 'skeleton-card' },
+        skeletonLine('sk-20'),
+        skeletonLine('sk-45'),
+        skeletonLine('sk-35')
+      )
+    );
+  }
+
+  function renderDetailGame(game, platform, sha) {
+    const units = gameUnits(game);
+    const displayName = displayGameName(game);
+    const actualSha = rawSha(game) || sha || '';
+    const shaCopyButton = h('button', {
+      class: 'btn btn-sm sha-copy',
+      type: 'button',
+      'data-modal-action': 'copy-sha',
+      text: '复制'
+    });
+    if (!actualSha) {
+      shaCopyButton.disabled = true;
+    }
+    const header = h('div', { class: 'detail-identity' },
+      h('div', { class: 'detail-badge-row' },
+        platformBadge(rawPlatform(game) || platform),
+        h('span', {
+          class: 'badge badge-neutral',
+          text: `更新于 ${formatDateTime(gameUpdatedAt(game))}`
+        })
+      ),
+      h('h3', { class: 'detail-game-name', text: displayName }),
+      h('div', { class: 'detail-meta-row' },
+        h('span', { text: `${formatNumber(units.length)} 个单元` }),
+        h('span', { text: `${formatNumber(gameFilesCount(game))} 个文件` }),
+        h('span', { text: `总大小 ${formatBytes(gameBytes(game))}` })
+      )
+    );
+    const shaPanel = h('div', { class: 'sha-panel' },
+      h('div', { class: 'sha-info' },
+        h('span', { class: 'sha-label', text: 'ROM SHA-256（完整）' }),
+        h('code', { class: 'sha-value', text: actualSha || '—' })
+      ),
+      shaCopyButton
+    );
+    const section = h('section', { class: 'detail-section' },
+      h('div', { class: 'section-heading' },
+        h('h3', { text: '单元与文件' }),
+        h('span', { class: 'section-hint', text: '文件可从云端直接下载' })
+      )
+    );
+    if (!units.length) {
+      section.appendChild(h('p', { class: 'detail-empty', text: '这个游戏没有可展示的存档单元。' }));
+    } else {
+      units.forEach((unit, index) => section.appendChild(buildUnitPanel(unit, index)));
+    }
+    return fragment(header, shaPanel, section);
+  }
+
+  function renderDetailErrorBody(error) {
+    const info = describeError(error);
+    const actions = [
+      h('button', {
+        class: 'btn btn-sm',
+        type: 'button',
+        'data-modal-action': 'retry-detail',
+        text: '重试'
+      })
+    ];
+    if (info.kind === 'auth') {
+      actions.unshift(h('button', {
+        class: 'btn btn-primary btn-sm',
+        type: 'button',
+        'data-modal-action': 'reload-page',
+        text: '重新加载'
+      }));
+    }
+    return h('div', { class: 'state-panel is-inline' },
+      h('div', { class: 'state-icon', 'aria-hidden': 'true', text: info.icon }),
+      h('h3', { class: 'state-title', text: info.title }),
+      h('p', { class: 'state-message', text: info.message }),
+      info.code ? h('p', { class: 'state-code', text: `错误代码：${info.code}` }) : null,
+      h('div', { class: 'state-actions' }, actions)
+    );
+  }
+
+  function findGameByKey(platform, sha) {
+    return asArray(state.saves.games).find((game) => {
+      return rawPlatform(game) === platform && rawSha(game) === sha;
+    });
+  }
+
+  function buildDeleteConfirmModal(game) {
+    const rawName = rawGameName(game);
+    const hasName = rawName.trim() !== '';
+    const expected = hasName ? rawName : rawSha(game).slice(0, 8);
+    const expectedKind = hasName ? '游戏名' : 'SHA 前 8 位';
+    const expectedId = 'delete-expected';
+    const inputId = 'delete-confirm-input';
+    const input = h('input', {
+      id: inputId,
+      class: 'text-input',
+      type: 'text',
+      autocomplete: 'off',
+      autocapitalize: 'off',
+      spellcheck: 'false',
+      placeholder: '输入确认内容',
+      'data-role': 'delete-input',
+      'aria-describedby': expectedId
+    });
+    const errorBox = h('p', {
+      class: 'confirm-error',
+      role: 'alert',
+      hidden: true
+    });
+    const confirmButton = h('button', {
+      class: 'btn btn-danger-solid',
+      type: 'button',
+      'data-modal-action': 'confirm-delete',
+      text: '确认删除',
+      disabled: true
+    });
+    const cancelButton = h('button', {
+      class: 'btn',
+      type: 'button',
+      'data-modal-action': 'close-confirm',
+      text: '取消'
+    });
+    const closeButton = h('button', {
+      class: 'modal-close',
+      type: 'button',
+      'data-modal-action': 'close-confirm',
+      'aria-label': '关闭删除确认',
+      text: '×'
+    });
+    const summary = h('dl', { class: 'confirm-summary' },
+      h('div', { class: 'confirm-summary-row' },
+        h('dt', { text: '游戏' }),
+        h('dd', { text: displayGameName(game) })
+      ),
+      h('div', { class: 'confirm-summary-row' },
+        h('dt', { text: '平台' }),
+        h('dd', { text: displayPlatform(rawPlatform(game)) })
+      ),
+      h('div', { class: 'confirm-summary-row' },
+        h('dt', { text: 'SHA-256' }),
+        h('dd', {}, h('code', { class: 'break-anywhere', text: rawSha(game) || '—' }))
+      ),
+      h('div', { class: 'confirm-summary-row' },
+        h('dt', { text: '单元' }),
+        h('dd', { text: `${formatNumber(gameUnits(game).length)} 个 · ${formatBytes(gameBytes(game))}` })
+      )
+    );
+    const panel = h('div', {
+      class: 'modal-panel confirm-panel',
+      role: 'dialog',
+      'aria-modal': 'true',
+      'aria-labelledby': 'delete-dialog-title',
+      tabindex: '-1'
+    },
+      h('div', { class: 'modal-header' },
+        h('div', { class: 'modal-heading' },
+          h('h2', { class: 'modal-title', id: 'delete-dialog-title', text: '删除整游戏存档' }),
+          h('p', { class: 'modal-subtitle', text: '此操作会移除该游戏在云端的全部存档' })
+        ),
+        closeButton
+      ),
+      h('div', { class: 'modal-body' },
+        h('p', { class: 'confirm-lead' },
+          '即将删除 ',
+          h('strong', { text: displayGameName(game) }),
+          ' 在云端的全部存档。'
+        ),
+        h('div', { class: 'danger-note' },
+          h('span', { class: 'danger-note-icon', 'aria-hidden': 'true', text: '!' }),
+          h('span', { text: '会删除云端该游戏的全部存档，且不可撤销。请确认这确实是你要删除的游戏。' })
+        ),
+        summary,
+        h('div', { class: 'confirm-field' },
+          h('label', { class: 'confirm-label', for: inputId, text: '输入确认内容' }),
+          h('p', { class: 'confirm-help', text: hasName
+            ? '请输入该游戏的完整名称，输入必须与下方内容逐字一致。'
+            : '该游戏没有名称，请输入该游戏 SHA-256 的前 8 位以确认。' }),
+          h('code', { class: 'confirm-expected', id: expectedId, text: expected || '—' }),
+          input,
+          errorBox
+        )
+      ),
+      h('div', { class: 'modal-footer' },
+        h('p', { class: 'modal-footer-note', text: '删除后无法恢复，也不会保留回收站。' }),
+        h('div', { class: 'modal-actions' }, cancelButton, confirmButton)
+      )
+    );
+    const overlay = h('div', {
+      class: 'modal-backdrop confirm-backdrop',
+      'data-modal-layer': 'confirm'
+    }, panel);
+    return {
+      overlay,
+      panel,
+      refs: {
+        input,
+        confirmButton,
+        cancelButton,
+        closeButton,
+        error: errorBox,
+        expected
+      },
+      expected,
+      expectedKind
+    };
+  }
+
+  function buildDetailShell(platform, sha) {
+    const closeButton = h('button', {
+      class: 'modal-close',
+      type: 'button',
+      'data-modal-action': 'close-detail',
+      'aria-label': '关闭游戏详情',
+      text: '×'
+    });
+    const body = h('div', { class: 'modal-body', id: 'detail-body' });
+    const footer = h('div', { class: 'modal-footer', hidden: true });
+    const subtitle = h('p', {
+      class: 'modal-subtitle',
+      text: `${displayPlatform(platform)} · SHA ${shortSha(sha, 12)}`
+    });
+    const panel = h('div', {
+      class: 'modal-panel',
+      role: 'dialog',
+      'aria-modal': 'true',
+      'aria-labelledby': 'detail-title',
+      tabindex: '-1'
+    },
+      h('div', { class: 'modal-header' },
+        h('div', { class: 'modal-heading' },
+          h('h2', { class: 'modal-title', id: 'detail-title', text: '游戏存档详情' }),
+          subtitle
+        ),
+        closeButton
+      ),
+      body,
+      footer
+    );
+    const overlay = h('div', {
+      class: 'modal-backdrop',
+      'data-modal-layer': 'detail'
+    }, panel);
+    return { overlay, panel, body, footer, subtitle, closeButton };
+  }
+
+  function buildDetailFooter() {
+    return fragment(
+      h('p', { class: 'modal-footer-note', text: '删除仅作用于云端，且不可撤销。' }),
+      h('div', { class: 'modal-actions' },
+        h('button', {
+          class: 'btn',
+          type: 'button',
+          'data-modal-action': 'close-detail',
+          text: '关闭'
+        }),
+        h('button', {
+          class: 'btn btn-danger',
+          type: 'button',
+          'data-modal-action': 'ask-delete',
+          text: '删除整游戏存档'
+        })
+      )
+    );
+  }
+
+  function syncModalRoot() {
+    if (!dom.modalRoot) {
+      return;
+    }
+    const hasChildren = dom.modalRoot.childElementCount > 0;
+    dom.modalRoot.hidden = !hasChildren;
+    document.body.classList.toggle('has-modal', hasChildren);
+  }
+
+  function resetDetailState() {
+    state.detail.open = false;
+    state.detail.loading = false;
+    state.detail.error = null;
+    state.detail.game = null;
+    state.detail.platform = '';
+    state.detail.sha = '';
+    state.detail.overlay = null;
+    state.detail.refs = null;
+  }
+
+  function resetConfirmState() {
+    state.confirm.open = false;
+    state.confirm.busy = false;
+    state.confirm.game = null;
+    state.confirm.expected = '';
+    state.confirm.kind = 'name';
+    state.confirm.overlay = null;
+    state.confirm.refs = null;
+  }
+
+  function removeOverlay(overlay) {
+    if (overlay && overlay.parentNode) {
+      overlay.parentNode.removeChild(overlay);
+    }
+  }
+
+  function closeConfirm(options) {
+    const settings = options || {};
+    if (!state.confirm.open) {
+      return;
+    }
+    if (state.confirm.busy) {
+      return;
+    }
+    const returnFocus = state.confirm.returnFocus;
+    removeOverlay(state.confirm.overlay);
+    resetConfirmState();
+    syncModalRoot();
+    if (settings.restoreFocus !== false && returnFocus && returnFocus.isConnected) {
+      returnFocus.focus();
+    }
+    if (state.detail.open) {
+      setDocumentTitle('游戏存档详情');
+    } else {
+      setDocumentTitle(routeTitle());
+    }
+  }
+
+  function closeDetail(options) {
+    const settings = options || {};
+    if (!state.detail.open) {
+      return;
+    }
+    const returnFocus = state.detail.returnFocus;
+    state.detail.token += 1;
+    removeOverlay(state.detail.overlay);
+    resetDetailState();
+    syncModalRoot();
+    setDocumentTitle(routeTitle());
+    if (settings.restoreFocus !== false && returnFocus && returnFocus.isConnected) {
+      returnFocus.focus();
+    }
+  }
+
+  function closeAllModals(options) {
+    const settings = options || {};
+    state.detail.token += 1;
+    removeOverlay(state.detail.overlay);
+    removeOverlay(state.confirm.overlay);
+    resetDetailState();
+    resetConfirmState();
+    syncModalRoot();
+    setDocumentTitle(routeTitle());
+    if (settings.restoreFocus && settings.restoreFocus.isConnected) {
+      settings.restoreFocus.focus();
+    }
+  }
+
+  async function loadDetailContent(options) {
+    const settings = options || {};
+    if (!state.detail.open) {
+      return false;
+    }
+    const token = state.detail.token + 1;
+    state.detail.token = token;
+    state.detail.loading = true;
+    state.detail.error = null;
+    if (state.detail.refs && state.detail.refs.body) {
+      state.detail.refs.body.replaceChildren(renderDetailLoadingBody());
+    }
+    if (state.detail.refs && state.detail.refs.footer) {
+      state.detail.refs.footer.hidden = true;
+    }
+    setRefreshing(true);
+    try {
+      const payload = await api.getGame(state.detail.platform, state.detail.sha);
+      if (!state.detail.open || state.detail.token !== token) {
+        return false;
+      }
+      state.detail.game = payload.game;
+      state.detail.loading = false;
+      state.detail.error = null;
+      if (state.detail.refs && state.detail.refs.body) {
+        state.detail.refs.body.replaceChildren(
+          renderDetailGame(payload.game, state.detail.platform, state.detail.sha)
+        );
+      }
+      if (state.detail.refs && state.detail.refs.footer) {
+        state.detail.refs.footer.replaceChildren(buildDetailFooter());
+        state.detail.refs.footer.hidden = false;
+      }
+      setDocumentTitle('游戏存档详情');
+      if (settings.manual) {
+        showToast('游戏详情已刷新。', 'success');
+      }
+      return true;
+    } catch (error) {
+      if (!state.detail.open || state.detail.token !== token) {
+        return false;
+      }
+      state.detail.loading = false;
+      state.detail.error = error;
+      if (state.detail.refs && state.detail.refs.body) {
+        state.detail.refs.body.replaceChildren(renderDetailErrorBody(error));
+      }
+      if (state.detail.refs && state.detail.refs.footer) {
+        state.detail.refs.footer.hidden = true;
+      }
+      if (settings.manual) {
+        showToast('刷新游戏详情失败。', 'error');
+      }
+      return false;
+    } finally {
+      if (state.detail.token === token) {
+        setRefreshing(false);
+      }
+    }
+  }
+
+  function openGameDetail(platform, sha, trigger) {
+    if (state.confirm.open) {
+      closeConfirm({ restoreFocus: false });
+    }
+    if (state.detail.open) {
+      closeDetail({ restoreFocus: false });
+    }
+    const shell = buildDetailShell(platform, sha);
+    const previousFocus = trigger || document.activeElement;
+    state.detail = {
+      open: true,
+      token: state.detail.token + 1,
+      loading: true,
+      error: null,
+      platform,
+      sha,
+      game: null,
+      overlay: shell.overlay,
+      refs: shell,
+      returnFocus: previousFocus
+    };
+    dom.modalRoot.hidden = false;
+    dom.modalRoot.appendChild(shell.overlay);
+    syncModalRoot();
+    setDocumentTitle('游戏存档详情');
+    shell.closeButton.focus();
+    loadDetailContent({ manual: false });
+  }
+
+  function updateDeleteConfirmState() {
+    if (!state.confirm.open || !state.confirm.refs) {
+      return;
+    }
+    const refs = state.confirm.refs;
+    const matches = refs.input.value === state.confirm.expected;
+    refs.confirmButton.disabled = !matches || state.confirm.busy;
+  }
+
+  function openDeleteConfirm(game, trigger) {
+    if (!game || state.confirm.busy) {
+      return;
+    }
+    if (state.confirm.open) {
+      closeConfirm({ restoreFocus: false });
+    }
+    const built = buildDeleteConfirmModal(game);
+    const previousFocus = trigger || document.activeElement;
+    const overlay = built.overlay;
+    state.confirm.open = true;
+    state.confirm.busy = false;
+    state.confirm.game = game;
+    state.confirm.expected = built.expected;
+    state.confirm.kind = built.expectedKind;
+    state.confirm.overlay = overlay;
+    state.confirm.refs = built.refs;
+    state.confirm.returnFocus = previousFocus;
+    dom.modalRoot.hidden = false;
+    dom.modalRoot.appendChild(overlay);
+    syncModalRoot();
+    setDocumentTitle('删除确认');
+    built.refs.input.focus();
+  }
+
+  function setDeleteBusy(busy) {
+    if (!state.confirm.refs) {
+      return;
+    }
+    const refs = state.confirm.refs;
+    state.confirm.busy = busy;
+    refs.input.disabled = busy;
+    refs.closeButton.disabled = busy;
+    refs.cancelButton.disabled = busy;
+    refs.confirmButton.textContent = busy ? '正在删除…' : '确认删除';
+    refs.confirmButton.setAttribute('aria-busy', busy ? 'true' : 'false');
+    updateDeleteConfirmState();
+  }
+
+  function showDeleteError(error) {
+    if (!state.confirm.refs) {
+      return;
+    }
+    const info = describeError(error);
+    state.confirm.refs.error.textContent = info.message;
+    state.confirm.refs.error.hidden = false;
+  }
+
+  async function performDelete() {
+    if (!state.confirm.open || state.confirm.busy) {
+      return;
+    }
+    const refs = state.confirm.refs;
+    if (!refs || refs.input.value !== state.confirm.expected) {
+      return;
+    }
+    const game = state.confirm.game;
+    const displayName = displayGameName(game);
+    const platform = rawPlatform(game);
+    const sha = rawSha(game);
+    refs.error.hidden = true;
+    setDeleteBusy(true);
+    try {
+      await api.deleteGame(platform, sha);
+      setDeleteBusy(false);
+      closeAllModals({ restoreFocus: false });
+      showToast(`已删除「${displayName}」的云端存档。`, 'success');
+      await router.show({ scroll: false });
+    } catch (error) {
+      if (state.confirm.open && state.confirm.refs) {
+        setDeleteBusy(false);
+        showDeleteError(error);
+      } else {
+        const info = describeError(error);
+        showToast(`删除失败：${info.message}`, 'error');
+      }
+    }
+  }
+
+  async function refreshDetail() {
+    if (!state.detail.open || state.detail.loading) {
+      return;
+    }
+    await loadDetailContent({ manual: true });
+  }
+
+  function getTopModalOverlay() {
+    if (state.confirm.open) {
+      return state.confirm.overlay;
+    }
+    if (state.detail.open) {
+      return state.detail.overlay;
+    }
+    return null;
+  }
+
+  function trapFocus(event) {
+    const overlay = getTopModalOverlay();
+    if (!overlay) {
+      return;
+    }
+    const focusableSelector = [
+      'a[href]',
+      'button:not([disabled])',
+      'input:not([disabled])',
+      'select:not([disabled])',
+      'textarea:not([disabled])',
+      'summary',
+      '[tabindex]:not([tabindex="-1"])'
+    ].join(',');
+    const all = Array.from(overlay.querySelectorAll(focusableSelector));
+    const focusable = all.filter((node) => {
+      return node.getClientRects().length > 0 || node === document.activeElement;
+    });
+    if (!focusable.length) {
+      event.preventDefault();
+      const panel = overlay.querySelector('.modal-panel');
+      if (panel) {
+        panel.focus();
+      }
+      return;
+    }
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    const active = document.activeElement;
+    if (event.shiftKey) {
+      if (active === first || !overlay.contains(active)) {
+        event.preventDefault();
+        last.focus();
+      }
+      return;
+    }
+    if (active === last || !overlay.contains(active)) {
+      event.preventDefault();
+      first.focus();
+    }
+  }
+
+  /* =========================================================================
+   * 路由
+   * ========================================================================= */
+
+  function parseRoute(hashValue) {
+    let raw = typeof hashValue === 'string' ? hashValue : window.location.hash;
+    if (raw.charAt(0) === '#') {
+      raw = raw.slice(1);
+    }
+    if (raw === '' || raw === '/') {
+      raw = '/overview';
+    }
+    const queryIndex = raw.indexOf('?');
+    let pathname = queryIndex >= 0 ? raw.slice(0, queryIndex) : raw;
+    const query = queryIndex >= 0 ? raw.slice(queryIndex + 1) : '';
+    if (pathname === '') {
+      pathname = '/overview';
+    }
+    pathname = pathname.replace(/\/+$/, '') || '/overview';
+
+    if (pathname === '/overview') {
+      return { name: 'overview', filePath: '', filesPathError: '' };
+    }
+    if (pathname === '/saves') {
+      return { name: 'saves', filePath: '', filesPathError: '' };
+    }
+    if (pathname === '/about') {
+      return { name: 'about', filePath: '', filesPathError: '' };
+    }
+    if (pathname === '/files') {
+      let params;
+      try {
+        params = new URLSearchParams(query);
+      } catch (error) {
+        return {
+          name: 'files',
+          filePath: '',
+          filesPathError: '无法解析路径参数。'
+        };
+      }
+      const normalized = normalizeCloudPathInput(params.get('path') || '');
+      return {
+        name: 'files',
+        filePath: normalized.ok ? normalized.path : '',
+        filesPathError: normalized.ok ? '' : normalized.error
+      };
+    }
+    return { name: 'notfound', filePath: '', filesPathError: '' };
+  }
+
+  async function loadOverviewRoute(token) {
+    dom.view.replaceChildren(buildOverviewSkeleton());
+    try {
+      const overview = await api.getOverview();
+      if (token !== state.routeToken || state.route.name !== 'overview') {
+        return false;
+      }
+      state.overview = overview;
+      dom.view.replaceChildren(renderOverviewPage(overview));
+      return true;
+    } catch (error) {
+      if (token !== state.routeToken || state.route.name !== 'overview') {
+        return false;
+      }
+      dom.view.replaceChildren(buildRouteErrorPage('overview', error));
+      return false;
+    }
+  }
+
+  async function loadSavesRoute(token) {
+    dom.view.replaceChildren(renderSavesSkeleton());
+    try {
+      const payload = await api.getGames();
+      if (token !== state.routeToken || state.route.name !== 'saves') {
+        return false;
+      }
+      state.saves.games = payload.games;
+      state.saves.loaded = true;
+      normalizeFilters(state.saves.games);
+      dom.view.replaceChildren(renderSavesPage());
+      return true;
+    } catch (error) {
+      if (token !== state.routeToken || state.route.name !== 'saves') {
+        return false;
+      }
+      dom.view.replaceChildren(buildRouteErrorPage('saves', error));
+      return false;
+    }
+  }
+
+  async function loadFilesRoute(token) {
+    if (state.route.filesPathError) {
+      dom.view.replaceChildren(buildFilesPathErrorPage(state.route.filesPathError));
+      return true;
+    }
+    const path = state.route.filePath;
+    dom.view.replaceChildren(renderFilesSkeleton(path));
+    try {
+      const entries = await api.listObjects(path);
+      if (token !== state.routeToken || state.route.name !== 'files') {
+        return false;
+      }
+      state.files.path = path;
+      state.files.entries = entries;
+      dom.view.replaceChildren(renderFilesPage(path, entries));
+      return true;
+    } catch (error) {
+      if (token !== state.routeToken || state.route.name !== 'files') {
+        return false;
+      }
+      dom.view.replaceChildren(buildRouteErrorPage('files', error, [
+        h('a', { class: 'btn', href: '#/files', text: '返回根目录' })
+      ]));
+      return false;
+    }
+  }
+
+  async function loadAboutRoute(token) {
+    dom.view.replaceChildren(renderAboutPage(state.overview, { loading: true }));
+    try {
+      const overview = await api.getOverview();
+      if (token !== state.routeToken || state.route.name !== 'about') {
+        return false;
+      }
+      state.overview = overview;
+      dom.view.replaceChildren(renderAboutPage(overview, { loading: false }));
+      return true;
+    } catch (error) {
+      if (token !== state.routeToken || state.route.name !== 'about') {
+        return false;
+      }
+      dom.view.replaceChildren(renderAboutPage(null, {
+        loading: false,
+        error
+      }));
+      return false;
+    }
+  }
+
+  const router = {
+    async show(options) {
+      const settings = options || {};
+      const token = state.routeToken + 1;
+      state.routeToken = token;
+      state.route = parseRoute(window.location.hash);
+      const meta = ROUTE_META[state.route.name] || ROUTE_META.notfound;
+      setActiveNav(meta.nav);
+      setDocumentTitle(meta.title);
+      closeAllModals({ restoreFocus: false });
+      if (settings.scroll !== false) {
+        window.scrollTo(0, 0);
+      }
+      dom.view.setAttribute('aria-busy', 'true');
+      setRefreshing(true);
+      let ok = false;
+      try {
+        if (state.route.name === 'overview') {
+          ok = await loadOverviewRoute(token);
+        } else if (state.route.name === 'saves') {
+          ok = await loadSavesRoute(token);
+        } else if (state.route.name === 'files') {
+          ok = await loadFilesRoute(token);
+        } else if (state.route.name === 'about') {
+          ok = await loadAboutRoute(token);
+        } else {
+          dom.view.replaceChildren(renderNotFoundPage());
+          ok = true;
+        }
+      } catch (error) {
+        if (token === state.routeToken) {
+          dom.view.replaceChildren(buildRouteErrorPage(state.route.name, error));
+        }
+        ok = false;
+      } finally {
+        if (token === state.routeToken) {
+          dom.view.setAttribute('aria-busy', 'false');
+          setRefreshing(false);
+        }
+      }
+      if (token !== state.routeToken) {
+        return false;
+      }
+      announce(ok ? `${meta.title}页面已加载` : '页面加载失败');
+      if (settings.manual) {
+        showToast(ok ? '当前页面已刷新。' : '刷新失败，请查看页面提示。', ok ? 'success' : 'error');
+      }
+      return ok;
+    },
+
+    goFiles(path) {
+      const normalized = normalizeCloudPathInput(path || '');
+      if (!normalized.ok) {
+        showToast(normalized.error, 'error');
+        return;
+      }
+      const hash = filesHash(normalized.path);
+      if (window.location.hash === hash) {
+        this.show({ scroll: false });
+        return;
+      }
+      window.location.hash = hash;
+    }
+  };
+
+  /* =========================================================================
+   * 事件绑定
+   * ========================================================================= */
+
+  function handleSearchInput(target) {
+    state.filters.query = target.value;
+    updateSavesResults();
+  }
+
+  function clearSearch() {
+    state.filters.query = '';
+    const input = dom.view.querySelector('[data-role="game-search"]');
+    if (input) {
+      input.value = '';
+      input.focus();
+    }
+    updateSavesResults();
+  }
+
+  function clearFilters() {
+    state.filters.query = '';
+    state.filters.platform = 'all';
+    const input = dom.view.querySelector('[data-role="game-search"]');
+    if (input) {
+      input.value = '';
+    }
+    updateSavesResults();
+    if (input) {
+      input.focus();
+    }
+  }
+
+  function handleViewClick(event) {
+    const target = event.target;
+    if (!(target instanceof Element)) {
+      return;
+    }
+    const filterChip = target.closest('[data-filter-platform]');
+    if (filterChip && dom.view.contains(filterChip)) {
+      state.filters.platform = filterChip.getAttribute('data-filter-platform') || 'all';
+      updateSavesResults();
+      return;
+    }
+    const actionTarget = target.closest('[data-action]');
+    if (actionTarget && dom.view.contains(actionTarget)) {
+      const action = actionTarget.getAttribute('data-action');
+      if (action === 'retry-route') {
+        router.show({ scroll: false });
+        return;
+      }
+      if (action === 'reload-page') {
+        window.location.reload();
+        return;
+      }
+      if (action === 'clear-search') {
+        clearSearch();
+        return;
+      }
+      if (action === 'clear-filters') {
+        clearFilters();
+        return;
+      }
+      if (action === 'open-detail') {
+        const platform = actionTarget.getAttribute('data-platform') || '';
+        const sha = actionTarget.getAttribute('data-sha') || '';
+        openGameDetail(platform, sha, actionTarget);
+        return;
+      }
+      if (action === 'open-delete') {
+        const platform = actionTarget.getAttribute('data-platform') || '';
+        const sha = actionTarget.getAttribute('data-sha') || '';
+        const game = findGameByKey(platform, sha);
+        if (!game) {
+          showToast('没有找到该游戏，请刷新存档库后重试。', 'error');
+          return;
+        }
+        openDeleteConfirm(game, actionTarget);
+        return;
+      }
+      if (action === 'go-parent') {
+        if (state.route.name === 'files') {
+          router.goFiles(parentCloudPath(state.route.filePath));
+        }
+        return;
+      }
+    }
+    if (event.defaultPrevented) {
+      return;
+    }
+    const dirRow = target.closest('tr[data-dir-path]');
+    if (dirRow && !target.closest('a, button')) {
+      router.goFiles(dirRow.getAttribute('data-dir-path') || '');
+    }
+  }
+
+  function handleViewInput(event) {
+    const target = event.target;
+    if (target instanceof Element && target.matches('[data-role="game-search"]')) {
+      handleSearchInput(target);
+    }
+  }
+
+  function handleViewKeydown(event) {
+    const target = event.target;
+    if (!(target instanceof Element)) {
+      return;
+    }
+    if ((event.key === 'Enter' || event.key === ' ') && target.matches('tr[data-dir-path]')) {
+      event.preventDefault();
+      router.goFiles(target.getAttribute('data-dir-path') || '');
+    }
+  }
+
+  function findModalAction(target) {
+    if (!(target instanceof Element)) {
+      return null;
+    }
+    const actionTarget = target.closest('[data-modal-action]');
+    return actionTarget && dom.modalRoot.contains(actionTarget) ? actionTarget : null;
+  }
+
+  function handleModalClick(event) {
+    const target = event.target;
+    if (!(target instanceof Element)) {
+      return;
+    }
+    if (target.classList.contains('modal-backdrop')) {
+      if (state.confirm.open && target === state.confirm.overlay) {
+        closeConfirm();
+      } else if (state.detail.open && target === state.detail.overlay) {
+        closeDetail();
+      }
+      return;
+    }
+    const actionTarget = findModalAction(target);
+    if (!actionTarget) {
+      return;
+    }
+    const action = actionTarget.getAttribute('data-modal-action');
+    if (action === 'close-detail') {
+      closeDetail();
+      return;
+    }
+    if (action === 'close-confirm') {
+      closeConfirm();
+      return;
+    }
+    if (action === 'ask-delete') {
+      if (state.detail.game) {
+        openDeleteConfirm(state.detail.game, actionTarget);
+      }
+      return;
+    }
+    if (action === 'copy-sha') {
+      const game = state.detail.game;
+      copyText(game ? rawSha(game) : state.detail.sha);
+      return;
+    }
+    if (action === 'retry-detail') {
+      loadDetailContent({ manual: false });
+      return;
+    }
+    if (action === 'confirm-delete') {
+      performDelete();
+      return;
+    }
+    if (action === 'reload-page') {
+      window.location.reload();
+    }
+  }
+
+  function handleModalInput(event) {
+    const target = event.target;
+    if (target instanceof Element && target.matches('[data-role="delete-input"]')) {
+      updateDeleteConfirmState();
+    }
+  }
+
+  function handleModalKeydown(event) {
+    const target = event.target;
+    if (!(target instanceof Element)) {
+      return;
+    }
+    if (event.key === 'Enter' && target.matches('[data-role="delete-input"]')) {
+      if (state.confirm.refs && !state.confirm.refs.confirmButton.disabled) {
+        event.preventDefault();
+        performDelete();
+      }
+    }
+  }
+
+  function handleGlobalKeydown(event) {
+    if (event.key === 'Escape') {
+      if (state.confirm.open) {
+        if (!state.confirm.busy) {
+          event.preventDefault();
+          closeConfirm();
+        }
+        return;
+      }
+      if (state.detail.open) {
+        event.preventDefault();
+        closeDetail();
+      }
+      return;
+    }
+    if (event.key === 'Tab') {
+      trapFocus(event);
+    }
+  }
+
+  async function handleRefreshClick() {
+    if (state.refreshing) {
+      return;
+    }
+    if (state.confirm.open) {
+      showToast('请先完成或取消删除确认。', 'info');
+      return;
+    }
+    if (state.detail.open) {
+      await refreshDetail();
+      return;
+    }
+    await router.show({ manual: true, scroll: false });
+  }
+
+  function handleHashChange() {
+    router.show({});
+  }
+
+  function handleSkipLink(event) {
+    event.preventDefault();
+    if (dom.main) {
+      dom.main.focus({ preventScroll: true });
+    }
+    window.scrollTo(0, 0);
+  }
+
+  function bindEvents() {
+    dom.refreshButton.addEventListener('click', handleRefreshClick);
+    dom.view.addEventListener('click', handleViewClick);
+    dom.view.addEventListener('input', handleViewInput);
+    dom.view.addEventListener('keydown', handleViewKeydown);
+    dom.modalRoot.addEventListener('click', handleModalClick);
+    dom.modalRoot.addEventListener('input', handleModalInput);
+    dom.modalRoot.addEventListener('keydown', handleModalKeydown);
+    document.addEventListener('keydown', handleGlobalKeydown);
+    window.addEventListener('hashchange', handleHashChange);
+    window.addEventListener('offline', () => setConnection('offline'));
+    const skipLink = document.querySelector('.skip-link');
+    if (skipLink) {
+      skipLink.addEventListener('click', handleSkipLink);
+    }
+  }
+
+  /* =========================================================================
+   * 渲染器导出与初始化
+   * ========================================================================= */
+
+  const render = Object.freeze({
+    overview: renderOverviewPage,
+    saves: renderSavesPage,
+    files: renderFilesPage,
+    about: renderAboutPage,
+    overviewSkeleton: buildOverviewSkeleton,
+    savesSkeleton: renderSavesSkeleton,
+    filesSkeleton: renderFilesSkeleton,
+    notFound: renderNotFoundPage,
+    routeError: buildRouteErrorPage,
+    detailLoading: renderDetailLoadingBody,
+    detailGame: renderDetailGame,
+    detailError: renderDetailErrorBody
+  });
+
+  function cacheDom() {
+    dom = {
+      view: document.getElementById('view'),
+      connectionStatus: document.getElementById('connection-status'),
+      connectionLabel: document.getElementById('connection-label'),
+      refreshButton: document.getElementById('refresh-button'),
+      refreshGlyph: document.querySelector('.refresh-glyph'),
+      navLinks: Array.from(document.querySelectorAll('.nav-tab')),
+      modalRoot: document.getElementById('modal-root'),
+      toastRegion: document.getElementById('toast-region'),
+      routeAnnouncer: document.getElementById('route-announcer'),
+      main: document.getElementById('main-content')
+    };
+  }
+
+  function init() {
+    if (state.booted) {
+      return;
+    }
+    state.booted = true;
+    cacheDom();
+    if (!dom.view || !dom.refreshButton || !dom.modalRoot) {
+      return;
+    }
+    bindEvents();
+    const currentHash = window.location.hash;
+    if (currentHash === '' || currentHash === '#/' || currentHash === '#') {
+      window.history.replaceState(null, '', '#/overview');
+    }
+    setConnection(state.connection);
+    router.show({});
+  }
+
+  window.LinkSaveWeb = Object.freeze({
+    version: '1.0.0',
+    state,
+    api,
+    router,
+    render,
+    format: Object.freeze({
+      number: formatNumber,
+      bytes: formatBytes,
+      dateTime: formatDateTime,
+      version: formatVersion
+    }),
+    toast: showToast,
+    init
+  });
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init, { once: true });
+  } else {
+    init();
+  }
+})();

@@ -10,25 +10,28 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/luguiyi/linksave-server/internal/httpapi"
+	"github.com/luguiyi/linksave-server/internal/indexdb"
 	"github.com/luguiyi/linksave-server/internal/storage"
 )
 
 func main() {
 	var (
-		listen   = envOr("LINKSAVE_SERVER_LISTEN", "127.0.0.1:8788")
-		root     = envOr("LINKSAVE_SERVER_ROOT", "./linksave-data")
-		username = envOr("LINKSAVE_SERVER_USERNAME", "")
-		password = envOr("LINKSAVE_SERVER_PASSWORD", "")
-		maxBodyS = envOr("LINKSAVE_SERVER_MAX_BODY", "67108864")
-		cert     = envOr("LINKSAVE_SERVER_CERT", "")
-		key      = envOr("LINKSAVE_SERVER_KEY", "")
-		showVer  = false
+		listen    = envOr("LINKSAVE_SERVER_LISTEN", "127.0.0.1:8788")
+		root      = envOr("LINKSAVE_SERVER_ROOT", "./linksave-data")
+		username  = envOr("LINKSAVE_SERVER_USERNAME", "")
+		password  = envOr("LINKSAVE_SERVER_PASSWORD", "")
+		maxBodyS  = envOr("LINKSAVE_SERVER_MAX_BODY", "67108864")
+		cert      = envOr("LINKSAVE_SERVER_CERT", "")
+		key       = envOr("LINKSAVE_SERVER_KEY", "")
+		indexPath = envOr("LINKSAVE_SERVER_INDEX", "")
+		showVer   = false
 	)
 	flag.StringVar(&listen, "listen", listen, "listen address, e.g. 127.0.0.1:8788")
 	flag.StringVar(&root, "root", root, "storage root directory")
@@ -37,6 +40,7 @@ func main() {
 	flag.StringVar(&maxBodyS, "max-body", maxBodyS, "maximum object size in bytes")
 	flag.StringVar(&cert, "tls-cert", cert, "TLS certificate PEM (with -tls-key)")
 	flag.StringVar(&key, "tls-key", key, "TLS private key PEM (with -tls-cert)")
+	flag.StringVar(&indexPath, "index", indexPath, "SQLite index file (default: next to the executable; 'off' disables)")
 	flag.BoolVar(&showVer, "version", false, "print the server version and exit")
 	flag.Parse()
 
@@ -57,8 +61,38 @@ func main() {
 	}
 
 	logger := log.New(os.Stdout, "linksave-server: ", log.LstdFlags|log.LUTC)
+
+	var index *indexdb.Index
+	indexPath = strings.TrimSpace(indexPath)
+	if strings.EqualFold(indexPath, "off") {
+		logger.Printf("sqlite index disabled by -index off")
+		indexPath = ""
+	} else if indexPath == "" {
+		executable, exeErr := os.Executable()
+		if exeErr != nil {
+			logger.Printf("sqlite index disabled: cannot locate executable: %v", exeErr)
+		} else {
+			indexPath = filepath.Join(filepath.Dir(executable), storage.IndexFileName)
+		}
+	}
+	if indexPath != "" {
+		opened, openErr := indexdb.Open(indexPath, store, indexdb.Options{Logger: logger})
+		if openErr != nil {
+			logger.Printf("sqlite index disabled: %v", openErr)
+		} else {
+			index = opened
+			logger.Printf("sqlite index: %s", indexPath)
+			defer func() {
+				if closeErr := index.Close(); closeErr != nil {
+					logger.Printf("close sqlite index: %v", closeErr)
+				}
+			}()
+		}
+	}
+
 	handler := httpapi.New(httpapi.Config{
 		Store:    store,
+		Index:    index,
 		Username: strings.TrimSpace(username),
 		Password: password,
 		Logger:   logger,

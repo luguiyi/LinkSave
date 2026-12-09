@@ -1,0 +1,4 @@
+#!/bin/bash
+# Run after upgrade: start the new binary; TRIM_PKGVAR is preserved.
+bash "$(dirname "$0")/main" start
+exit 0

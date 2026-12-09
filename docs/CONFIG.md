@@ -13,7 +13,7 @@
 
 | 项 | 规则 |
 |---|---|
-| 存档根目录 `<root>` | `--root <DIR>`，否则环境变量 `SLOT_ROOT`，否则 `/mnt/sdcard` |
+| 存档根目录 `<root>` | `--root <DIR>`，否则环境变量 `LINKSAVE_ROOT`，否则 `SLOT_ROOT`，否则 `/mnt/sdcard` |
 | 私有数据目录 `<data-dir>` | `--data-dir <DIR>`，否则 `<root>/linksave`。相对路径按 `<root>` 解析 |
 | 主配置 | `--config <FILE>`，否则 `<data-dir>/Config/config.toml` |
 | 多套同步方式 | 主配置里的 `active` + `[[storage]]`（推荐）；旧格式 `storages.toml`（可选，兼容） |
@@ -21,7 +21,7 @@
 | 同步缓存 / 锁 / 电池工作区 | `<data-dir>/Config/{cache/,linksave.lock,work/}` |
 | 默认日志 / 级别文件 | `<data-dir>/Logs/linksave.log`；级别缺省读 `<data-dir>/Config/log_level.txt` |
 
-`--data-dir` 只搬 LinkSave 自己的书本账；公共目录 `States/` / `Saves/` / `Games/` 与云端布局不变。文件在目录内的相对位置与文件名也不变。
+`--data-dir` 只搬 LinkSave 自己的书本账；公共存档目录由 profile 决定（`generic` 为 `states/`/`saves/`/`roms/`，`linkslot` 为 `States/`/`Saves/`/`Games/`），云端布局不变。文件在目录内的相对位置与文件名也不变。
 
 加载顺序：
 
@@ -86,13 +86,13 @@
 | `default` | string | `""` | 默认 profile：内置名（`linkslot`/`generic`）或 profile 文件路径；空 = 内置 `generic`。 |
 | `path` | string | `""` | profile 文件路径；非空时优先于 `default`。相对路径按配置文件所在目录解析。 |
 
-优先级：`--profile` ＞ `LINKSAVE_PROFILE` ＞ `[profile] path` ＞ `[profile] default` ＞ 内置 `generic`（显式 `--models-file`/`--layout` 仍可覆盖 legacy 布局）。
+优先级：`--profile` / `LINKSAVE_PROFILE` ＞ 显式 `--models-file`/`--layout` ＞ `[profile] path` ＞ `[profile] default` ＞ 内置 `generic`。显式 `--models-file`/`--layout` 是 legacy 别名，会在未给 `--profile` 时覆盖配置里的默认 profile；只给 `--models-file` 时仍使用 legacy linkSlot 本地布局。
 
 ### `[identity]`
 
 | 字段 | 类型 | 默认值 | 规则 |
 |---|---|---|---|
-| `user_agent` | string | `""` | WebDAV `User-Agent`；空 = `linksave/<版本>`。优先级：`--user-agent` ＞ `LINKSAVE_USER_AGENT` ＞ 本字段 ＞ 默认。 |
+| `user_agent` | string | `""` | 远端请求的 `User-Agent`（WebDAV/HTTP）；空 = `linksave/<版本>`。优先级：`--user-agent` ＞ `LINKSAVE_USER_AGENT` ＞ 本字段 ＞ 默认。 |
 
 ### `[log]`
 
@@ -113,7 +113,7 @@ active = "default"
 id = "default"
 name = "默认"
 kind = "webdav"
-app = "linkSlot"       # 云端 layout.json 的 app；同一云端所有前端一致
+app = "linksave"      # linkSlot 部署写 "linkSlot"；同一云端所有前端一致
 url = "https://nas.example.com/dav"
 remote_root = "/linkSlot"
 username = "rg34xx"
@@ -184,6 +184,8 @@ password = "secret"
 
 `linksave config init` 生成的模板就是这个形状；`config set --url/--user/--password-stdin/--remote-root/--kind` 会改**当前 active 条目**，`config set --active <id>` 改顶层 `active`。命令行可用 `--storage <id>` 临时选择非 active 条目；不传时使用 `active`。
 
+> 旧 `storages.toml` 兼容限制：当主配置没有 `[[storage]]`、仍使用 sidecar 时，`config set` 的 URL/用户/密码/remote_root/kind/app 等 WebDAV 字段写的是 `[webdav]`，而 LinkSave 实际优先读 sidecar；这些字段应直接编辑 sidecar，或先把 sidecar 迁移到主配置 `[[storage]]`。`--active` 会正确修改 sidecar 的 active。
+
 旧格式 `storages.toml`（与 `config.toml` 同目录）仍然可用：主配置没有 `[[storage]]` 时才会读取它；两者同时存在时主配置优先。
 
 规则：
@@ -224,7 +226,7 @@ password = "secret"
 | `LINKSLOT_WEBDAV_PASSWORD` | 同上，旧名（linkSlot 卡内脚本在用）。 |
 | `LINKSAVE_LOG_FILE` | 日志文件路径；被 `--log-file` 覆盖。相对路径按 `<root>` 解析；`none` / `off` / `-` 关闭文件日志。 |
 | `LINKSAVE_LOG_LEVEL` | 日志级别（`error`/`warn`/`info`/`debug`）；被 `--log-level` 覆盖。非法值是配置错误（退出码 3）。 |
-| `LINKSAVE_USER_AGENT` | WebDAV `User-Agent`；被 `--user-agent` 覆盖。缺省 `linksave/<版本>`。 |
+| `LINKSAVE_USER_AGENT` | 远端请求的 `User-Agent`（WebDAV/HTTP）；被 `--user-agent` 覆盖。缺省 `linksave/<版本>`。 |
 | `LINKSAVE_MODELS_FILE` | 自定义机种/核心表；被 `--models-file` 覆盖（profile 优先）。 |
 | `LINKSAVE_PROFILE` | 前端 profile 名称或文件；被 `--profile` 覆盖；缺省内置 `generic`。 |
 | `LINKSAVE_LAYOUT` | 本地布局预设或布局 JSON 文件；被 `--layout` 覆盖。 |

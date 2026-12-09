@@ -52,6 +52,11 @@ func errIO(msg string) *Error {
 	return &Error{Status: 500, Code: "io", Message: msg}
 }
 
+// IndexFileName is the default SQLite index file created by the server. It is
+// hidden from the object API even when the executable (and therefore the index)
+// lives inside the storage root.
+const IndexFileName = "linksave-server.sqlite"
+
 // Store is a root-confined filesystem object store.
 type Store struct {
 	root    string
@@ -106,6 +111,9 @@ func (s *Store) path(rel string) (string, *Error) {
 		if strings.Contains(part, `\`) {
 			return "", errBadPath("object path must use forward slashes")
 		}
+	}
+	if isReservedRootName(parts[0]) {
+		return "", errBadPath("object path is reserved for the server index")
 	}
 	joined := filepath.Join(append([]string{s.root}, parts...)...)
 	within, err := filepath.Rel(s.root, joined)
@@ -186,6 +194,9 @@ func (s *Store) List(rel string) ([]Entry, *Error) {
 	}
 	out := make([]Entry, 0, len(children))
 	for _, child := range children {
+		if rel == "" && isReservedRootName(child.Name()) {
+			continue
+		}
 		childInfo, err := child.Info()
 		if err != nil {
 			continue
@@ -193,6 +204,18 @@ func (s *Store) List(rel string) ([]Entry, *Error) {
 		out = append(out, entryFromInfo(child.Name(), childInfo))
 	}
 	return out, nil
+}
+
+func isReservedRootName(name string) bool {
+	if name == IndexFileName {
+		return true
+	}
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		if name == IndexFileName+suffix {
+			return true
+		}
+	}
+	return false
 }
 
 // Put writes one object atomically (temp file + rename in the same directory).
@@ -270,6 +293,28 @@ func (s *Store) Delete(rel string) (bool, *Error) {
 		if errors.Is(err, fs.ErrNotExist) {
 			return false, nil
 		}
+		return false, errIO(err.Error())
+	}
+	return true, nil
+}
+
+// RemoveTree deletes a file or a directory tree. The root itself is never
+// removable. A symlink is removed as a link, never followed.
+func (s *Store) RemoveTree(rel string) (bool, *Error) {
+	full, bad := s.path(rel)
+	if bad != nil {
+		return false, bad
+	}
+	if full == s.root {
+		return false, errBadPath("cannot delete the storage root")
+	}
+	if _, err := os.Lstat(full); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		return false, errIO(err.Error())
+	}
+	if err := os.RemoveAll(full); err != nil {
 		return false, errIO(err.Error())
 	}
 	return true, nil

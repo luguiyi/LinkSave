@@ -1,0 +1,14 @@
+appname               = linksave
+version               = 0.0.0
+display_name          = LinkSave
+desc                  = 掌机存档同步服务端：WebDAV/HTTP 云端存档，内嵌 Web 管理页与 SQLite 索引。
+platform              = all
+source                = thirdparty
+maintainer            = luguiyi
+distributor           = luguiyi
+desktop_uidir         = ui
+desktop_applaunchname = linksave.Application
+service_port          = 8788
+checkport             = true
+ctl_stop              = true
+changelog             = 首个版本：内嵌 Web 管理页、SQLite 索引与访问控制。

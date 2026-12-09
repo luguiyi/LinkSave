@@ -60,6 +60,8 @@ go build -o bin/linksave-server ./cmd/linksave-server
 
 然后新增一个 `kind = "http"` 的 `[[storage]]`，用 `--storage <id>` 选择；不传时仍走配置的 `active`（默认 WebDAV）。服务端说明见 [server/README.md](server/README.md)。
 
+服务端还内置 Web 管理页：启动后浏览器打开 `http://127.0.0.1:8788/`，可查看游戏/单元版本、下载存档、删除整游戏；页面资源编译期嵌入二进制，查询走运行时生成的纯 Go SQLite 索引，无需额外静态文件。需要部署到飞牛 NAS 时，可用 `server/build/fnos/` 打成 `.fpk`（x86 + arm 同包）。
+
 ## 单元与身份
 
 一个同步单元由以下信息确定：
@@ -114,12 +116,9 @@ platform + (emulator|scope) + game + ROM 全文件 SHA-256
 linksave resolve --profile linkslot --data-dir linkSlot \
   --platform GBA --emulator mgba --game "合金弹头" --rom run.gba --json
 
-# 中性 profile：无核心的 state 单元
+# 中性 profile：无核心的 state 单元（GBA 是内置平台）
 linksave sync --profile generic \
-  --platform XYZ --game Demo --rom demo.xyz --json
-
-# 只同步附加 unit，并读取 NDJSON 结果
-linksave push --only notes --platform XYZ --game Demo --rom demo.xyz --json
+  --platform GBA --game Demo --rom demo.gba --json
 ```
 
 `resolve` 的 `--json` 结果会列出当前 profile 的全部单元：
@@ -127,6 +126,7 @@ linksave push --only notes --platform XYZ --game Demo --rom demo.xyz --json
 ```json
 {"schema":"linksave/v1","protocol":1,"event":"result","action":"resolve","ok":true,
  "data":{"unit":{"platform":"GBA","emulator":"mgba","game":"合金弹头","rom_sha256":"a06b…"},
+         "profile":"linkslot",
          "local":{"state_dir":"…/States/GBA/mgba/合金弹头","sav_path":"…/Saves/GBA/合金弹头.sav"},
          "remote":{"game_dir":"GBA/a06b…","state_dir":"GBA/a06b…/state/mgba","sav_dir":"GBA/a06b…/sav"},
          "units":[{"kind":"state","local":"…","remote":"…"},{"kind":"sav","local":"…","remote":"…"}]}}
@@ -229,7 +229,7 @@ build/cross-aarch64.sh linkslot-brick-build:latest
 FAT32 卡没有可执行位，必须经 `/bin/sh` 启动：
 
 ```text
-System/linkSlot/bin/linkslot_sync      ← linksave 二进制
+System/linkSlot/bin/linksave            ← linksave 二进制（旧卡也识别 linkslot_sync）
 System/linkSlot/shell/linkslot.sh      ← 启动包装（exec /lib/ld-linux-aarch64.so.1 …）
 linksave/Config/config.toml            ← 配置（linkSlot 卡用 --data-dir linkSlot）
 ```

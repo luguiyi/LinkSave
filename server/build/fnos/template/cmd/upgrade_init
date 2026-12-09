@@ -1,0 +1,5 @@
+#!/bin/bash
+# Run before upgrade: stop the old binary, target/ is replaced in place.
+HERE="$(dirname "$0")"
+[ -x "${HERE}/main" ] && bash "${HERE}/main" stop || true
+exit 0

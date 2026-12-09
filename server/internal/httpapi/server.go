@@ -11,16 +11,20 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/luguiyi/linksave-server/internal/catalog"
+	"github.com/luguiyi/linksave-server/internal/indexdb"
 	"github.com/luguiyi/linksave-server/internal/storage"
 )
 
 // Version is the server's own version; it is independent of LinkSave's CLI
-// protocol and cloud layout versions.
-const Version = "0.1.0"
+// protocol and cloud layout versions. Release builds override it with
+// -ldflags "-X .../internal/httpapi.Version=<version>".
+var Version = "0.3.0"
 
 // Config is the immutable HTTP server configuration.
 type Config struct {
 	Store    *storage.Store
+	Index    *indexdb.Index
 	Username string
 	Password string
 	Logger   *log.Logger
@@ -29,6 +33,8 @@ type Config struct {
 // Server implements http.Handler.
 type Server struct {
 	store    *storage.Store
+	catalog  *catalog.Catalog
+	index    *indexdb.Index
 	username string
 	password string
 	logger   *log.Logger
@@ -39,6 +45,8 @@ type Server struct {
 func New(cfg Config) *Server {
 	s := &Server{
 		store:    cfg.Store,
+		catalog:  catalog.New(cfg.Store),
+		index:    cfg.Index,
 		username: cfg.Username,
 		password: cfg.Password,
 		logger:   cfg.Logger,
@@ -50,7 +58,22 @@ func New(cfg Config) *Server {
 		s.handleMkdir(w, r, r.URL.Query().Get("path"))
 	}))
 	s.mux.HandleFunc("/v1/objects/move", s.auth(s.handleMove))
+	s.registerWebRoutes()
 	return s
+}
+
+// Close releases the optional SQLite index.
+func (s *Server) Close() error {
+	if s.index == nil {
+		return nil
+	}
+	return s.index.Close()
+}
+
+func (s *Server) markIndexDirty() {
+	if s.index != nil {
+		s.index.MarkDirty()
+	}
 }
 
 // ServeHTTP implements http.Handler.
@@ -163,6 +186,7 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request, path string) 
 		writeStoreError(w, putErr)
 		return
 	}
+	s.markIndexDirty()
 	if created {
 		w.WriteHeader(http.StatusCreated)
 	} else {
@@ -180,6 +204,7 @@ func (s *Server) handleDelete(w http.ResponseWriter, _ *http.Request, path strin
 		writeError(w, http.StatusNotFound, "not_found", "object not found")
 		return
 	}
+	s.markIndexDirty()
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -194,6 +219,7 @@ func (s *Server) handleMkdir(w http.ResponseWriter, r *http.Request, path string
 		return
 	}
 	if created {
+		s.markIndexDirty()
 		w.WriteHeader(http.StatusCreated)
 	} else {
 		w.WriteHeader(http.StatusNoContent)
@@ -225,6 +251,7 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "conflict", "move did not happen")
 		return
 	}
+	s.markIndexDirty()
 	w.WriteHeader(http.StatusOK)
 }
 

@@ -42,7 +42,7 @@ HTTP Basic。`-username` 为空时服务端关闭认证；这只适合本机开�
 返回 `200`：
 
 ```json
-{"ok":true,"service":"linksave-server","api":1,"version":"0.1.0"}
+{"ok":true,"service":"linksave-server","api":1,"version":"0.3.0"}
 ```
 
 LinkSave 用它作为 `probe()`。
@@ -67,7 +67,7 @@ LinkSave 用它作为 `probe()`。
 
 ### `PUT /v1/objects?path=PATH`
 
-请求体是原始字节。父目录必须存在；服务端使用临时文件 + rename 原子写入。`201` 创建，`204` 替换，`409` 父目录缺失，`413` 超过限制。
+请求体是原始字节。父目录必须存在；服务端使用临时文件 + rename 写入（Unix 原子替换；Windows 替换已有目标时有短暂窗口）。`201` 创建，`204` 替换，`409` 父目录缺失，`413` 超过限制。
 
 ### `DELETE /v1/objects?path=PATH`
 
@@ -84,6 +84,35 @@ LinkSave 用它作为 `probe()`。
 ```
 
 `200` 移动成功，`404` 源不存在，`409` 目标父目录缺失或 `overwrite=false` 时目标已存在。LinkSave 上传临时文件提交时发送 `overwrite=true`；遇到 `405/501/409` 会回退为直接 PUT（与 WebDAV 相同）。
+
+## Web 管理页
+
+服务端在 `/` 提供内嵌的单页管理页（HTML/CSS/JS 编译期嵌入二进制），与 API
+共用 HTTP Basic 认证。页面读取云端布局并在服务端聚合成以下只读 JSON：
+
+页面查询走服务端本地的 SQLite 索引（`modernc.org/sqlite`，纯 Go）；索引默认位于
+服务端可执行文件同目录，可用 `-index` 改写或 `off` 关闭，删除后会自动重建。
+
+服务端会在 `-root`、其一层和二层子目录中寻找 `layout.json` 来定位客户端的
+`remote_root`（例如 `/linksave`）；一个 `-root` 建议只放一个 LinkSave 云端。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/v1/web/overview` | 计数、平台分布、最近更新、服务信息 |
+| GET | `/v1/web/games` | 按平台 + ROM SHA-256 分组的游戏/单元列表 |
+| GET | `/v1/web/game?platform=GBA&sha=...` | 单个游戏，单元额外带原始 `meta.json` |
+| GET | `/v1/web/download?path=...` | 附件方式下载单个文件 |
+
+唯一的写操作是删除整游戏：
+
+```text
+DELETE /v1/web/game?platform=GBA&sha=<64 hex>
+X-LinkSave-Web: 1
+```
+
+缺少 `X-LinkSave-Web: 1` 返回 `403 forbidden`；它会删除
+`<platform>/<sha256>` 整个目录，不可撤销。页面要求输入游戏名二次确认。
+服务端不提供单文件上传/覆盖：那会绕过 LinkSave 的版本、哈希和冲突校验。
 
 ## 错误
 

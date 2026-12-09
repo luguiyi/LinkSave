@@ -1,0 +1,6 @@
+#!/bin/bash
+# Run after installation: create the persistent data directory.
+# The admin credentials and server.env are created on first start (cmd/main).
+mkdir -p "${TRIM_PKGVAR}/data" 2>/dev/null || true
+chmod 700 "${TRIM_PKGVAR}" 2>/dev/null || true
+exit 0

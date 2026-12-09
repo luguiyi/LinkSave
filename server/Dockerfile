@@ -1,6 +1,7 @@
 FROM golang:1.22-alpine AS build
 WORKDIR /src
-COPY go.mod ./
+COPY go.mod go.sum ./
+RUN go mod download
 COPY cmd ./cmd
 COPY internal ./internal
 RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /out/linksave-server ./cmd/linksave-server
@@ -11,4 +12,4 @@ COPY --from=build /out/linksave-server /usr/local/bin/linksave-server
 USER linksave
 EXPOSE 8788
 VOLUME ["/data"]
-ENTRYPOINT ["/usr/local/bin/linksave-server", "-listen", "0.0.0.0:8788", "-root", "/data"]
+ENTRYPOINT ["/usr/local/bin/linksave-server", "-listen", "0.0.0.0:8788", "-root", "/data", "-index", "/data/linksave-server.sqlite"]
