@@ -30,7 +30,7 @@ paths:
                   ok: { type: boolean, example: true }
                   service: { type: string, example: linksave-server }
                   api: { type: integer, example: 1 }
-                  version: { type: string, example: "0.3.3" }
+                  version: { type: string, example: "0.3.4" }
         "401":
           $ref: "#/components/responses/Unauthorized"
   /objects:
@@ -361,7 +361,7 @@ components:
       required: [ok, version, root, auth, max_body, stats, platforms, recent, warnings]
       properties:
         ok: { type: boolean, example: true }
-        version: { type: string, example: "0.3.3" }
+        version: { type: string, example: "0.3.4" }
         root: { type: string }
         namespace: { type: string, description: Discovered remote_root prefix. }
         auth: { type: boolean }

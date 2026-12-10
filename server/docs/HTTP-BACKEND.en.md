@@ -49,7 +49,7 @@ logs credentials.
 Returns `200` and:
 
 ```json
-{"ok":true,"service":"linksave-server","api":1,"version":"0.3.3"}
+{"ok":true,"service":"linksave-server","api":1,"version":"0.3.4"}
 ```
 
 Used as the LinkSave `probe()`.
@@ -101,33 +101,35 @@ direct PUT (same as WebDAV).
 
 The server serves an embedded single-page console at `/` (HTML/CSS/JS are
 compiled into the binary) using the same HTTP Basic authentication as the API.
-It manages the local `-root`, and with `-backends backends.json` it also manages
-one or more WebDAV clouds; without the flag it keeps using the local backend.
+It shows the local HTTP library and every configured WebDAV library in one
+storage-library overview. With `-libraries libraries.json` it manages one or
+more WebDAV libraries; the local `-root` library is always present.
 
 Console queries use SQLite indexes (`modernc.org/sqlite`, pure Go). The local
 index lives next to the server executable by default; use `-index` to move it
-or `-index off` to disable it. WebDAV backends default to
-`linksave-server-<id>.sqlite` next to it; a backend may override `index` in the
+or `-index off` to disable it. WebDAV libraries default to
+`linksave-server-<id>.sqlite` next to it; a library may override `index` in the
 JSON. The indexes are derived and rebuild automatically.
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/v1/web/backends` | list local/WebDAV console backends |
-| GET | `/v1/web/overview` | counters, platform breakdown, recent updates, server info |
-| GET | `/v1/web/games` | games grouped by platform + ROM SHA-256 |
-| GET | `/v1/web/game?platform=GBA&sha=...` | one game; units include raw `meta.json` |
-| GET | `/v1/web/download?path=...` | download one file as an attachment |
-| GET | `/v1/web/preview?path=...` | inline image preview (png/jpeg/webp/gif) |
-| POST | `/v1/web/sav?platform=GBA&sha=...` | upload/replace a battery save (raw `.sav`) |
-| POST | `/v1/web/state?platform=GBA&sha=...&scope=...` | upload/replace a state (`.state` or ring zip) |
-| GET | `/v1/web/trash` | list trash entries |
-| GET | `/v1/web/trash/download?name=...` | download a trash entry as a zip |
-| DELETE | `/v1/web/trash?name=...` | permanently purge a trash entry |
-| DELETE | `/v1/web/unit?platform=GBA&sha=...&unit=state&scope=...` | move a unit to trash |
-| DELETE | `/v1/web/game?platform=GBA&sha=...` | move a whole game to trash |
+| GET | `/v1/web/libraries` | list local HTTP + WebDAV libraries, stats and status |
+| GET | `/v1/web/libraries/{id}/overview` | counters, platform breakdown, recent updates, server info |
+| GET | `/v1/web/libraries/{id}/games` | games grouped by platform + ROM SHA-256 |
+| GET | `/v1/web/libraries/{id}/game?platform=GBA&sha=...` | one game; units include raw `meta.json` |
+| GET | `/v1/web/libraries/{id}/download?path=...` | download one file as an attachment |
+| GET | `/v1/web/libraries/{id}/preview?path=...` | inline image preview (png/jpeg/webp/gif) |
+| POST | `/v1/web/libraries/{id}/sav?platform=GBA&sha=...` | upload/replace a battery save (raw `.sav`) |
+| POST | `/v1/web/libraries/{id}/state?platform=GBA&sha=...&scope=...` | upload/replace a state (`.state` or ring zip) |
+| GET | `/v1/web/libraries/{id}/trash` | list trash entries |
+| GET | `/v1/web/libraries/{id}/trash/download?name=...` | download a trash entry as a zip |
+| DELETE | `/v1/web/libraries/{id}/trash?name=...` | permanently purge a trash entry |
+| DELETE | `/v1/web/libraries/{id}/unit?platform=GBA&sha=...&unit=state&scope=...` | move a unit to trash |
+| DELETE | `/v1/web/libraries/{id}/game?platform=GBA&sha=...` | move a whole game to trash |
 
-Web-console endpoints accept `backend=<id>`; the first backend is the default.
-Writes also require `X-LinkSave-Web: 1`; a read-only backend returns
+The v0.0.7 `/v1/web/overview`, `/v1/web/games`, etc. endpoints remain
+compatibility aliases and accept `backend=<id>`; `local` is the default.
+Writes require `X-LinkSave-Web: 1`; a read-only library returns
 `403 read_only`.
 
 Uploads are restricted to LinkSave files:
@@ -151,7 +153,7 @@ Uploads are restricted to LinkSave files:
 {"ok":false,"error":"not_found","detail":"object not found"}
 ```
 
-Stable error codes: `bad_path`, `not_found`, `conflict`, `auth`,
+Stable error codes: `bad_path`, `not_found`, `library_not_found`, `conflict`, `auth`,
 `body_too_large`, `io`, `bad_request`, `method_not_allowed`.
 
 LinkSave maps `401/403` to `auth`, `404/410` to a missing object, `408` to

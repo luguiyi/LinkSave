@@ -78,6 +78,31 @@ func decodeJSON(t *testing.T, resp *http.Response) map[string]any {
 	return value
 }
 
+func TestWebLibrariesIncludesLocal(t *testing.T) {
+	server, _ := newWebServer(t, "", "")
+	defer server.Close()
+
+	resp := request(t, http.MethodGet, server.URL+"/v1/web/libraries", nil, "", "")
+	value := decodeJSON(t, resp)
+	libraries := value["libraries"].([]any)
+	if len(libraries) != 1 {
+		t.Fatalf("libraries = %+v", value)
+	}
+	library := libraries[0].(map[string]any)
+	if library["id"] != "local" || library["kind"] != "local" || library["default"] != true {
+		t.Fatalf("local library = %+v", library)
+	}
+	if stats := library["stats"].(map[string]any); stats["games"] != float64(1) {
+		t.Fatalf("local stats = %+v", stats)
+	}
+
+	resp = request(t, http.MethodGet, server.URL+"/v1/web/libraries/local/games", nil, "", "")
+	value = decodeJSON(t, resp)
+	if games := value["games"].([]any); len(games) != 1 {
+		t.Fatalf("local scoped games = %+v", games)
+	}
+}
+
 func TestWebIndexAndAssets(t *testing.T) {
 	server, _ := newWebServer(t, "", "")
 	defer server.Close()
@@ -396,11 +421,34 @@ func TestWebMultipleBackendsAreIsolated(t *testing.T) {
 	resp := request(t, http.MethodGet, server.URL+"/v1/web/backends", nil, "", "")
 	value := decodeJSON(t, resp)
 	backends := value["backends"].([]any)
-	if len(backends) != 2 || value["default"] != "a" {
+	if len(backends) != 3 || value["default"] != "local" {
 		t.Fatalf("backends = %+v", value)
 	}
-	if backends[1].(map[string]any)["read_only"] != true {
-		t.Fatalf("backend b read_only = %+v", backends[1])
+	if backends[2].(map[string]any)["read_only"] != true {
+		t.Fatalf("backend b read_only = %+v", backends[2])
+	}
+
+	resp = request(t, http.MethodGet, server.URL+"/v1/web/libraries", nil, "", "")
+	value = decodeJSON(t, resp)
+	libraries := value["libraries"].([]any)
+	if len(libraries) != 3 || libraries[0].(map[string]any)["id"] != "local" {
+		t.Fatalf("libraries = %+v", value)
+	}
+	if stats := libraries[0].(map[string]any)["stats"].(map[string]any); stats["games"] != float64(1) {
+		t.Fatalf("local stats = %+v", stats)
+	}
+
+	resp = request(t, http.MethodGet, server.URL+"/v1/web/libraries/a/games", nil, "", "")
+	value = decodeJSON(t, resp)
+	libraryGames := value["games"].([]any)
+	if len(libraryGames) != 1 || libraryGames[0].(map[string]any)["game"] != "游戏A" {
+		t.Fatalf("library a games = %+v", libraryGames)
+	}
+
+	resp = request(t, http.MethodGet, server.URL+"/v1/web/libraries/missing/games", nil, "", "")
+	value = decodeJSON(t, resp)
+	if resp.StatusCode != http.StatusNotFound || value["error"] != "library_not_found" {
+		t.Fatalf("unknown library status=%d value=%+v", resp.StatusCode, value)
 	}
 
 	resp = request(t, http.MethodGet, server.URL+"/v1/web/games?backend=a", nil, "", "")

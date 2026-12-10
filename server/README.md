@@ -4,7 +4,7 @@
 
 `linksave-server` 是 LinkSave 的**可选 HTTP 后端**。它主要是一个自包含的 Go 对象服务，负责文件级对象 I/O；V2 云端布局、版本仲裁、缓存和冲突处理仍由 LinkSave 客户端负责。
 
-它还内置一个 **Web 管理页**（`http://host:port/`），用于浏览、下载、上传/替换和删除云端存档；配置 `-backends backends.json` 后还可以作为 WebDAV 管理客户端管理多个 WebDAV 云端。HTML/CSS/JS 在编译期用 `//go:embed` 嵌入二进制，查询走运行时生成的纯 Go SQLite 索引；部署时仍只有一个可执行文件，不需要附带静态资源目录。
+它还内置一个 **Web 管理页**（`http://host:port/`），用于浏览、下载、上传/替换和删除云端存档；本地 HTTP 库始终存在，配置 `-libraries libraries.json` 后还可以管理多个 WebDAV 存储库。HTML/CSS/JS 在编译期用 `//go:embed` 嵌入二进制，查询走运行时生成的纯 Go SQLite 索引；部署时仍只有一个可执行文件，不需要附带静态资源目录。
 
 它不是 WebDAV 服务端，也不会替代现有 WebDAV 部署。LinkSave 的默认后端仍然是 `kind = "webdav"`，HTTP 是显式可选项；Web 管理页的 WebDAV 支持是只读/管理客户端，不改变客户端的同步路径。
 
@@ -29,21 +29,23 @@
 | POST | `/v1/objects/mkdir?path=...` | 创建目录及父目录 |
 | POST | `/v1/objects/move` | 重命名，可覆盖目标 |
 | GET | `/` | 内置 Web 管理页 |
-| GET | `/v1/web/backends` | 列出本地/WebDAV 管理后端 |
-| GET | `/v1/web/overview` | 管理页概览统计 |
-| GET | `/v1/web/games` | 游戏/单元列表 |
-| GET | `/v1/web/game?platform=&sha=` | 单个游戏详情（含 `meta.json`） |
-| GET | `/v1/web/download?path=...` | 以附件下载文件 |
-| GET | `/v1/web/preview?path=...` | 以内联图片返回存档缩略图（png/jpeg/webp/gif） |
-| POST | `/v1/web/sav?platform=&sha=` | 上传/替换电池存档（原始 `.sav`） |
-| POST | `/v1/web/state?platform=&sha=&scope=&template=` | 上传/替换即时存档（`.state` 或环状 zip） |
-| GET | `/v1/web/trash` | 回收站列表 |
-| GET | `/v1/web/trash/download?name=` | 把回收站条目打包为 zip 下载 |
-| DELETE | `/v1/web/trash?name=` | 永久删除回收站条目（需 `X-LinkSave-Web: 1`） |
-| DELETE | `/v1/web/unit?platform=&sha=&unit=&scope=` | 删除指定存档单元到回收站（需 `X-LinkSave-Web: 1`） |
-| DELETE | `/v1/web/game?platform=&sha=` | 删除整游戏到回收站（需 `X-LinkSave-Web: 1`） |
+| GET | `/v1/web/libraries` | 列出存储库（本地 HTTP + WebDAV）及统计/状态 |
+| GET | `/v1/web/backends` | `/libraries` 的兼容别名 |
+| GET | `/v1/web/libraries/{id}/overview` | 指定库的统计、平台分布和最近更新 |
+| GET | `/v1/web/libraries/{id}/games` | 指定库的游戏/单元列表 |
+| GET | `/v1/web/libraries/{id}/game?platform=&sha=` | 指定库的单个游戏详情（含 `meta.json`） |
+| GET | `/v1/web/libraries/{id}/download?path=...` | 以附件下载指定库文件 |
+| GET | `/v1/web/libraries/{id}/preview?path=...` | 返回指定库缩略图（png/jpeg/webp/gif） |
+| POST | `/v1/web/libraries/{id}/sav?platform=&sha=` | 上传/替换电池存档（原始 `.sav`） |
+| POST | `/v1/web/libraries/{id}/state?platform=&sha=&scope=&template=` | 上传/替换即时存档（`.state` 或环状 zip） |
+| GET | `/v1/web/libraries/{id}/trash` | 指定库的回收站列表 |
+| GET | `/v1/web/libraries/{id}/trash/download?name=` | 把指定库回收站条目打包为 zip |
+| DELETE | `/v1/web/libraries/{id}/trash?name=` | 永久删除条目（需 `X-LinkSave-Web: 1`） |
+| DELETE | `/v1/web/libraries/{id}/unit?platform=&sha=&unit=&scope=` | 删除指定单元到回收站（需 `X-LinkSave-Web: 1`） |
+| DELETE | `/v1/web/libraries/{id}/game?platform=&sha=` | 删除整游戏到回收站（需 `X-LinkSave-Web: 1`） |
+| GET | `/v1/web/overview` / `/v1/web/games` / ... | v0.0.7 兼容别名；`backend=<id>` 选择库，不传时使用 `local` |
 
-Web 管理页接口可用 `backend=<id>` 选择后端；不传时使用第一个后端。写操作还需要 `X-LinkSave-Web: 1`。
+规范接口是 `/v1/web/libraries/{id}/...`；旧 `backend=<id>` 参数保留一个版本周期。写操作还需要 `X-LinkSave-Web: 1`。
 
 `path` 是相对服务端 `-root` 的斜杠路径，不能包含绝对路径、`..`、空路径段或控制字符。
 
@@ -51,22 +53,23 @@ Web 管理页接口可用 `backend=<id>` 选择后端；不传时使用第一个
 
 浏览器打开 `http://127.0.0.1:8788/`（或实际 `-listen` 地址）即可：
 
-- **概览**：游戏/单元/文件数量、占用空间、平台分布、最近更新、服务信息。
+- **存储库**：存储库总览列出本地 HTTP 库和所有 WebDAV 库，显示在线状态、只读状态、游戏/单元/文件/容量；进入某个库后再浏览存档。
 - **存档库**：按平台筛选、按游戏名/SHA 搜索；查看每个游戏的 `state`/`sav`/附加单元版本、设备、更新时间与文件列表；有缩略图时直接预览；下载单个文件；上传/替换电池存档和即时存档；在已有游戏下补 `sav`，或从已有 state lane 模板补即时存档；删除指定存档单元或整游戏（需输入游戏名确认，删除会进入回收站）。
-- **回收站**：网页删除的单元/整游戏先移到后端根目录的 `.linksave-trash/`，不参与 LinkSave 同步；可在此下载或永久删除。
-- **文件**：只读浏览本地后端的目录树，逐层进入并下载文件；配置 WebDAV 后端时该页仍只显示本地 `-root`。
+- **回收站**：按库查看；网页删除的单元/整游戏先移到该库根目录的 `.linksave-trash/`，不参与 LinkSave 同步；可下载或永久删除。
+- **文件**：只读浏览本地 HTTP 库的目录树，逐层进入并下载文件。
 - **关于**：服务端版本、存储根、认证状态和 API 列表。
 
-### WebDAV 后端
+### WebDAV 存储库
 
-除本地 `-root` 外，可通过 `-backends backends.json` 让 Web 管理页管理多个 WebDAV 云端。配置文件是管理员维护的 JSON，例如：
+除本地 `-root` 外，可通过 `-libraries libraries.json` 让 Web 管理页同时管理多个 WebDAV 云端。配置文件是管理员维护的 JSON，例如：
 
 ```json
 {
-  "backends": [
+  "libraries": [
     {
       "id": "nextcloud",
       "name": "Nextcloud",
+      "kind": "webdav",
       "url": "https://cloud.example.com/remote.php/dav/files/user/linksave",
       "username": "user",
       "password_env": "LINKSAVE_WEBDAV_NEXTCLOUD_PASSWORD",
@@ -77,6 +80,7 @@ Web 管理页接口可用 `backend=<id>` 选择后端；不传时使用第一个
     {
       "id": "fnos",
       "name": "fnOS",
+      "kind": "webdav",
       "url": "http://192.168.1.10:5005/linksave",
       "username": "linksave",
       "password_env": "LINKSAVE_WEBDAV_FNOS_PASSWORD",
@@ -86,10 +90,12 @@ Web 管理页接口可用 `backend=<id>` 选择后端；不传时使用第一个
 }
 ```
 
+- 本地 HTTP 库是**自动的**，不需要写在 JSON 里，始终使用 `-root`。
+- `-backends backends.json` 是旧格式兼容别名；新配置请用 `-libraries`，JSON 也可以用 `backends` 数组。
 - `url` 是包含 `layout.json` 的 WebDAV collection；服务端只访问该 collection 内部，拒绝 `..`、绝对路径和控制字符。
 - 密码优先从 `password_env` 指定的环境变量读取；`password` 字段只建议在受限权限的本地配置里应急使用。
-- 每个后端有独立 SQLite 索引（默认 `linksave-server-<id>.sqlite`，与主索引同目录）和独立回收站；`read_only: true` 时页面隐藏写操作，服务端也会拒绝写请求。
-- Web 管理页顶部出现后端选择器；不配置 `-backends` 时仍使用本地 `-root`。
+- 每个库有独立 SQLite 索引（默认 `linksave-server-<id>.sqlite`，与主索引同目录）和独立回收站；`read_only: true` 时页面隐藏写操作，服务端也会拒绝写请求。
+- Web 管理页是**存储库总览 + 分库页面**，没有全局“切换后端”下拉；本地库和所有 WebDAV 库同时显示。
 - HTTP API v1（`/v1/objects`）仍只操作本地 `-root`，与 WebDAV 管理互不影响。
 - 网页上传只接受 LinkSave 存档：电池存档为 `.sav`；即时存档为单文件 `.state` 或 linkSlot 环状 zip（`resume.state` + 时间戳 `.state`/`.png`）。服务端会校验路径/文件名/meta/schema，并重新生成 `meta.json`、递增 version、计算哈希；不会上传任意 WebDAV 文件。
 - 删除/替换会先移到隐藏回收站；LinkSave 客户端看不到回收站。但删除不是 tombstone：仍有本地存档的设备下次同步可能重新推送，页面会明确提示。
@@ -229,7 +235,7 @@ linksave sync --storage http ...
 
 ## 版本
 
-服务端二进制有独立的 `Version`（`internal/httpapi.Version`，当前 `0.3.3`）和发布节奏。它**不会**修改 LinkSave CLI 的 `schema` / `protocol`，也不会修改 V2 云端 `layout` 或 `meta.json` schema。
+服务端二进制有独立的 `Version`（`internal/httpapi.Version`，当前 `0.3.4`）和发布节奏。它**不会**修改 LinkSave CLI 的 `schema` / `protocol`，也不会修改 V2 云端 `layout` 或 `meta.json` schema。
 
 ## 文档
 

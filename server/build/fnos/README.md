@@ -78,6 +78,21 @@ password = "<credentials.txt 里的密码>"
 然后用 `--storage fnos` 同步。存档实际落在飞牛应用数据目录的
 `data/linksave/...` 下。
 
+## WebDAV 存储库
+
+本地 HTTP 库始终存在，使用应用数据目录下的存储根。若要同时管理 WebDAV：
+
+1. 把管理员维护的 `libraries.json` 放到应用数据目录（或任意可读路径）；
+2. 在 `server.env` 加：
+   ```sh
+   LINKSAVE_SERVER_LIBRARIES=/path/to/libraries.json
+   LINKSAVE_WEBDAV_NEXTCLOUD_PASSWORD=...
+   ```
+3. 重启应用，打开 Web 管理页的“存储库”总览。
+
+配置格式见 `server/configs/libraries.example.json`；旧的
+`LINKSAVE_SERVER_BACKENDS`/`-backends` 仍兼容。WebDAV 凭据只保存在服务端。
+
 ## 认证与安全
 
 - 首次启动自动生成随机密码，默认**不是匿名服务**；

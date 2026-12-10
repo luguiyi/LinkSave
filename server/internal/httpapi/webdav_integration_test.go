@@ -276,12 +276,12 @@ func TestWebDAVBackendReadWriteThroughHTTP(t *testing.T) {
 	server := httptest.NewServer(handler)
 	defer server.Close()
 
-	resp := request(t, http.MethodGet, server.URL+"/v1/web/backends", nil, "", "")
+	resp := request(t, http.MethodGet, server.URL+"/v1/web/libraries", nil, "", "")
 	value := decodeJSON(t, resp)
-	if len(value["backends"].([]any)) != 1 {
+	if len(value["libraries"].([]any)) != 2 {
 		t.Fatalf("backends=%+v", value)
 	}
-	resp = request(t, http.MethodGet, server.URL+"/v1/web/games", nil, "", "")
+	resp = request(t, http.MethodGet, server.URL+"/v1/web/libraries/dav/games", nil, "", "")
 	value = decodeJSON(t, resp)
 	games := value["games"].([]any)
 	if len(games) != 1 || games[0].(map[string]any)["game"] != "合金弹头" {
@@ -290,7 +290,7 @@ func TestWebDAVBackendReadWriteThroughHTTP(t *testing.T) {
 
 	// Replace the sav through the HTTP API; it must use WebDAV MKCOL/PUT/MOVE.
 	savQuery := url.Values{"platform": {"GBA"}, "sha": {testSHA}}.Encode()
-	req, err := http.NewRequest(http.MethodPost, server.URL+"/v1/web/sav?"+savQuery, strings.NewReader("new-sram"))
+	req, err := http.NewRequest(http.MethodPost, server.URL+"/v1/web/libraries/dav/sav?"+savQuery, strings.NewReader("new-sram"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -312,7 +312,7 @@ func TestWebDAVBackendReadWriteThroughHTTP(t *testing.T) {
 
 	// Replace the state through the HTTP API.
 	stateQuery := url.Values{"platform": {"GBA"}, "sha": {testSHA}, "scope": {"mgba"}}.Encode()
-	req, err = http.NewRequest(http.MethodPost, server.URL+"/v1/web/state?"+stateQuery, strings.NewReader("new-state"))
+	req, err = http.NewRequest(http.MethodPost, server.URL+"/v1/web/libraries/dav/state?"+stateQuery, strings.NewReader("new-state"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -330,7 +330,7 @@ func TestWebDAVBackendReadWriteThroughHTTP(t *testing.T) {
 	unitQuery := url.Values{
 		"platform": {"GBA"}, "sha": {testSHA}, "unit": {"sav"},
 	}.Encode()
-	req, err = http.NewRequest(http.MethodDelete, server.URL+"/v1/web/unit?"+unitQuery, nil)
+	req, err = http.NewRequest(http.MethodDelete, server.URL+"/v1/web/libraries/dav/unit?"+unitQuery, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -343,7 +343,7 @@ func TestWebDAVBackendReadWriteThroughHTTP(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || value["trashed"] == "" {
 		t.Fatalf("unit delete status=%d value=%+v", resp.StatusCode, value)
 	}
-	resp = request(t, http.MethodGet, server.URL+"/v1/web/trash", nil, "", "")
+	resp = request(t, http.MethodGet, server.URL+"/v1/web/libraries/dav/trash", nil, "", "")
 	value = decodeJSON(t, resp)
 	if len(value["entries"].([]any)) == 0 {
 		t.Fatalf("trash empty after webdav delete: %+v", value)

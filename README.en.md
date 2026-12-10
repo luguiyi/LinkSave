@@ -15,6 +15,19 @@ The project started as the cloud-save CLI inside linkSlot, but it is no longer t
 
 > The linked protocol, configuration, and quick-start documents are currently written in Chinese.
 
+## Version lines
+
+The CLI and `linksave-server` are two independent version lines in one repository,
+separated by tags and releases:
+
+- **CLI**: `v0.0.x`; see `linksave version --json`. It only bumps when CLI behavior changes.
+- **server**: `linksave-server 0.3.x`; patch-only. Server-only releases use the
+  `server-v0.3.x` tag and report their version at `/v1/health`.
+- A server update does **not** require a CLI upgrade. Compatibility is defined by
+  `protocol`, cloud `layout` and `meta.json` schema, not by matching version numbers.
+- CLI releases keep the Latest badge on `v0.0.x`; server-only releases use
+  `server-v0.3.x` and do not consume CLI tags.
+
 ## Design
 
 - **Profile-driven**: `platforms`, `cores`, `roots`, and `units` come from a profile. Built-in `generic` and `linkslot` profiles are available, and a `linksave/profile/1` JSON file can be loaded too.
@@ -174,8 +187,8 @@ Select it with `linksave sync --storage http ...`; without `--storage`, the
 The server also ships a built-in web console: open `http://127.0.0.1:8788/` to
 inspect games/unit versions, preview thumbnails, download saves, upload/replace
 battery saves and save states, and delete to a trash that never syncs. With
-`-backends backends.json` it can manage multiple WebDAV clouds (single admin).
-The page assets are embedded into the binary at build time and queries use a
+`-libraries libraries.json` it can manage multiple WebDAV libraries (single admin)
+alongside the always-present local HTTP library. The page assets are embedded into the binary at build time and queries use a
 runtime-generated pure-Go SQLite index. For fnOS (Feiniu) NAS deployments,
 `server/build/fnos/` builds a `.fpk` containing both x86 and arm binaries.
 

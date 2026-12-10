@@ -14,6 +14,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/luguiyi/linksave-server/internal/catalog"
@@ -29,6 +30,8 @@ const webCSP = "default-src 'self'; script-src 'self'; style-src 'self'; " +
 
 func (s *Server) registerWebRoutes() {
 	s.mux.HandleFunc("/v1/web/backends", s.auth(s.handleWebBackends))
+	s.mux.HandleFunc("/v1/web/libraries", s.auth(s.handleWebLibraries))
+	s.mux.HandleFunc("/v1/web/libraries/", s.auth(s.handleWebLibraryScoped))
 	s.mux.HandleFunc("/v1/web/overview", s.auth(s.handleWebOverview))
 	s.mux.HandleFunc("/v1/web/games", s.auth(s.handleWebGames))
 	s.mux.HandleFunc("/v1/web/game", s.auth(s.handleWebGame))
@@ -87,28 +90,137 @@ func (s *Server) handleWebAsset(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) libraryInfo(state *webBackendState) map[string]any {
+	info := map[string]any{
+		"id":        state.cfg.ID,
+		"name":      state.cfg.Name,
+		"kind":      state.cfg.Kind,
+		"root":      state.cfg.Backend.Root(),
+		"max_body":  state.cfg.Backend.MaxBody(),
+		"read_only": state.cfg.ReadOnly,
+		"default":   state.cfg.ID == s.webDefault,
+		"status":    "online",
+		"warnings":  []string{},
+	}
+	games, layout, warnings, err := s.loadGames(state)
+	if err != nil {
+		info["status"] = "error"
+		info["last_error"] = err.Error()
+		info["stats"] = map[string]any{
+			"games": 0, "units": 0, "files": 0, "bytes": 0, "platforms": 0,
+		}
+		return info
+	}
+	summary := catalog.Summarize(games, warnings)
+	if summary.Warnings != nil {
+		info["warnings"] = summary.Warnings
+	}
+	info["stats"] = summary.Stats
+	info["layout"] = layout
+	return info
+}
+
+func (s *Server) libraryPayload() []map[string]any {
+	libraries := make([]map[string]any, len(s.webOrder))
+	var wait sync.WaitGroup
+	for index, id := range s.webOrder {
+		state := s.webBackends[id]
+		if state == nil {
+			continue
+		}
+		wait.Add(1)
+		go func(slot int, current *webBackendState) {
+			defer wait.Done()
+			libraries[slot] = s.libraryInfo(current)
+		}(index, state)
+	}
+	wait.Wait()
+	result := make([]map[string]any, 0, len(libraries))
+	for _, library := range libraries {
+		if library != nil {
+			result = append(result, library)
+		}
+	}
+	return result
+}
+
+func (s *Server) handleWebLibraries(w http.ResponseWriter, r *http.Request) {
+	if !allowRead(w, r) {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"libraries": s.libraryPayload(),
+		"default":   s.webDefault,
+	})
+}
+
 func (s *Server) handleWebBackends(w http.ResponseWriter, r *http.Request) {
 	if !allowRead(w, r) {
 		return
 	}
-	backends := make([]map[string]any, 0, len(s.webOrder))
-	for _, id := range s.webOrder {
-		state := s.webBackends[id]
-		backends = append(backends, map[string]any{
-			"id":        state.cfg.ID,
-			"name":      state.cfg.Name,
-			"kind":      state.cfg.Kind,
-			"root":      state.cfg.Backend.Root(),
-			"max_body":  state.cfg.Backend.MaxBody(),
-			"read_only": state.cfg.ReadOnly,
-			"default":   id == s.webDefault,
-		})
-	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
-		"backends": backends,
+		"backends": s.libraryPayload(),
 		"default":  s.webDefault,
 	})
+}
+
+func requestWithBackend(r *http.Request, id string) *http.Request {
+	clone := r.Clone(r.Context())
+	u := *r.URL
+	query := u.Query()
+	query.Set("backend", id)
+	u.RawQuery = query.Encode()
+	clone.URL = &u
+	return clone
+}
+
+// handleWebLibraryScoped serves /v1/web/libraries/{id}/... and delegates to the
+// legacy handlers with a backend query. The legacy endpoints remain as
+// compatibility aliases for old pages/scripts.
+func (s *Server) handleWebLibraryScoped(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/v1/web/libraries")
+	rest = strings.Trim(rest, "/")
+	if rest == "" {
+		s.handleWebLibraries(w, r)
+		return
+	}
+	parts := strings.Split(rest, "/")
+	id := parts[0]
+	if s.webBackends[id] == nil {
+		writeError(w, http.StatusNotFound, "library_not_found", "library not found")
+		return
+	}
+	scoped := requestWithBackend(r, id)
+	if len(parts) == 1 {
+		s.handleWebOverview(w, scoped)
+		return
+	}
+	switch strings.Join(parts[1:], "/") {
+	case "overview":
+		s.handleWebOverview(w, scoped)
+	case "games":
+		s.handleWebGames(w, scoped)
+	case "game":
+		s.handleWebGame(w, scoped)
+	case "sav":
+		s.handleWebSavUpload(w, scoped)
+	case "state":
+		s.handleWebStateUpload(w, scoped)
+	case "unit":
+		s.handleWebUnit(w, scoped)
+	case "download":
+		s.handleWebDownload(w, scoped)
+	case "preview":
+		s.handleWebPreview(w, scoped)
+	case "trash":
+		s.handleWebTrash(w, scoped)
+	case "trash/download":
+		s.handleWebTrashDownload(w, scoped)
+	default:
+		writeError(w, http.StatusNotFound, "not_found", "unknown library endpoint")
+	}
 }
 
 func (s *Server) selectWebBackend(w http.ResponseWriter, r *http.Request) (*webBackendState, bool) {
@@ -307,6 +419,8 @@ func (s *Server) handleWebGameDelete(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "read_only", "backend is read-only")
 		return
 	}
+	backend.writeMu.Lock()
+	defer backend.writeMu.Unlock()
 	platform, sha, ok := webGameID(w, r)
 	if !ok {
 		return
@@ -356,6 +470,8 @@ func (s *Server) handleWebUnit(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "read_only", "backend is read-only")
 		return
 	}
+	backend.writeMu.Lock()
+	defer backend.writeMu.Unlock()
 	platform, sha, ok := webGameID(w, r)
 	if !ok {
 		return

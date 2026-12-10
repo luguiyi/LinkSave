@@ -8,8 +8,9 @@ layout, version arbitration, caching and conflict handling.
 
 It also ships a built-in **web console** (`http://host:port/`) for browsing,
 downloading, uploading/replacing and deleting cloud saves. With
-`-backends backends.json` it can also act as a WebDAV management client for
-multiple WebDAV clouds. HTML/CSS/JS are embedded into the binary with
+`-libraries libraries.json` it can also act as a WebDAV management client for
+multiple WebDAV clouds. The local HTTP library is always present. HTML/CSS/JS
+are embedded into the binary with
 `//go:embed`, and queries use a runtime-generated pure-Go SQLite index, so
 deployment is still a single executable with no runtime asset directory.
 
@@ -40,22 +41,23 @@ Endpoints:
 | POST | `/v1/objects/mkdir?path=...` | create directory and parents |
 | POST | `/v1/objects/move` | rename with optional overwrite |
 | GET | `/` | embedded web console |
-| GET | `/v1/web/backends` | list local/WebDAV console backends |
-| GET | `/v1/web/overview` | console overview counters |
-| GET | `/v1/web/games` | game/unit list |
-| GET | `/v1/web/game?platform=&sha=` | one game with raw `meta.json` |
-| GET | `/v1/web/download?path=...` | download one object as an attachment |
-| GET | `/v1/web/preview?path=...` | inline save-state thumbnail (png/jpeg/webp/gif) |
-| POST | `/v1/web/sav?platform=&sha=` | upload/replace a battery save (raw `.sav`) |
-| POST | `/v1/web/state?platform=&sha=&scope=&template=` | upload/replace a save state (`.state` or ring zip) |
-| GET | `/v1/web/trash` | list trash entries |
-| GET | `/v1/web/trash/download?name=` | download a trash entry as a zip |
-| DELETE | `/v1/web/trash?name=` | permanently purge a trash entry (requires `X-LinkSave-Web: 1`) |
-| DELETE | `/v1/web/unit?platform=&sha=&unit=&scope=` | move one save unit to trash (requires `X-LinkSave-Web: 1`) |
-| DELETE | `/v1/web/game?platform=&sha=` | move one whole game to trash (requires `X-LinkSave-Web: 1`) |
+| GET | `/v1/web/libraries` | list local HTTP + WebDAV libraries, stats and status |
+| GET | `/v1/web/libraries/{id}/overview` | counters, platforms and recent updates for one library |
+| GET | `/v1/web/libraries/{id}/games` | game/unit list for one library |
+| GET | `/v1/web/libraries/{id}/game?platform=&sha=` | one game with raw `meta.json` |
+| GET | `/v1/web/libraries/{id}/download?path=...` | download one object as an attachment |
+| GET | `/v1/web/libraries/{id}/preview?path=...` | inline save-state thumbnail (png/jpeg/webp/gif) |
+| POST | `/v1/web/libraries/{id}/sav?platform=&sha=` | upload/replace a battery save (raw `.sav`) |
+| POST | `/v1/web/libraries/{id}/state?platform=&sha=&scope=&template=` | upload/replace a save state (`.state` or ring zip) |
+| GET | `/v1/web/libraries/{id}/trash` | list trash entries |
+| GET | `/v1/web/libraries/{id}/trash/download?name=` | download a trash entry as a zip |
+| DELETE | `/v1/web/libraries/{id}/trash?name=` | permanently purge a trash entry (requires `X-LinkSave-Web: 1`) |
+| DELETE | `/v1/web/libraries/{id}/unit?platform=&sha=&unit=&scope=` | move one save unit to trash (requires `X-LinkSave-Web: 1`) |
+| DELETE | `/v1/web/libraries/{id}/game?platform=&sha=` | move one whole game to trash (requires `X-LinkSave-Web: 1`) |
 
-Web-console endpoints accept `backend=<id>`; without it the first backend is
-used. Writes also require `X-LinkSave-Web: 1`.
+v0.0.7 endpoints such as `/v1/web/games` remain compatibility aliases and accept
+`backend=<id>`; without it they use `local`. Writes require
+`X-LinkSave-Web: 1`.
 
 `path` is slash-separated, relative to the server `-root`, and must not contain
 absolute paths, `..`, empty segments or control characters.
@@ -64,23 +66,25 @@ absolute paths, `..`, empty segments or control characters.
 
 Open `http://127.0.0.1:8788/` (or the actual `-listen` address):
 
-- **Overview**: game/unit/file counts, storage usage, platform breakdown, recent updates and server information.
+- **Libraries**: an overview of the local HTTP library and every WebDAV library, with status, read-only state, games/units/files and storage usage; enter one library to manage it.
 - **Saves**: filter by platform, search by game name or SHA; inspect each game's `state`/`sav`/extra units with versions, devices, timestamps and file lists; preview thumbnails when present; download individual files; upload/replace battery saves and save states; add a missing `sav` or a state from an existing state-lane template; delete one save unit or a whole game after typing its name to confirm. Deletes move to the trash.
-- **Trash**: web deletes move to the backend's hidden `.linksave-trash/` directory, which LinkSave ignores; entries can be downloaded or permanently purged there.
-- **Files**: read-only browse of the local backend tree with per-file downloads; when WebDAV backends are configured this page still shows the local `-root`.
+- **Trash**: per-library web deletes move to that library's hidden `.linksave-trash/` directory, which LinkSave ignores; entries can be downloaded or permanently purged there.
+- **Files**: read-only browse of the local HTTP library tree with per-file downloads.
 - **About**: server version, storage root, authentication state and API list.
 
-### WebDAV backends
+### WebDAV libraries
 
-Pass `-backends backends.json` to let the console manage one or more WebDAV
-clouds in addition to the local `-root`. The JSON file is administrator-owned:
+Pass `-libraries libraries.json` to let the console manage one or more WebDAV
+libraries in addition to the local HTTP library. The JSON file is
+administrator-owned:
 
 ```json
 {
-  "backends": [
+  "libraries": [
     {
       "id": "nextcloud",
       "name": "Nextcloud",
+      "kind": "webdav",
       "url": "https://cloud.example.com/remote.php/dav/files/user/linksave",
       "username": "user",
       "password_env": "LINKSAVE_WEBDAV_NEXTCLOUD_PASSWORD",
@@ -92,16 +96,20 @@ clouds in addition to the local `-root`. The JSON file is administrator-owned:
 }
 ```
 
+- The local HTTP library is automatic and always present; it uses `-root`.
+- `-backends backends.json` remains a compatibility alias. New deployments
+  should use `-libraries`; a `backends` array is also accepted.
 - `url` is the WebDAV collection containing `layout.json`; the server stays
   inside that collection and rejects `..`, absolute paths and control
   characters.
 - `password_env` is preferred; the `password` field is only an emergency local
   option. WebDAV credentials never reach the browser.
-- Each backend gets its own SQLite index (`linksave-server-<id>.sqlite` next to
+- Each library gets its own SQLite index (`linksave-server-<id>.sqlite` next to
   the main index by default) and its own trash. `read_only: true` hides and
   rejects all writes.
-- Without `-backends`, the console keeps using the local `-root`. The HTTP API
-  v1 (`/v1/objects`) always operates on the local `-root`.
+- The console uses a library overview plus per-library pages; there is no global
+  backend switch. The HTTP API v1 (`/v1/objects`) always operates on the local
+  `-root`.
 - Uploads are limited to LinkSave saves: `.sav` for battery saves, `.state` or
   a linkSlot ring zip (`resume.state` plus timestamped `.state`/`.png`) for save
   states. The server validates schema/paths and regenerates `meta.json` with a
@@ -291,5 +299,5 @@ so existing configurations keep working.
 ## Versioning
 
 The server binary has its own `Version` (`internal/httpapi.Version`, currently
-`0.3.3`) and its own release cadence. It does **not** change LinkSave's CLI
+`0.3.4`) and its own release cadence. It does **not** change LinkSave's CLI
 `protocol` or the V2 cloud layout.

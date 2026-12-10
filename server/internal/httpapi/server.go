@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/luguiyi/linksave-server/internal/catalog"
 	"github.com/luguiyi/linksave-server/internal/indexdb"
@@ -19,7 +20,7 @@ import (
 // Version is the server's own version; it is independent of LinkSave's CLI
 // protocol and cloud layout versions. Release builds override it with
 // -ldflags "-X .../internal/httpapi.Version=<version>".
-var Version = "0.3.3"
+var Version = "0.3.4"
 
 // WebBackend is the read/write storage surface used by the web console. The
 // local filesystem store and the WebDAV client both implement it.
@@ -57,6 +58,7 @@ type Config struct {
 type webBackendState struct {
 	cfg     WebBackendConfig
 	catalog *catalog.Catalog
+	writeMu sync.Mutex
 }
 
 // Server implements http.Handler.
@@ -87,19 +89,39 @@ func New(cfg Config) *Server {
 		webBackends: map[string]*webBackendState{},
 	}
 	if len(cfg.WebBackends) == 0 {
-		cfg.WebBackends = []WebBackendConfig{{
-			ID:      "local",
-			Name:    "本地存储",
-			Kind:    "local",
-			Backend: cfg.Store,
-			Index:   cfg.Index,
-		}}
+		cfg.WebBackends = nil
 	}
+	// The local HTTP library always exists. Configured WebDAV libraries are
+	// additive; they never replace it.
+	local := WebBackendConfig{
+		ID:      "local",
+		Name:    "本地 HTTP",
+		Kind:    "local",
+		Backend: cfg.Store,
+		Index:   cfg.Index,
+	}
+	s.webBackends[local.ID] = &webBackendState{
+		cfg:     local,
+		catalog: catalog.New(cfg.Store),
+	}
+	s.webOrder = append(s.webOrder, local.ID)
 	for _, backend := range cfg.WebBackends {
 		if backend.Backend == nil || strings.TrimSpace(backend.ID) == "" {
 			continue
 		}
 		id := strings.TrimSpace(backend.ID)
+		if id == local.ID {
+			if s.logger != nil {
+				s.logger.Printf("web: ignoring remote backend with reserved id %q", id)
+			}
+			continue
+		}
+		if _, exists := s.webBackends[id]; exists {
+			if s.logger != nil {
+				s.logger.Printf("web: ignoring duplicate backend id %q", id)
+			}
+			continue
+		}
 		if backend.Name == "" {
 			backend.Name = id
 		}
@@ -112,22 +134,7 @@ func New(cfg Config) *Server {
 		}
 		s.webOrder = append(s.webOrder, id)
 	}
-	if len(s.webOrder) == 0 {
-		// Keep the server usable even if a caller supplied only invalid
-		// entries: fall back to the local store.
-		s.webBackends["local"] = &webBackendState{
-			cfg: WebBackendConfig{
-				ID:      "local",
-				Name:    "本地存储",
-				Kind:    "local",
-				Backend: cfg.Store,
-				Index:   cfg.Index,
-			},
-			catalog: catalog.New(cfg.Store),
-		}
-		s.webOrder = []string{"local"}
-	}
-	s.webDefault = s.webOrder[0]
+	s.webDefault = "local"
 	s.mux.HandleFunc("/v1/health", s.auth(s.handleHealth))
 	s.mux.HandleFunc("/v1/objects", s.auth(s.handleObject))
 	s.mux.HandleFunc("/v1/objects/mkdir", s.auth(func(w http.ResponseWriter, r *http.Request) {

@@ -217,6 +217,8 @@ func (s *Server) handleWebTrashDelete(w http.ResponseWriter, r *http.Request, ba
 		writeError(w, http.StatusForbidden, "read_only", "backend is read-only")
 		return
 	}
+	backend.writeMu.Lock()
+	defer backend.writeMu.Unlock()
 	id := strings.TrimSpace(r.URL.Query().Get("name"))
 	if !validTrashName(id) {
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid trash entry")

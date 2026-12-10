@@ -42,7 +42,7 @@ HTTP Basic。`-username` 为空时服务端关闭认证；默认监听 `0.0.0.0:
 返回 `200`：
 
 ```json
-{"ok":true,"service":"linksave-server","api":1,"version":"0.3.3"}
+{"ok":true,"service":"linksave-server","api":1,"version":"0.3.4"}
 ```
 
 LinkSave 用它作为 `probe()`。
@@ -88,32 +88,34 @@ LinkSave 用它作为 `probe()`。
 ## Web 管理页
 
 服务端在 `/` 提供内嵌的单页管理页（HTML/CSS/JS 编译期嵌入二进制），与 API
-共用 HTTP Basic 认证。页面可以管理本地 `-root`，也可以通过 `-backends backends.json`
-管理多个 WebDAV 云端；不配置时仍使用本地后端。
+共用 HTTP Basic 认证。页面以“存储库总览 + 分库页面”管理本地 `-root`，也可以通过
+`-libraries libraries.json` 同时管理多个 WebDAV 云端；本地库始终存在。
 
 页面查询走 SQLite 索引（`modernc.org/sqlite`，纯 Go）；本地索引默认位于服务端
-可执行文件同目录，WebDAV 后端默认使用同目录的 `linksave-server-<id>.sqlite`。
-可用 `-index` 改写本地索引，或设为 `off` 关闭；每个后端可在 JSON 中用 `index` 覆盖。
+可执行文件同目录，WebDAV 库默认使用同目录的 `linksave-server-<id>.sqlite`。
+可用 `-index` 改写本地索引，或设为 `off` 关闭；每个库可在 JSON 中用 `index` 覆盖。
 索引是派生缓存，删除后会重建。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/v1/web/backends` | 列出本地/WebDAV 管理后端 |
-| GET | `/v1/web/overview` | 计数、平台分布、最近更新、服务信息 |
-| GET | `/v1/web/games` | 按平台 + ROM SHA-256 分组的游戏/单元列表 |
-| GET | `/v1/web/game?platform=GBA&sha=...` | 单个游戏，单元额外带原始 `meta.json` |
-| GET | `/v1/web/download?path=...` | 附件方式下载单个文件 |
-| GET | `/v1/web/preview?path=...` | 内联图片预览（png/jpeg/webp/gif） |
-| POST | `/v1/web/sav?platform=GBA&sha=...` | 上传/替换电池存档（原始 `.sav`） |
-| POST | `/v1/web/state?platform=GBA&sha=...&scope=...` | 上传/替换即时存档（单文件 `.state` 或环状 zip） |
-| GET | `/v1/web/trash` | 回收站列表 |
-| GET | `/v1/web/trash/download?name=...` | 把回收站条目打包为 zip 下载 |
-| DELETE | `/v1/web/trash?name=...` | 永久删除回收站条目 |
-| DELETE | `/v1/web/unit?platform=GBA&sha=...&unit=state&scope=...` | 删除指定单元到回收站 |
-| DELETE | `/v1/web/game?platform=GBA&sha=...` | 删除整游戏到回收站 |
+| GET | `/v1/web/libraries` | 列出本地 HTTP + WebDAV 存储库、统计和状态 |
+| GET | `/v1/web/libraries/{id}/overview` | 指定库的计数、平台分布、最近更新、服务信息 |
+| GET | `/v1/web/libraries/{id}/games` | 指定库的游戏/单元列表 |
+| GET | `/v1/web/libraries/{id}/game?platform=GBA&sha=...` | 指定库的单个游戏，含原始 `meta.json` |
+| GET | `/v1/web/libraries/{id}/download?path=...` | 下载指定库文件 |
+| GET | `/v1/web/libraries/{id}/preview?path=...` | 内联缩略图（png/jpeg/webp/gif） |
+| POST | `/v1/web/libraries/{id}/sav?platform=GBA&sha=...` | 上传/替换电池存档 |
+| POST | `/v1/web/libraries/{id}/state?platform=GBA&sha=...&scope=...` | 上传/替换即时存档 |
+| GET | `/v1/web/libraries/{id}/trash` | 回收站列表 |
+| GET | `/v1/web/libraries/{id}/trash/download?name=...` | 回收站条目 zip 下载 |
+| DELETE | `/v1/web/libraries/{id}/trash?name=...` | 永久删除回收站条目 |
+| DELETE | `/v1/web/libraries/{id}/unit?platform=GBA&sha=...&unit=state&scope=...` | 删除指定单元到回收站 |
+| DELETE | `/v1/web/libraries/{id}/game?platform=GBA&sha=...` | 删除整游戏到回收站 |
 
-Web 管理页接口支持 `backend=<id>`；不传时使用第一个后端。写操作还需请求头
-`X-LinkSave-Web: 1`；只读后端会返回 `403 read_only`。
+v0.0.7 的 `/v1/web/overview`、`/v1/web/games` 等旧接口保留为兼容别名，支持
+`backend=<id>`；不传时使用 `local`。管理页本身使用库作用域接口，不再有全局
+“当前后端”切换。写操作还需请求头 `X-LinkSave-Web: 1`；只读库会返回
+`403 read_only`。
 
 上传限制：
 
@@ -123,11 +125,12 @@ Web 管理页接口支持 `backend=<id>`；不传时使用第一个后端。写�
 - 补即时存档单元时用 `template=<已有 state 单元路径>` 复制 `core` /
   `state_format` / `ring.max`，不会凭空创建新的 state lane。
 - 服务端重新计算文件哈希和 `aggregate_hash`，`version` 递增，最后写
-  `meta.json`；旧单元/旧版本移到后端根目录的隐藏 `.linksave-trash/`。
+  `meta.json`；旧单元/旧版本移到该库根目录的隐藏 `.linksave-trash/`。
 - 回收站不参与 LinkSave 同步；但删除不是 tombstone，仍有本地存档的设备
   下次同步可能重新推送。
 
-示例 `backends.json` 见 `configs/backends.example.json`。
+示例 `libraries.json` 见 `configs/libraries.example.json`；旧 `backends.json`
+格式仍兼容（见 `configs/backends.example.json`）。
 
 ## 错误
 
@@ -135,7 +138,7 @@ Web 管理页接口支持 `backend=<id>`；不传时使用第一个后端。写�
 {"ok":false,"error":"not_found","detail":"object not found"}
 ```
 
-稳定错误码：`bad_path`、`not_found`、`conflict`、`auth`、`body_too_large`、`io`、`bad_request`、`method_not_allowed`。
+稳定错误码：`bad_path`、`not_found`、`library_not_found`、`conflict`、`auth`、`body_too_large`、`io`、`bad_request`、`method_not_allowed`。
 
 LinkSave 把 `401/403` 映射为 `auth`，`404/410` 映射为缺失对象，`408` 映射为 `timeout`，其它失败映射为 `server`。
 

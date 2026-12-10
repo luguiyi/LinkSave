@@ -25,26 +25,28 @@ import (
 
 func main() {
 	var (
-		listen       = envOr("LINKSAVE_SERVER_LISTEN", "0.0.0.0:8788")
-		root         = envOr("LINKSAVE_SERVER_ROOT", "./linksave-data")
-		username     = envOr("LINKSAVE_SERVER_USERNAME", "")
-		password     = envOr("LINKSAVE_SERVER_PASSWORD", "")
-		maxBodyS     = envOr("LINKSAVE_SERVER_MAX_BODY", "67108864")
-		cert         = envOr("LINKSAVE_SERVER_CERT", "")
-		key          = envOr("LINKSAVE_SERVER_KEY", "")
-		indexPath    = envOr("LINKSAVE_SERVER_INDEX", "")
-		backendsPath = envOr("LINKSAVE_SERVER_BACKENDS", "")
-		showVer      = false
+		listen        = envOr("LINKSAVE_SERVER_LISTEN", "0.0.0.0:8788")
+		root          = envOr("LINKSAVE_SERVER_ROOT", "./linksave-data")
+		username      = envOr("LINKSAVE_SERVER_USERNAME", "")
+		password      = envOr("LINKSAVE_SERVER_PASSWORD", "")
+		maxBodyS      = envOr("LINKSAVE_SERVER_MAX_BODY", "67108864")
+		cert          = envOr("LINKSAVE_SERVER_CERT", "")
+		key           = envOr("LINKSAVE_SERVER_KEY", "")
+		indexPath     = envOr("LINKSAVE_SERVER_INDEX", "")
+		librariesPath = envOr("LINKSAVE_SERVER_LIBRARIES", "")
+		backendsPath  = envOr("LINKSAVE_SERVER_BACKENDS", "")
+		showVer       = false
 	)
 	flag.StringVar(&listen, "listen", listen, "listen address, e.g. 0.0.0.0:8788")
-	flag.StringVar(&root, "root", root, "storage root directory")
+	flag.StringVar(&root, "root", root, "local storage root directory")
 	flag.StringVar(&username, "username", username, "HTTP Basic username (empty disables auth)")
 	flag.StringVar(&password, "password", password, "HTTP Basic password (prefer LINKSAVE_SERVER_PASSWORD)")
 	flag.StringVar(&maxBodyS, "max-body", maxBodyS, "maximum object size in bytes")
 	flag.StringVar(&cert, "tls-cert", cert, "TLS certificate PEM (with -tls-key)")
 	flag.StringVar(&key, "tls-key", key, "TLS private key PEM (with -tls-cert)")
 	flag.StringVar(&indexPath, "index", indexPath, "SQLite index file (default: next to the executable; 'off' disables)")
-	flag.StringVar(&backendsPath, "backends", backendsPath, "WebDAV backends JSON file (enables the multi-backend web console)")
+	flag.StringVar(&librariesPath, "libraries", librariesPath, "storage libraries JSON file (WebDAV libraries; local is automatic)")
+	flag.StringVar(&backendsPath, "backends", backendsPath, "deprecated alias for -libraries")
 	flag.BoolVar(&showVer, "version", false, "print the server version and exit")
 	flag.Parse()
 
@@ -100,10 +102,14 @@ func main() {
 
 	var webBackends []httpapi.WebBackendConfig
 	var webIndexes []*indexdb.Index
-	if strings.TrimSpace(backendsPath) != "" {
-		opened, indexes, openErr := loadWebBackends(backendsPath, indexPath, maxBody, logger)
+	configPath := strings.TrimSpace(librariesPath)
+	if configPath == "" {
+		configPath = strings.TrimSpace(backendsPath)
+	}
+	if configPath != "" {
+		opened, indexes, openErr := loadWebBackends(configPath, indexPath, maxBody, logger)
 		if openErr != nil {
-			logger.Fatalf("load webdav backends: %v", openErr)
+			logger.Fatalf("load webdav libraries: %v", openErr)
 		}
 		webBackends = opened
 		webIndexes = indexes
@@ -114,7 +120,7 @@ func main() {
 				}
 			}(openedIndex)
 		}
-		logger.Printf("web console backends: %d WebDAV backend(s)", len(webBackends))
+		logger.Printf("web console WebDAV libraries: %d", len(webBackends))
 	}
 
 	handler := httpapi.New(httpapi.Config{
@@ -172,12 +178,14 @@ func envOr(name, fallback string) string {
 }
 
 type backendsFile struct {
-	Backends []backendConfig `json:"backends"`
+	Libraries []backendConfig `json:"libraries"`
+	Backends  []backendConfig `json:"backends"`
 }
 
 type backendConfig struct {
 	ID             string `json:"id"`
 	Name           string `json:"name"`
+	Kind           string `json:"kind"`
 	URL            string `json:"url"`
 	Username       string `json:"username"`
 	Password       string `json:"password"`
@@ -190,33 +198,51 @@ type backendConfig struct {
 func loadWebBackends(path, indexPath string, maxBody int64, logger *log.Logger) ([]httpapi.WebBackendConfig, []*indexdb.Index, error) {
 	raw, err := os.ReadFile(strings.TrimSpace(path))
 	if err != nil {
-		return nil, nil, fmt.Errorf("read backends config: %w", err)
+		return nil, nil, fmt.Errorf("read libraries config: %w", err)
 	}
 	var doc backendsFile
 	if err := json.Unmarshal(raw, &doc); err != nil {
-		return nil, nil, fmt.Errorf("parse backends config: %w", err)
+		return nil, nil, fmt.Errorf("parse libraries config: %w", err)
 	}
-	if len(doc.Backends) == 0 {
-		return nil, nil, errors.New("backends config has no backends")
+	entries := doc.Libraries
+	if len(entries) == 0 {
+		entries = doc.Backends
+	}
+	if len(entries) == 0 {
+		return nil, nil, errors.New("libraries config has no WebDAV libraries")
 	}
 	seen := map[string]bool{}
-	out := make([]httpapi.WebBackendConfig, 0, len(doc.Backends))
-	indexes := make([]*indexdb.Index, 0, len(doc.Backends))
-	for i, item := range doc.Backends {
+	out := make([]httpapi.WebBackendConfig, 0, len(entries))
+	indexes := make([]*indexdb.Index, 0, len(entries))
+	for i, item := range entries {
 		id := strings.TrimSpace(item.ID)
 		if id == "" || strings.ContainsAny(id, `/\`) {
-			return nil, indexes, fmt.Errorf("backend %d has an invalid id", i)
+			return nil, indexes, fmt.Errorf("library %d has an invalid id", i)
+		}
+		if id == "local" {
+			return nil, indexes, fmt.Errorf("library id %q is reserved for the local HTTP library", id)
 		}
 		if seen[id] {
-			return nil, indexes, fmt.Errorf("duplicate backend id %q", id)
+			return nil, indexes, fmt.Errorf("duplicate library id %q", id)
 		}
 		seen[id] = true
+		kind := strings.ToLower(strings.TrimSpace(item.Kind))
+		switch kind {
+		case "", "webdav":
+			kind = "webdav"
+		case "local":
+			return nil, indexes, fmt.Errorf("library %s: local is automatic; do not configure it", id)
+		case "http":
+			return nil, indexes, fmt.Errorf("library %s: external HTTP libraries are not supported in this version", id)
+		default:
+			return nil, indexes, fmt.Errorf("library %s: unsupported kind %q", id, kind)
+		}
 		password := item.Password
 		if envName := strings.TrimSpace(item.PasswordEnv); envName != "" {
 			if value, ok := os.LookupEnv(envName); ok {
 				password = value
 			} else if logger != nil {
-				logger.Printf("warning: backend %s password_env %s is not set", id, envName)
+				logger.Printf("warning: library %s password_env %s is not set", id, envName)
 			}
 		}
 		timeout := time.Duration(item.TimeoutSeconds) * time.Second
@@ -228,7 +254,7 @@ func loadWebBackends(path, indexPath string, maxBody int64, logger *log.Logger) 
 			MaxBody:  maxBody,
 		})
 		if err != nil {
-			return nil, indexes, fmt.Errorf("backend %s: %w", id, err)
+			return nil, indexes, fmt.Errorf("library %s: %w", id, err)
 		}
 		name := strings.TrimSpace(item.Name)
 		if name == "" {
@@ -247,26 +273,26 @@ func loadWebBackends(path, indexPath string, maxBody int64, logger *log.Logger) 
 			opened, openErr := indexdb.Open(backendIndex, backend, indexdb.Options{Logger: logger})
 			if openErr != nil {
 				if logger != nil {
-					logger.Printf("warning: backend %s index disabled: %v", id, openErr)
+					logger.Printf("warning: library %s index disabled: %v", id, openErr)
 				}
 			} else {
 				index = opened
 				indexes = append(indexes, index)
 				if logger != nil {
-					logger.Printf("backend %s index: %s", id, backendIndex)
+					logger.Printf("library %s index: %s", id, backendIndex)
 				}
 			}
 		}
 		out = append(out, httpapi.WebBackendConfig{
 			ID:       id,
 			Name:     name,
-			Kind:     "webdav",
+			Kind:     kind,
 			Backend:  backend,
 			Index:    index,
 			ReadOnly: item.ReadOnly,
 		})
 		if logger != nil {
-			logger.Printf("webdav backend %s: %s (read_only=%t)", id, backend.Root(), item.ReadOnly)
+			logger.Printf("webdav library %s: %s (read_only=%t)", id, backend.Root(), item.ReadOnly)
 		}
 	}
 	return out, indexes, nil

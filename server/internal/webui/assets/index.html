@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#1a1a2e">
-  <meta name="description" content="LinkSave 云端存档管理：浏览、预览、上传/替换、下载，删除到不参与同步的回收站，可管理多个 WebDAV 后端。">
-  <title>概览 · LinkSave</title>
+  <meta name="description" content="LinkSave 云端存档管理：管理本地 HTTP 与多个 WebDAV 存储库，浏览、预览、上传/替换、删除到不参与同步的回收站。">
+  <title>存储库 · LinkSave</title>
   <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
   <link rel="stylesheet" href="/assets/app.css">
   <script src="/assets/app.js" defer></script>
@@ -16,7 +16,7 @@
 
   <header class="app-header">
     <div class="header-bar">
-      <a class="brand" href="#/overview" aria-label="LinkSave 云端存档管理概览">
+      <a class="brand" href="#/libraries" aria-label="LinkSave 存储库">
         <span class="brand-mark" aria-hidden="true">L</span>
         <span class="brand-copy">
           <span class="brand-name">LinkSave</span>
@@ -25,18 +25,12 @@
       </a>
 
       <nav class="main-nav" aria-label="主导航">
-        <a class="nav-tab" href="#/overview" data-nav="overview" aria-current="page">概览</a>
-        <a class="nav-tab" href="#/saves" data-nav="saves">存档库</a>
+        <a class="nav-tab" href="#/libraries" data-nav="libraries" aria-current="page">存储库</a>
         <a class="nav-tab" href="#/files" data-nav="files">文件</a>
-        <a class="nav-tab" href="#/trash" data-nav="trash">回收站</a>
         <a class="nav-tab" href="#/about" data-nav="about">关于</a>
       </nav>
 
       <div class="header-actions">
-        <label class="backend-picker" id="backend-picker" hidden>
-          <span class="backend-picker-label">后端</span>
-          <select class="backend-select" id="backend-select" aria-label="选择存档后端"></select>
-        </label>
         <div class="connection" id="connection-status" data-state="checking" role="status"
              aria-live="polite" title="连接状态">
           <span class="connection-dot" aria-hidden="true"></span>

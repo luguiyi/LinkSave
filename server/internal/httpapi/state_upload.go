@@ -266,6 +266,8 @@ func (s *Server) handleWebStateUpload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "read_only", "backend is read-only")
 		return
 	}
+	backend.writeMu.Lock()
+	defer backend.writeMu.Unlock()
 	platform, sha, ok := webGameID(w, r)
 	if !ok {
 		return

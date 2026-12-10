@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -49,5 +50,41 @@ func TestLoadWebBackendsRejectsDuplicates(t *testing.T) {
 	}
 	if _, _, err := loadWebBackends(path, "", 1<<20, nil); err == nil {
 		t.Fatal("duplicate ids must be rejected")
+	}
+}
+
+func TestLoadLibrariesConfig(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "libraries.json")
+	body := `{"libraries":[
+		{"id":"one","kind":"webdav","url":"https://example.invalid/dav"}
+	]}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	libraries, _, err := loadWebBackends(path, "", 1<<20, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(libraries) != 1 || libraries[0].ID != "one" || libraries[0].Kind != "webdav" {
+		t.Fatalf("libraries=%+v", libraries)
+	}
+}
+
+func TestLoadWebBackendsRejectsReservedAndUnsupportedKinds(t *testing.T) {
+	dir := t.TempDir()
+	cases := []string{
+		`{"libraries":[{"id":"local","url":"http://127.0.0.1:1/dav"}]}`,
+		`{"libraries":[{"id":"local2","kind":"local","url":"http://127.0.0.1:1/dav"}]}`,
+		`{"libraries":[{"id":"remote","kind":"http","url":"https://example.invalid/v1"}]}`,
+	}
+	for index, body := range cases {
+		path := filepath.Join(dir, fmt.Sprintf("libraries-%d.json", index))
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := loadWebBackends(path, "", 1<<20, nil); err == nil {
+			t.Fatalf("case %d must be rejected", index)
+		}
 	}
 }
