@@ -943,11 +943,11 @@ func TestWebAuthProtectsUIAndAPI(t *testing.T) {
 
 	resp := request(t, http.MethodGet, server.URL+"/", nil, "", "")
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("UI without auth status = %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("public UI status = %d", resp.StatusCode)
 	}
-	if header := resp.Header.Get("WWW-Authenticate"); header == "" {
-		t.Fatal("missing WWW-Authenticate")
+	if header := resp.Header.Get("WWW-Authenticate"); header != "" {
+		t.Fatal("public UI must not send a Basic challenge")
 	}
 
 	resp = request(t, http.MethodGet, server.URL+"/", nil, "alice", "secret")

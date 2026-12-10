@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/luguiyi/linksave-server/internal/auth"
 	"github.com/luguiyi/linksave-server/internal/catalog"
 	"github.com/luguiyi/linksave-server/internal/storage"
 	"github.com/luguiyi/linksave-server/internal/webui"
@@ -29,22 +30,27 @@ const webCSP = "default-src 'self'; script-src 'self'; style-src 'self'; " +
 	"form-action 'none'; frame-ancestors 'none'"
 
 func (s *Server) registerWebRoutes() {
-	s.mux.HandleFunc("/v1/web/backends", s.auth(s.handleWebBackends))
-	s.mux.HandleFunc("/v1/web/libraries", s.auth(s.handleWebLibraries))
-	s.mux.HandleFunc("/v1/web/libraries/", s.auth(s.handleWebLibraryScoped))
-	s.mux.HandleFunc("/v1/web/overview", s.auth(s.handleWebOverview))
-	s.mux.HandleFunc("/v1/web/games", s.auth(s.handleWebGames))
-	s.mux.HandleFunc("/v1/web/game", s.auth(s.handleWebGame))
-	s.mux.HandleFunc("/v1/web/sav", s.auth(s.handleWebSavUpload))
-	s.mux.HandleFunc("/v1/web/state", s.auth(s.handleWebStateUpload))
-	s.mux.HandleFunc("/v1/web/trash", s.auth(s.handleWebTrash))
-	s.mux.HandleFunc("/v1/web/trash/download", s.auth(s.handleWebTrashDownload))
-	s.mux.HandleFunc("/v1/web/unit", s.auth(s.handleWebUnit))
-	s.mux.HandleFunc("/v1/web/download", s.auth(s.handleWebDownload))
-	s.mux.HandleFunc("/v1/web/preview", s.auth(s.handleWebPreview))
-	s.mux.HandleFunc("/assets/", s.auth(s.handleWebAsset))
+	s.mux.HandleFunc("/v1/web/session", s.handleWebSession)
+	s.mux.HandleFunc("/v1/web/login", s.handleWebLogin)
+	s.mux.HandleFunc("/v1/web/logout", s.handleWebLogout)
+	s.mux.HandleFunc("/v1/web/backends", s.authWeb(s.handleWebBackends))
+	s.mux.HandleFunc("/v1/web/libraries", s.authWeb(s.handleWebLibraries))
+	s.mux.HandleFunc("/v1/web/libraries/", s.authWeb(s.handleWebLibraryScoped))
+	s.mux.HandleFunc("/v1/web/users", s.authAdmin(s.handleWebUsers))
+	s.mux.HandleFunc("/v1/web/users/", s.authAdmin(s.handleWebUser))
+	s.mux.HandleFunc("/v1/web/overview", s.authWeb(s.handleWebOverview))
+	s.mux.HandleFunc("/v1/web/games", s.authWeb(s.handleWebGames))
+	s.mux.HandleFunc("/v1/web/game", s.authWeb(s.handleWebGame))
+	s.mux.HandleFunc("/v1/web/sav", s.authWeb(s.handleWebSavUpload))
+	s.mux.HandleFunc("/v1/web/state", s.authWeb(s.handleWebStateUpload))
+	s.mux.HandleFunc("/v1/web/trash", s.authWeb(s.handleWebTrash))
+	s.mux.HandleFunc("/v1/web/trash/download", s.authWeb(s.handleWebTrashDownload))
+	s.mux.HandleFunc("/v1/web/unit", s.authWeb(s.handleWebUnit))
+	s.mux.HandleFunc("/v1/web/download", s.authWeb(s.handleWebDownload))
+	s.mux.HandleFunc("/v1/web/preview", s.authWeb(s.handleWebPreview))
+	s.mux.HandleFunc("/assets/", s.handleWebAsset)
 	// The catch-all serves the SPA; unknown /v1/ paths still return JSON 404.
-	s.mux.HandleFunc("/", s.auth(s.handleWebIndex))
+	s.mux.HandleFunc("/", s.handleWebIndex)
 }
 
 func (s *Server) handleWebIndex(w http.ResponseWriter, r *http.Request) {
@@ -92,15 +98,17 @@ func (s *Server) handleWebAsset(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) libraryInfo(state *webBackendState) map[string]any {
 	info := map[string]any{
-		"id":        state.cfg.ID,
-		"name":      state.cfg.Name,
-		"kind":      state.cfg.Kind,
-		"root":      state.cfg.Backend.Root(),
-		"max_body":  state.cfg.Backend.MaxBody(),
-		"read_only": state.cfg.ReadOnly,
-		"default":   state.cfg.ID == s.webDefault,
-		"status":    "online",
-		"warnings":  []string{},
+		"id":         state.cfg.ID,
+		"name":       state.cfg.Name,
+		"kind":       state.cfg.Kind,
+		"root":       state.cfg.Backend.Root(),
+		"max_body":   state.cfg.Backend.MaxBody(),
+		"read_only":  state.cfg.ReadOnly,
+		"default":    state.cfg.ID == s.webDefault,
+		"owner":      state.cfg.Owner,
+		"admin_only": state.cfg.AdminOnly,
+		"status":     "online",
+		"warnings":   []string{},
 	}
 	games, layout, warnings, err := s.loadGames(state)
 	if err != nil {
@@ -120,12 +128,39 @@ func (s *Server) libraryInfo(state *webBackendState) map[string]any {
 	return info
 }
 
-func (s *Server) libraryPayload() []map[string]any {
-	libraries := make([]map[string]any, len(s.webOrder))
+func (s *Server) canAccessLibrary(user *auth.User, state *webBackendState) bool {
+	if state == nil {
+		return false
+	}
+	if s.users == nil {
+		return true
+	}
+	if user == nil {
+		return false
+	}
+	if user.Role == auth.RoleAdmin {
+		return true
+	}
+	if state.cfg.AdminOnly || state.cfg.Kind != "local" {
+		return false
+	}
+	return state.cfg.Owner != "" && state.cfg.Owner == user.Username
+}
+
+func (s *Server) libraryPayloadFor(user *auth.User) []map[string]any {
+	s.webMu.RLock()
+	states := make([]*webBackendState, 0, len(s.webOrder))
+	for _, id := range s.webOrder {
+		if state := s.webBackends[id]; state != nil {
+			states = append(states, state)
+		}
+	}
+	s.webMu.RUnlock()
+
+	libraries := make([]map[string]any, len(states))
 	var wait sync.WaitGroup
-	for index, id := range s.webOrder {
-		state := s.webBackends[id]
-		if state == nil {
+	for index, state := range states {
+		if !s.canAccessLibrary(user, state) {
 			continue
 		}
 		wait.Add(1)
@@ -144,14 +179,41 @@ func (s *Server) libraryPayload() []map[string]any {
 	return result
 }
 
+func (s *Server) libraryForRequest(r *http.Request, id string) (*webBackendState, bool) {
+	s.webMu.RLock()
+	state := s.webBackends[id]
+	s.webMu.RUnlock()
+	if state == nil {
+		return nil, false
+	}
+	if !s.canAccessLibrary(userFromRequest(r), state) {
+		return nil, false
+	}
+	return state, true
+}
+
+func (s *Server) defaultLibraryFor(user *auth.User) string {
+	if s.users == nil || user == nil || user.Role == auth.RoleAdmin {
+		return s.webDefault
+	}
+	s.webMu.RLock()
+	defer s.webMu.RUnlock()
+	for _, id := range s.webOrder {
+		if state := s.webBackends[id]; state != nil && s.canAccessLibrary(user, state) {
+			return id
+		}
+	}
+	return s.webDefault
+}
+
 func (s *Server) handleWebLibraries(w http.ResponseWriter, r *http.Request) {
 	if !allowRead(w, r) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":        true,
-		"libraries": s.libraryPayload(),
-		"default":   s.webDefault,
+		"libraries": s.libraryPayloadFor(userFromRequest(r)),
+		"default":   s.defaultLibraryFor(userFromRequest(r)),
 	})
 }
 
@@ -161,8 +223,8 @@ func (s *Server) handleWebBackends(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
-		"backends": s.libraryPayload(),
-		"default":  s.webDefault,
+		"backends": s.libraryPayloadFor(userFromRequest(r)),
+		"default":  s.defaultLibraryFor(userFromRequest(r)),
 	})
 }
 
@@ -188,7 +250,7 @@ func (s *Server) handleWebLibraryScoped(w http.ResponseWriter, r *http.Request) 
 	}
 	parts := strings.Split(rest, "/")
 	id := parts[0]
-	if s.webBackends[id] == nil {
+	if _, ok := s.libraryForRequest(r, id); !ok {
 		writeError(w, http.StatusNotFound, "library_not_found", "library not found")
 		return
 	}
@@ -224,13 +286,20 @@ func (s *Server) handleWebLibraryScoped(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) selectWebBackend(w http.ResponseWriter, r *http.Request) (*webBackendState, bool) {
+	user := userFromRequest(r)
 	id := strings.TrimSpace(r.URL.Query().Get("backend"))
 	if id == "" {
-		id = s.webDefault
+		id = s.defaultLibraryFor(user)
 	}
+	s.webMu.RLock()
 	state := s.webBackends[id]
+	s.webMu.RUnlock()
 	if state == nil {
 		writeError(w, http.StatusBadRequest, "bad_request", "unknown backend")
+		return nil, false
+	}
+	if !s.canAccessLibrary(user, state) {
+		writeError(w, http.StatusNotFound, "library_not_found", "library not found")
 		return nil, false
 	}
 	return state, true

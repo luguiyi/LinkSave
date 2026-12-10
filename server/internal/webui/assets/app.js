@@ -11,6 +11,10 @@
    * ========================================================================= */
 
   const API = Object.freeze({
+    session: '/v1/web/session',
+    login: '/v1/web/login',
+    logout: '/v1/web/logout',
+    users: '/v1/web/users',
     libraries: '/v1/web/libraries',
     backends: '/v1/web/backends',
     overview: '/v1/web/overview',
@@ -31,6 +35,16 @@
       title: '存储库',
       subtitle: '管理本地 HTTP 与 WebDAV 存档库；进入某个库后再浏览和修改存档。',
       nav: 'libraries'
+    },
+    users: {
+      title: '用户',
+      subtitle: '管理员创建、停用用户，重置密码并查看各自的本地存档库。',
+      nav: 'users'
+    },
+    login: {
+      title: '登录',
+      subtitle: '登录后管理存档库。',
+      nav: ''
     },
     overview: {
       title: '概览',
@@ -107,8 +121,38 @@
   const API_REFERENCE = Object.freeze([
     {
       method: 'GET',
+      path: '/v1/web/session',
+      desc: '读取当前会话/认证模式；未登录时返回 authenticated=false。'
+    },
+    {
+      method: 'POST',
+      path: '/v1/web/login',
+      desc: '用户名密码登录；成功后在浏览器设置 HttpOnly 会话 cookie。'
+    },
+    {
+      method: 'POST',
+      path: '/v1/web/logout',
+      desc: '退出并销毁当前 Web 会话。'
+    },
+    {
+      method: 'GET',
       path: '/v1/web/libraries',
-      desc: '列出本地 HTTP 与 WebDAV 存储库、统计和在线状态。'
+      desc: '列出当前用户可见的本地 HTTP / WebDAV 存储库、统计和在线状态。'
+    },
+    {
+      method: 'GET',
+      path: '/v1/web/users',
+      desc: '管理员列出用户；普通用户返回 403。'
+    },
+    {
+      method: 'POST',
+      path: '/v1/web/users',
+      desc: '管理员创建普通用户并自动分配本地 HTTP 库。'
+    },
+    {
+      method: 'PATCH',
+      path: '/v1/web/users/{username}',
+      desc: '管理员重置密码、停用或启用用户。'
     },
     {
       method: 'GET',
@@ -179,6 +223,11 @@
 
   const state = {
     booted: false,
+    auth: {
+      mode: 'checking',
+      authenticated: false,
+      user: null
+    },
     backends: [],
     backend: '',
     trash: {
@@ -202,6 +251,10 @@
     files: {
       path: '',
       entries: []
+    },
+    users: {
+      items: [],
+      loaded: false
     },
     filters: {
       query: '',
@@ -784,11 +837,11 @@
 
     if (response.status === 401) {
       setConnection('auth');
-      throw apiError('需要 HTTP Basic 登录。', {
+      throw apiError('需要登录。', {
         status: 401,
         code: 'auth',
         auth: true,
-        detail: '需要 HTTP Basic 登录'
+        detail: '需要登录'
       });
     }
 
@@ -827,6 +880,9 @@
       });
     }
 
+    if (response.status === 204 || raw.trim() === '') {
+      return { ok: true };
+    }
     if (!payload || typeof payload !== 'object') {
       throw apiError('服务端返回的数据为空或格式不正确。', {
         status: response.status,
@@ -842,6 +898,44 @@
   }
 
   const api = Object.freeze({
+    async getSession() {
+      return requestJSON(API.session);
+    },
+    async login(username, password) {
+      return requestJSON(API.login, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, password })
+      });
+    },
+    async logout() {
+      return requestJSON(API.logout, { method: 'POST' });
+    },
+    async getUsers() {
+      const payload = await requestJSON(API.users);
+      if (!Array.isArray(payload.users)) {
+        throw apiError('用户列表格式不正确。', { code: 'invalid_response' });
+      }
+      return payload;
+    },
+    async createUser(username, displayName, password) {
+      return requestJSON(API.users, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username,
+          display_name: displayName,
+          password
+        })
+      });
+    },
+    async updateUser(username, patch) {
+      return requestJSON(`${API.users}/${encodeURIComponent(username)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch)
+      });
+    },
     async getLibraries() {
       const payload = await requestJSON(API.libraries);
       if (!Array.isArray(payload.libraries)) {
@@ -971,6 +1065,151 @@
         : (ids[0] || '');
       state.backend = preferred;
     }
+  }
+
+  function isAdmin() {
+    return Boolean(state.auth.user && state.auth.user.role === 'admin');
+  }
+
+  function canManageUsers() {
+    return state.auth.mode === 'session' && isAdmin();
+  }
+
+  function authDisplayName() {
+    const user = state.auth.user;
+    if (!user) {
+      return '';
+    }
+    const name = typeof user.display_name === 'string' && user.display_name !== ''
+      ? user.display_name
+      : user.username;
+    return state.auth.mode === 'legacy' ? `${name} · 管理员` : `${name} · ${user.role === 'admin' ? '管理员' : '用户'}`;
+  }
+
+  function applyAuthChrome() {
+    document.body.classList.toggle('auth-login', !state.auth.authenticated);
+    asArray(dom.navLinks).forEach((link) => {
+      if (link.getAttribute('data-nav') === 'users') {
+        link.hidden = !state.auth.authenticated || !canManageUsers();
+      } else {
+        link.hidden = !state.auth.authenticated;
+      }
+    });
+    if (dom.userMenu) {
+      dom.userMenu.hidden = !state.auth.authenticated;
+    }
+    if (dom.userLabel) {
+      dom.userLabel.textContent = authDisplayName();
+    }
+    if (dom.logoutButton) {
+      dom.logoutButton.hidden = state.auth.mode !== 'session';
+    }
+  }
+
+  function renderLoginPage(message) {
+    const error = typeof message === 'string' && message !== ''
+      ? h('p', { class: 'login-error', role: 'alert', text: message })
+      : null;
+    const form = h('form', { class: 'card login-card', id: 'login-form', novalidate: 'novalidate' },
+      h('label', { class: 'login-field' },
+        h('span', { text: '用户名' }),
+        h('input', {
+          id: 'login-username',
+          name: 'username',
+          type: 'text',
+          autocomplete: 'username',
+          required: 'required',
+          autofocus: 'autofocus'
+        })
+      ),
+      h('label', { class: 'login-field' },
+        h('span', { text: '密码' }),
+        h('input', {
+          id: 'login-password',
+          name: 'password',
+          type: 'password',
+          autocomplete: 'current-password',
+          required: 'required'
+        })
+      ),
+      error,
+      h('button', { class: 'btn btn-primary login-submit', type: 'submit', text: '登录' })
+    );
+    return h('div', { class: 'route-page login-page' },
+      pageHead('登录', '登录后可管理你自己的本地 HTTP 存档库。'),
+      form
+    );
+  }
+
+  async function showLoginScreen(message) {
+    state.auth.authenticated = false;
+    state.auth.user = null;
+    applyAuthChrome();
+    setDocumentTitle('登录');
+    dom.view.setAttribute('aria-busy', 'false');
+    dom.view.replaceChildren(renderLoginPage(message || ''));
+    setRefreshing(false);
+  }
+
+  async function loadSession() {
+    const payload = await api.getSession();
+    state.auth.mode = payload.mode === 'legacy' ? 'legacy' : 'session';
+    state.auth.authenticated = Boolean(payload.authenticated);
+    state.auth.user = payload.user || null;
+    applyAuthChrome();
+    return payload;
+  }
+
+  async function completeLogin() {
+    await loadLibraries();
+    applyAuthChrome();
+    if (window.location.hash === '' || window.location.hash === '#' || window.location.hash === '#/login') {
+      window.location.hash = '#/libraries';
+    }
+    await router.show({});
+  }
+
+  async function handleLoginSubmit(event) {
+    event.preventDefault();
+    const form = event.target instanceof HTMLFormElement ? event.target : null;
+    if (!form) {
+      return;
+    }
+    const username = form.elements.username.value.trim();
+    const password = form.elements.password.value;
+    if (username === '' || password === '') {
+      await showLoginScreen('请输入用户名和密码。');
+      return;
+    }
+    const submit = form.querySelector('button[type="submit"]');
+    if (submit) {
+      submit.disabled = true;
+    }
+    try {
+      const payload = await api.login(username, password);
+      state.auth.mode = 'session';
+      state.auth.authenticated = true;
+      state.auth.user = payload.user || null;
+      await completeLogin();
+    } catch (error) {
+      const info = describeError(error);
+      await showLoginScreen(info.code === 'auth' ? '用户名或密码不正确。' : info.message);
+    }
+  }
+
+  async function handleLogout() {
+    try {
+      await api.logout();
+    } catch (error) {
+      // The cookie may already be invalid; still show the login page.
+    }
+    state.auth.mode = 'session';
+    state.auth.authenticated = false;
+    state.auth.user = null;
+    state.backends = [];
+    state.backend = '';
+    window.location.hash = '#/login';
+    await showLoginScreen('');
   }
 
   function setConnection(status) {
@@ -1258,6 +1497,131 @@
     });
     root.appendChild(h('div', { class: 'libraries-grid' }, cards));
     return root;
+  }
+
+  function renderUsersSkeleton() {
+    return h('div', { class: 'route-page' },
+      skeletonPageHead('用户', ROUTE_META.users.subtitle),
+      loadingLabel('正在加载用户…'),
+      h('div', { class: 'skeleton-panel' },
+        skeletonLine('sk-30'),
+        skeletonLine('sk-90'),
+        skeletonLine('sk-70')
+      )
+    );
+  }
+
+  function renderUsersPage() {
+    const users = asArray(state.users.items);
+    const currentUsername = state.auth.user ? state.auth.user.username : '';
+    const root = h('div', { class: 'route-page' },
+      pageHead(
+        '用户',
+        ROUTE_META.users.subtitle,
+        [h('button', {
+          class: 'btn btn-ghost btn-sm',
+          type: 'button',
+          'data-action': 'refresh-users',
+          text: '刷新列表'
+        })]
+      )
+    );
+    root.appendChild(h('section', { class: 'card user-create-card' },
+      h('h2', { class: 'section-title', text: '创建用户' }),
+      h('p', { class: 'section-hint', text: '普通用户会自动获得一个独立的本地 HTTP 存档库。' }),
+      h('div', { class: 'user-create-grid' },
+        h('label', { class: 'login-field' },
+          h('span', { text: '用户名' }),
+          h('input', { id: 'new-username', type: 'text', autocomplete: 'off' })
+        ),
+        h('label', { class: 'login-field' },
+          h('span', { text: '显示名' }),
+          h('input', { id: 'new-display-name', type: 'text', autocomplete: 'off' })
+        ),
+        h('label', { class: 'login-field' },
+          h('span', { text: '初始密码（至少 8 位）' }),
+          h('input', { id: 'new-password', type: 'password', autocomplete: 'new-password' })
+        ),
+        h('button', {
+          class: 'btn btn-primary user-create-submit',
+          type: 'button',
+          'data-action': 'create-user',
+          text: '创建用户'
+        })
+      )
+    ));
+
+    if (!users.length) {
+      root.appendChild(buildEmptyState({
+        title: '还没有普通用户',
+        text: '使用上方表单创建第一个普通用户。'
+      }));
+      return root;
+    }
+    const rows = users.map((user) => {
+      const username = typeof user.username === 'string' ? user.username : '';
+      const role = user.role === 'admin' ? '管理员' : '普通用户';
+      const own = username === currentUsername;
+      const enabled = Boolean(user.enabled);
+      return h('article', { class: `user-card${enabled ? '' : ' is-disabled'}` },
+        h('div', { class: 'user-card-head' },
+          h('div', { class: 'user-card-name' },
+            h('strong', { text: user.display_name || username }),
+            h('code', { class: 'user-card-username', text: username })
+          ),
+          h('div', { class: 'user-card-badges' },
+            h('span', { class: 'badge badge-neutral', text: role }),
+            h('span', { class: `badge ${enabled ? 'badge-success' : 'badge-warn'}`, text: enabled ? '启用' : '已停用' })
+          )
+        ),
+        h('p', { class: 'user-card-meta', text: `${user.library_id || '—'} · ${user.root || '—'}` }),
+        h('div', { class: 'user-card-actions' },
+          h('button', {
+            class: 'btn btn-sm',
+            type: 'button',
+            'data-action': 'reset-user-password',
+            'data-username': username,
+            text: '重置密码'
+          }),
+          own
+            ? h('span', { class: 'badge badge-neutral', text: '当前账号' })
+            : h('button', {
+              class: 'btn btn-sm',
+              type: 'button',
+              'data-action': 'toggle-user',
+              'data-username': username,
+              'data-enabled': enabled ? 'true' : 'false',
+              text: enabled ? '停用' : '启用'
+            })
+        )
+      );
+    });
+    root.appendChild(h('div', { class: 'users-list' }, rows));
+    return root;
+  }
+
+  async function loadUsersRoute(token) {
+    if (!canManageUsers()) {
+      dom.view.replaceChildren(renderNotFoundPage());
+      return true;
+    }
+    dom.view.replaceChildren(renderUsersSkeleton());
+    try {
+      const payload = await api.getUsers();
+      if (token !== state.routeToken || state.route.name !== 'users') {
+        return false;
+      }
+      state.users.items = payload.users;
+      state.users.loaded = true;
+      dom.view.replaceChildren(renderUsersPage());
+      return true;
+    } catch (error) {
+      if (token !== state.routeToken || state.route.name !== 'users') {
+        return false;
+      }
+      dom.view.replaceChildren(buildRouteErrorPage('users', error));
+      return false;
+    }
   }
 
   async function loadLibrariesRoute(token) {
@@ -3413,6 +3777,12 @@
     if (pathname === '/libraries' || pathname === '/overview') {
       return { name: 'libraries', library: '', filePath: '', filesPathError: '' };
     }
+    if (pathname === '/login') {
+      return { name: 'login', library: '', filePath: '', filesPathError: '' };
+    }
+    if (pathname === '/users') {
+      return { name: 'users', library: '', filePath: '', filesPathError: '' };
+    }
     const libraryMatch = pathname.match(/^\/libraries\/([^/]+)(?:\/(saves|trash))?$/);
     if (libraryMatch) {
       let library = '';
@@ -3600,6 +3970,14 @@
       const token = state.routeToken + 1;
       state.routeToken = token;
       state.route = parseRoute(window.location.hash);
+      if (!state.auth.authenticated) {
+        await showLoginScreen('');
+        return false;
+      }
+      if (state.route.name === 'login') {
+        window.location.hash = '#/libraries';
+        return this.show(settings);
+      }
       if (state.route.name === 'libraries'
         && (window.location.hash === '#/overview' || window.location.hash === '#/overview/')) {
         window.history.replaceState(null, '', '#/libraries');
@@ -3617,6 +3995,8 @@
       try {
         if (state.route.name === 'libraries') {
           ok = await loadLibrariesRoute(token);
+        } else if (state.route.name === 'users') {
+          ok = await loadUsersRoute(token);
         } else if (state.route.name === 'saves' || state.route.name === 'trash') {
           if (!resolveLibraryForRoute()) {
             if (token === state.routeToken) {
@@ -3708,6 +4088,86 @@
     }
   }
 
+  async function createUserFromForm(button) {
+    const usernameInput = document.getElementById('new-username');
+    const displayInput = document.getElementById('new-display-name');
+    const passwordInput = document.getElementById('new-password');
+    if (!usernameInput || !passwordInput) {
+      return;
+    }
+    const username = usernameInput.value.trim();
+    const displayName = displayInput ? displayInput.value.trim() : '';
+    const password = passwordInput.value;
+    if (username === '' || password.length < 8) {
+      showToast('用户名不能为空，密码至少 8 位。', 'error');
+      return;
+    }
+    if (button) {
+      button.disabled = true;
+    }
+    try {
+      await api.createUser(username, displayName, password);
+      showToast(`用户 ${username} 已创建。`, 'success');
+      await router.show({ scroll: false });
+    } catch (error) {
+      showToast(`创建失败：${describeError(error).message}`, 'error');
+      if (button) {
+        button.disabled = false;
+      }
+    }
+  }
+
+  async function toggleUser(button) {
+    const username = button.getAttribute('data-username') || '';
+    const enabled = button.getAttribute('data-enabled') === 'true';
+    if (!username) {
+      return;
+    }
+    if (!window.confirm(enabled ? `停用用户 ${username}？其会话会立即失效。` : `启用用户 ${username}？`)) {
+      return;
+    }
+    button.disabled = true;
+    try {
+      await api.updateUser(username, { enabled: !enabled });
+      showToast(enabled ? '用户已停用。' : '用户已启用。', 'success');
+      await router.show({ scroll: false });
+    } catch (error) {
+      showToast(`更新失败：${describeError(error).message}`, 'error');
+      button.disabled = false;
+    }
+  }
+
+  async function resetUserPassword(button) {
+    const username = button.getAttribute('data-username') || '';
+    if (!username) {
+      return;
+    }
+    const password = window.prompt(`为 ${username} 设置新密码（至少 8 位）`);
+    if (password === null) {
+      return;
+    }
+    if (password.length < 8) {
+      showToast('密码至少 8 位。', 'error');
+      return;
+    }
+    button.disabled = true;
+    try {
+      await api.updateUser(username, { password });
+      showToast('密码已重置，旧会话已失效。', 'success');
+    } catch (error) {
+      showToast(`重置失败：${describeError(error).message}`, 'error');
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  function handleViewSubmit(event) {
+    if (!(event.target instanceof HTMLFormElement) || event.target.id !== 'login-form') {
+      return;
+    }
+    handleLoginSubmit(event);
+  }
+
   async function handleViewClick(event) {
     const target = event.target;
     if (!(target instanceof Element)) {
@@ -3740,6 +4200,22 @@
       }
       if (action === 'clear-filters') {
         clearFilters();
+        return;
+      }
+      if (action === 'refresh-users') {
+        router.show({ scroll: false });
+        return;
+      }
+      if (action === 'create-user') {
+        await createUserFromForm(actionTarget);
+        return;
+      }
+      if (action === 'toggle-user') {
+        await toggleUser(actionTarget);
+        return;
+      }
+      if (action === 'reset-user-password') {
+        await resetUserPassword(actionTarget);
         return;
       }
       if (action === 'open-detail') {
@@ -3978,6 +4454,10 @@
 
   function bindEvents() {
     dom.refreshButton.addEventListener('click', handleRefreshClick);
+    dom.view.addEventListener('submit', handleViewSubmit);
+    if (dom.logoutButton) {
+      dom.logoutButton.addEventListener('click', handleLogout);
+    }
     dom.view.addEventListener('click', handleViewClick);
     dom.view.addEventListener('input', handleViewInput);
     dom.view.addEventListener('keydown', handleViewKeydown);
@@ -4022,6 +4502,9 @@
       refreshButton: document.getElementById('refresh-button'),
       refreshGlyph: document.querySelector('.refresh-glyph'),
       navLinks: Array.from(document.querySelectorAll('.nav-tab')),
+      userMenu: document.getElementById('user-menu'),
+      userLabel: document.getElementById('user-label'),
+      logoutButton: document.getElementById('logout-button'),
       modalRoot: document.getElementById('modal-root'),
       toastRegion: document.getElementById('toast-region'),
       routeAnnouncer: document.getElementById('route-announcer'),
@@ -4045,11 +4528,20 @@
     }
     setConnection(state.connection);
     try {
+      const session = await loadSession();
+      applyAuthChrome();
+      if (!session.authenticated) {
+        await showLoginScreen('');
+        return;
+      }
       await loadLibraries();
     } catch (error) {
       state.backends = [];
       state.backend = '';
+      await showLoginScreen('无法读取登录状态，请检查服务端连接。');
+      return;
     }
+    applyAuthChrome();
     router.show({});
   }
 

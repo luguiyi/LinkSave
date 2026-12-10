@@ -93,6 +93,20 @@ password = "<credentials.txt 里的密码>"
 配置格式见 `server/configs/libraries.example.json`；旧的
 `LINKSAVE_SERVER_BACKENDS`/`-backends` 仍兼容。WebDAV 凭据只保存在服务端。
 
+## 多用户模式
+
+默认是单管理员模式。要启用多用户 Web 登录，在 `server.env` 增加：
+
+```sh
+LINKSAVE_SERVER_USERS_DB=/path/to/linksave-server/users.sqlite
+LINKSAVE_SERVER_USERS_ROOT=/path/to/linksave-server/users
+```
+
+首次启动且 users 数据库为空时，`LINKSAVE_SERVER_USERNAME` /
+`LINKSAVE_SERVER_PASSWORD` 只用于创建管理员；之后普通用户由管理员在
+Web“用户”页创建。`USERS_ROOT` 与管理员存储根（应用数据目录 `data/`）不能重叠。
+LinkSave CLI 仍使用 HTTP Basic；普通用户只能访问自己的本地 HTTP 库。
+
 ## 认证与安全
 
 - 首次启动自动生成随机密码，默认**不是匿名服务**；

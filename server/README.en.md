@@ -41,7 +41,10 @@ Endpoints:
 | POST | `/v1/objects/mkdir?path=...` | create directory and parents |
 | POST | `/v1/objects/move` | rename with optional overwrite |
 | GET | `/` | embedded web console |
-| GET | `/v1/web/libraries` | list local HTTP + WebDAV libraries, stats and status |
+| GET | `/v1/web/session` | current session / authentication mode |
+| POST | `/v1/web/login` | browser login (username/password, session cookie) |
+| POST | `/v1/web/logout` | destroy the browser session |
+| GET | `/v1/web/libraries` | libraries visible to the current user, with stats/status |
 | GET | `/v1/web/libraries/{id}/overview` | counters, platforms and recent updates for one library |
 | GET | `/v1/web/libraries/{id}/games` | game/unit list for one library |
 | GET | `/v1/web/libraries/{id}/game?platform=&sha=` | one game with raw `meta.json` |
@@ -54,6 +57,9 @@ Endpoints:
 | DELETE | `/v1/web/libraries/{id}/trash?name=` | permanently purge a trash entry (requires `X-LinkSave-Web: 1`) |
 | DELETE | `/v1/web/libraries/{id}/unit?platform=&sha=&unit=&scope=` | move one save unit to trash (requires `X-LinkSave-Web: 1`) |
 | DELETE | `/v1/web/libraries/{id}/game?platform=&sha=` | move one whole game to trash (requires `X-LinkSave-Web: 1`) |
+| GET | `/v1/web/users` | list users (admin only) |
+| POST | `/v1/web/users` | create a normal user with an automatic local library (admin only) |
+| PATCH | `/v1/web/users/{username}` | reset password / enable / disable (admin only) |
 
 v0.0.7 endpoints such as `/v1/web/games` remain compatibility aliases and accept
 `backend=<id>`; without it they use `local`. Writes require
@@ -118,11 +124,43 @@ administrator-owned:
   tombstone: a device that still has a local save may push it back on its next
   sync.
 
-Authentication is the same HTTP Basic as the API: with `-username` set, both the
-console and the API require credentials; without it the console is anonymous
-and should only be exposed on a trusted network. Delete requests
+### Multi-user mode
+
+Set `-users-db users.sqlite` (or `LINKSAVE_SERVER_USERS_DB`) to enable:
+
+- browser session login for the web console; LinkSave CLI keeps using Basic;
+- the admin sees every normal-user local library, the admin local library and
+  all WebDAV libraries;
+- a normal user sees only their own local HTTP library, including
+  `/v1/objects`, uploads, deletes and the file browser;
+- WebDAV libraries remain administrator-only;
+- the admin manages normal-user libraries through the web console, not through
+  cross-user `/v1/objects` calls.
+
+On the first start the users database must be empty; `-username`/`-password`
+bootstrap the administrator:
+
+```bash
+linksave-server \
+  -root /var/lib/linksave-server/admin \
+  -users-db /var/lib/linksave-server/users.sqlite \
+  -users-root /var/lib/linksave-server/users \
+  -username admin -password 'change-me-now'
+```
+
+- `-root` and `-users-root` must not overlap; a normal user gets
+  `<users-root>/<username>`.
+- Passwords use bcrypt; users and sessions live in a durable SQLite database,
+  separate from rebuildable indexes.
+- Password reset/disable immediately revokes sessions; the admin cannot disable
+  their own account.
+- Without `-users-db`, the v0.3.4 single-admin/Basic behavior is preserved.
+
+Authentication in the legacy single-admin mode remains Basic: with `-username`
+set, both the console and the API require credentials; without it the console is
+anonymous and should only be exposed on a trusted network. Delete requests
 must carry `X-LinkSave-Web: 1` (the page sends it automatically) so a cross-site
-request cannot delete saves through cached Basic credentials. Deletes are
+request cannot delete saves through cached credentials. Deletes are
 irreversible; keep a backup.
 
 > The server now listens on `0.0.0.0:8788` by default, so it is reachable from
@@ -184,6 +222,10 @@ Flags / environment:
 | `-tls-cert` | `LINKSAVE_SERVER_CERT` | empty |
 | `-tls-key` | `LINKSAVE_SERVER_KEY` | empty |
 | `-index` | `LINKSAVE_SERVER_INDEX` | `linksave-server.sqlite` next to the executable; `off` disables |
+| `-libraries` | `LINKSAVE_SERVER_LIBRARIES` | empty; WebDAV libraries JSON |
+| `-backends` | `LINKSAVE_SERVER_BACKENDS` | empty; compatibility alias for `-libraries` |
+| `-users-db` | `LINKSAVE_SERVER_USERS_DB` | empty; enables multi-user web login |
+| `-users-root` | `LINKSAVE_SERVER_USERS_ROOT` | empty; defaults to `<users-db dir>/users` |
 
 `-tls-cert` and `-tls-key` must be supplied together. For a LAN or public
 deployment, put the server behind a TLS terminator or use these flags and
@@ -280,13 +322,13 @@ so existing configurations keep working.
   Unix; Windows has a small window when replacing an existing target).
 - `move` is atomic on one filesystem; an optional `overwrite` replaces the
   destination.
-- There is no built-in multi-user ACL. Use one server account per deployment or
-  isolate storage roots.
+- Multi-user mode has two roles: the admin manages every library; a normal user
+  can only access their own local library. WebDAV libraries are admin-only.
+  There is no per-library sharing ACL.
 - LinkSave still enforces its own app layout, conflict detection and backups;
   the server only stores bytes.
-- The console can delete one save unit or a whole game and has no recycle bin. Configure
-  `-username`/`-password` for any non-loopback deployment and never expose an
-  anonymous server to an untrusted network.
+- The console can delete one save unit or a whole game into a trash; configure
+  authentication and do not expose an anonymous console to an untrusted network.
 - The console only reads the cloud layout; it never rewrites `layout.json` or
   `meta.json`.
 
@@ -299,5 +341,5 @@ so existing configurations keep working.
 ## Versioning
 
 The server binary has its own `Version` (`internal/httpapi.Version`, currently
-`0.3.4`) and its own release cadence. It does **not** change LinkSave's CLI
+`0.3.5`) and its own release cadence. It does **not** change LinkSave's CLI
 `protocol` or the V2 cloud layout.

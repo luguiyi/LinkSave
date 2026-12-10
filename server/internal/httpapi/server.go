@@ -2,16 +2,18 @@
 package httpapi
 
 import (
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
 	"log"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 
+	"github.com/luguiyi/linksave-server/internal/auth"
 	"github.com/luguiyi/linksave-server/internal/catalog"
 	"github.com/luguiyi/linksave-server/internal/indexdb"
 	"github.com/luguiyi/linksave-server/internal/storage"
@@ -20,7 +22,7 @@ import (
 // Version is the server's own version; it is independent of LinkSave's CLI
 // protocol and cloud layout versions. Release builds override it with
 // -ldflags "-X .../internal/httpapi.Version=<version>".
-var Version = "0.3.4"
+var Version = "0.3.5"
 
 // WebBackend is the read/write storage surface used by the web console. The
 // local filesystem store and the WebDAV client both implement it.
@@ -37,22 +39,27 @@ type WebBackend interface {
 
 // WebBackendConfig registers one web-console backend.
 type WebBackendConfig struct {
-	ID       string
-	Name     string
-	Kind     string // "local" or "webdav"
-	Backend  WebBackend
-	Index    *indexdb.Index
-	ReadOnly bool
+	ID        string
+	Name      string
+	Kind      string // "local" or "webdav"
+	Backend   WebBackend
+	Index     *indexdb.Index
+	ReadOnly  bool
+	Owner     string // username; empty means the administrator namespace
+	AdminOnly bool
 }
 
 // Config is the immutable HTTP server configuration.
 type Config struct {
-	Store       *storage.Store
-	Index       *indexdb.Index
-	Username    string
-	Password    string
-	Logger      *log.Logger
-	WebBackends []WebBackendConfig
+	Store        *storage.Store
+	Index        *indexdb.Index
+	Username     string
+	Password     string
+	Logger       *log.Logger
+	WebBackends  []WebBackendConfig
+	Users        *auth.Store
+	UsersRoot    string
+	UserIndexDir string
 }
 
 type webBackendState struct {
@@ -71,22 +78,38 @@ type Server struct {
 	logger   *log.Logger
 	mux      *http.ServeMux
 
+	users        *auth.Store
+	usersRoot    string
+	userIndexDir string
+	localStores  map[string]*storage.Store
+	ownedMu      sync.Mutex
+	ownedIndexes []*indexdb.Index
+
+	webMu       sync.RWMutex
 	webBackends map[string]*webBackendState
 	webOrder    []string
 	webDefault  string
+
+	loginMu       sync.Mutex
+	loginFailures map[string]loginFailure
 }
 
 // New builds the API handler.
 func New(cfg Config) *Server {
 	s := &Server{
-		store:       cfg.Store,
-		catalog:     catalog.New(cfg.Store),
-		index:       cfg.Index,
-		username:    cfg.Username,
-		password:    cfg.Password,
-		logger:      cfg.Logger,
-		mux:         http.NewServeMux(),
-		webBackends: map[string]*webBackendState{},
+		store:         cfg.Store,
+		catalog:       catalog.New(cfg.Store),
+		index:         cfg.Index,
+		username:      cfg.Username,
+		password:      cfg.Password,
+		logger:        cfg.Logger,
+		mux:           http.NewServeMux(),
+		users:         cfg.Users,
+		usersRoot:     strings.TrimSpace(cfg.UsersRoot),
+		userIndexDir:  strings.TrimSpace(cfg.UserIndexDir),
+		localStores:   map[string]*storage.Store{"local": cfg.Store},
+		webBackends:   map[string]*webBackendState{},
+		loginFailures: map[string]loginFailure{},
 	}
 	if len(cfg.WebBackends) == 0 {
 		cfg.WebBackends = nil
@@ -105,6 +128,32 @@ func New(cfg Config) *Server {
 		catalog: catalog.New(cfg.Store),
 	}
 	s.webOrder = append(s.webOrder, local.ID)
+
+	// Normal users each get one local HTTP library. The admin keeps the
+	// -root library (id=local); WebDAV libraries stay administrator-only.
+	if s.users != nil {
+		users, err := s.users.List()
+		if err != nil {
+			if s.logger != nil {
+				s.logger.Printf("web: list users for libraries: %v", err)
+			}
+		}
+		for _, user := range users {
+			if user.Role != auth.RoleUser {
+				continue
+			}
+			state, openErr := s.openLocalLibrary(user.LibraryID, user.DisplayName, user.Root, user.Username, false)
+			if openErr != nil {
+				if s.logger != nil {
+					s.logger.Printf("web: open library for %s: %v", user.Username, openErr)
+				}
+				continue
+			}
+			s.webBackends[state.cfg.ID] = state
+			s.webOrder = append(s.webOrder, state.cfg.ID)
+			s.localStores[state.cfg.ID] = state.cfg.Backend.(*storage.Store)
+		}
+	}
 	for _, backend := range cfg.WebBackends {
 		if backend.Backend == nil || strings.TrimSpace(backend.ID) == "" {
 			continue
@@ -128,6 +177,9 @@ func New(cfg Config) *Server {
 		if backend.Kind == "" {
 			backend.Kind = "webdav"
 		}
+		if backend.Kind == "webdav" {
+			backend.AdminOnly = true
+		}
 		s.webBackends[id] = &webBackendState{
 			cfg:     backend,
 			catalog: catalog.New(backend.Backend),
@@ -135,28 +187,107 @@ func New(cfg Config) *Server {
 		s.webOrder = append(s.webOrder, id)
 	}
 	s.webDefault = "local"
-	s.mux.HandleFunc("/v1/health", s.auth(s.handleHealth))
-	s.mux.HandleFunc("/v1/objects", s.auth(s.handleObject))
-	s.mux.HandleFunc("/v1/objects/mkdir", s.auth(func(w http.ResponseWriter, r *http.Request) {
+	s.mux.HandleFunc("/v1/health", s.authAPI(s.handleHealth))
+	s.mux.HandleFunc("/v1/objects", s.authAPI(s.handleObject))
+	s.mux.HandleFunc("/v1/objects/mkdir", s.authAPI(func(w http.ResponseWriter, r *http.Request) {
 		s.handleMkdir(w, r, r.URL.Query().Get("path"))
 	}))
-	s.mux.HandleFunc("/v1/objects/move", s.auth(s.handleMove))
+	s.mux.HandleFunc("/v1/objects/move", s.authAPI(s.handleMove))
 	s.registerWebRoutes()
 	return s
 }
 
-// Close releases the optional SQLite index.
-func (s *Server) Close() error {
-	if s.index == nil {
-		return nil
+// openLocalLibrary creates a local store/index for a user library. The caller
+// owns the returned state. Indexes opened here are closed by Server.Close.
+func (s *Server) openLocalLibrary(id, name, root, owner string, readOnly bool) (*webBackendState, error) {
+	id = strings.TrimSpace(id)
+	root = strings.TrimSpace(root)
+	if id == "" || root == "" {
+		return nil, errors.New("empty library id or root")
 	}
-	return s.index.Close()
+	if name == "" {
+		name = id
+	}
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return nil, err
+	}
+	store, err := storage.New(root, s.store.MaxBody())
+	if err != nil {
+		return nil, err
+	}
+	var index *indexdb.Index
+	if s.userIndexDir != "" {
+		if err := os.MkdirAll(s.userIndexDir, 0o700); err != nil {
+			if s.logger != nil {
+				s.logger.Printf("web: library %s index directory unavailable: %v", id, err)
+			}
+		} else {
+			indexPath := filepath.Join(s.userIndexDir, "linksave-server-"+safeIndexName(id)+".sqlite")
+			opened, openErr := indexdb.Open(indexPath, store, indexdb.Options{Logger: s.logger})
+			if openErr != nil {
+				if s.logger != nil {
+					s.logger.Printf("web: library %s index disabled: %v", id, openErr)
+				}
+			} else {
+				index = opened
+				s.ownedMu.Lock()
+				s.ownedIndexes = append(s.ownedIndexes, opened)
+				s.ownedMu.Unlock()
+			}
+		}
+	}
+	return &webBackendState{
+		cfg: WebBackendConfig{
+			ID:        id,
+			Name:      name,
+			Kind:      "local",
+			Backend:   store,
+			Index:     index,
+			ReadOnly:  readOnly,
+			Owner:     owner,
+			AdminOnly: false,
+		},
+		catalog: catalog.New(store),
+	}, nil
 }
 
-func (s *Server) markIndexDirty() {
-	if s.index != nil {
-		s.index.MarkDirty()
+func safeIndexName(id string) string {
+	var b strings.Builder
+	for _, r := range id {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
+			(r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
 	}
+	if b.Len() == 0 {
+		return "library"
+	}
+	return b.String()
+}
+
+// Close releases the optional SQLite indexes owned by the server.
+func (s *Server) Close() error {
+	s.ownedMu.Lock()
+	indexes := append([]*indexdb.Index(nil), s.ownedIndexes...)
+	s.ownedIndexes = nil
+	s.ownedMu.Unlock()
+	var first error
+	for _, index := range indexes {
+		if index == nil {
+			continue
+		}
+		if err := index.Close(); err != nil && first == nil {
+			first = err
+		}
+	}
+	if s.index != nil {
+		if err := s.index.Close(); err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
 }
 
 // ServeHTTP implements http.Handler.
@@ -166,22 +297,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer func() { s.logger.Printf("%s", start) }()
 	}
 	s.mux.ServeHTTP(w, r)
-}
-
-func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if s.username != "" {
-			user, pass, ok := r.BasicAuth()
-			if !ok ||
-				subtle.ConstantTimeCompare([]byte(user), []byte(s.username)) != 1 ||
-				subtle.ConstantTimeCompare([]byte(pass), []byte(s.password)) != 1 {
-				w.Header().Set("WWW-Authenticate", `Basic realm="linksave-server"`)
-				writeError(w, http.StatusUnauthorized, "auth", "authentication required")
-				return
-			}
-		}
-		next(w, r)
-	}
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -220,7 +335,11 @@ func (s *Server) handleObject(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGet(w http.ResponseWriter, r *http.Request, path string) {
-	data, err := s.store.Get(path)
+	store, _, ok := s.requireObjectStore(w, r)
+	if !ok {
+		return
+	}
+	data, err := store.Get(path)
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -233,8 +352,12 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request, path string) 
 	}
 }
 
-func (s *Server) handleStat(w http.ResponseWriter, _ *http.Request, path string) {
-	entry, err := s.store.Stat(path)
+func (s *Server) handleStat(w http.ResponseWriter, r *http.Request, path string) {
+	store, _, ok := s.requireObjectStore(w, r)
+	if !ok {
+		return
+	}
+	entry, err := store.Stat(path)
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -242,8 +365,12 @@ func (s *Server) handleStat(w http.ResponseWriter, _ *http.Request, path string)
 	writeJSON(w, http.StatusOK, entry)
 }
 
-func (s *Server) handleList(w http.ResponseWriter, _ *http.Request, path string) {
-	entries, err := s.store.List(path)
+func (s *Server) handleList(w http.ResponseWriter, r *http.Request, path string) {
+	store, _, ok := s.requireObjectStore(w, r)
+	if !ok {
+		return
+	}
+	entries, err := store.List(path)
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -252,7 +379,11 @@ func (s *Server) handleList(w http.ResponseWriter, _ *http.Request, path string)
 }
 
 func (s *Server) handlePut(w http.ResponseWriter, r *http.Request, path string) {
-	limit := s.store.MaxBody()
+	store, index, ok := s.requireObjectStore(w, r)
+	if !ok {
+		return
+	}
+	limit := store.MaxBody()
 	reader := http.MaxBytesReader(w, r.Body, limit+1)
 	data, err := io.ReadAll(reader)
 	if err != nil {
@@ -264,12 +395,12 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request, path string) 
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
-	created, putErr := s.store.Put(path, data)
+	created, putErr := store.Put(path, data)
 	if putErr != nil {
 		writeStoreError(w, putErr)
 		return
 	}
-	s.markIndexDirty()
+	s.markStoreIndexDirty(index)
 	if created {
 		w.WriteHeader(http.StatusCreated)
 	} else {
@@ -277,8 +408,12 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request, path string) 
 	}
 }
 
-func (s *Server) handleDelete(w http.ResponseWriter, _ *http.Request, path string) {
-	deleted, err := s.store.Delete(path)
+func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request, path string) {
+	store, index, ok := s.requireObjectStore(w, r)
+	if !ok {
+		return
+	}
+	deleted, err := store.Delete(path)
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -287,7 +422,7 @@ func (s *Server) handleDelete(w http.ResponseWriter, _ *http.Request, path strin
 		writeError(w, http.StatusNotFound, "not_found", "object not found")
 		return
 	}
-	s.markIndexDirty()
+	s.markStoreIndexDirty(index)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -296,13 +431,17 @@ func (s *Server) handleMkdir(w http.ResponseWriter, r *http.Request, path string
 		methodNotAllowed(w, "POST")
 		return
 	}
-	created, err := s.store.Mkdir(path)
+	store, index, ok := s.requireObjectStore(w, r)
+	if !ok {
+		return
+	}
+	created, err := store.Mkdir(path)
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
 	if created {
-		s.markIndexDirty()
+		s.markStoreIndexDirty(index)
 		w.WriteHeader(http.StatusCreated)
 	} else {
 		w.WriteHeader(http.StatusNoContent)
@@ -312,6 +451,10 @@ func (s *Server) handleMkdir(w http.ResponseWriter, r *http.Request, path string
 func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		methodNotAllowed(w, "POST")
+		return
+	}
+	store, index, ok := s.requireObjectStore(w, r)
+	if !ok {
 		return
 	}
 	defer r.Body.Close()
@@ -325,7 +468,7 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
 		return
 	}
-	moved, err := s.store.Move(request.From, request.To, request.Overwrite)
+	moved, err := store.Move(request.From, request.To, request.Overwrite)
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -334,7 +477,7 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "conflict", "move did not happen")
 		return
 	}
-	s.markIndexDirty()
+	s.markStoreIndexDirty(index)
 	w.WriteHeader(http.StatusOK)
 }
 

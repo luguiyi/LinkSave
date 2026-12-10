@@ -12,7 +12,7 @@
 
 - API 版本：`v1`（独立于 LinkSave CLI 的 `protocol: 1`）
 - API 根：`http://host:port/v1`
-- 认证：配置 `-username` 后使用 HTTP Basic；不配置则匿名访问
+- 认证：单管理员模式配置 `-username` 后使用 HTTP Basic；多用户模式配置 `-users-db` 后 Web 使用会话登录、CLI 使用 Basic；都不配置则匿名访问
 - OpenAPI：[api/openapi.yaml](api/openapi.yaml)
 - 存储布局：以普通文件保存 LinkSave 的 V2 布局（`layout: 2`、`meta.json` schema 2）
 
@@ -28,8 +28,11 @@
 | DELETE | `/v1/objects?path=...` | 删除文件或空目录 |
 | POST | `/v1/objects/mkdir?path=...` | 创建目录及父目录 |
 | POST | `/v1/objects/move` | 重命名，可覆盖目标 |
-| GET | `/` | 内置 Web 管理页 |
-| GET | `/v1/web/libraries` | 列出存储库（本地 HTTP + WebDAV）及统计/状态 |
+| GET | `/` | 内置 Web 管理页（公开 SPA，页面内登录） |
+| GET | `/v1/web/session` | 当前会话/认证模式 |
+| POST | `/v1/web/login` | Web 登录（用户名/密码，创建会话 cookie） |
+| POST | `/v1/web/logout` | 退出并销毁会话 |
+| GET | `/v1/web/libraries` | 列出当前用户可见的存储库及统计/状态 |
 | GET | `/v1/web/backends` | `/libraries` 的兼容别名 |
 | GET | `/v1/web/libraries/{id}/overview` | 指定库的统计、平台分布和最近更新 |
 | GET | `/v1/web/libraries/{id}/games` | 指定库的游戏/单元列表 |
@@ -44,8 +47,13 @@
 | DELETE | `/v1/web/libraries/{id}/unit?platform=&sha=&unit=&scope=` | 删除指定单元到回收站（需 `X-LinkSave-Web: 1`） |
 | DELETE | `/v1/web/libraries/{id}/game?platform=&sha=` | 删除整游戏到回收站（需 `X-LinkSave-Web: 1`） |
 | GET | `/v1/web/overview` / `/v1/web/games` / ... | v0.0.7 兼容别名；`backend=<id>` 选择库，不传时使用 `local` |
+| GET | `/v1/web/users` | 管理员列出用户（普通用户 403） |
+| POST | `/v1/web/users` | 管理员创建普通用户并自动分配本地库 |
+| PATCH | `/v1/web/users/{username}` | 管理员重置密码/停用/启用用户 |
 
 规范接口是 `/v1/web/libraries/{id}/...`；旧 `backend=<id>` 参数保留一个版本周期。写操作还需要 `X-LinkSave-Web: 1`。
+
+多用户模式下，`/v1/objects` 的 Basic 用户会被限制到自己的本地库；管理员通过 Web 管理普通用户的库，不通过 `/v1/objects` 跨用户操作。浏览器会话只允许通过 `/v1/objects` 做 GET/HEAD（文件浏览），写操作走 Web 库接口。
 
 `path` 是相对服务端 `-root` 的斜杠路径，不能包含绝对路径、`..`、空路径段或控制字符。
 
@@ -58,6 +66,34 @@
 - **回收站**：按库查看；网页删除的单元/整游戏先移到该库根目录的 `.linksave-trash/`，不参与 LinkSave 同步；可下载或永久删除。
 - **文件**：只读浏览本地 HTTP 库的目录树，逐层进入并下载文件。
 - **关于**：服务端版本、存储根、认证状态和 API 列表。
+- **用户**（仅管理员，多用户模式）：创建/停用普通用户、重置密码、查看各自的本地库。
+
+### 多用户模式
+
+设置 `-users-db users.sqlite`（或 `LINKSAVE_SERVER_USERS_DB`）后启用：
+
+- Web 使用登录页 + 会话 cookie；LinkSave CLI 继续使用 HTTP Basic；
+- 管理员登录后看到所有普通用户本地库 + 管理员本地库 + WebDAV 库；
+- 普通用户只看到自己的本地 HTTP 库，/libraries、文件、上传、删除都限定在该库；
+- 普通用户的 LinkSave CLI 使用自己的 Basic 账号，`/v1/objects` 自动绑定到自己的库；
+- 管理员通过 Web 管理普通用户库，不通过 `/v1/objects` 跨用户访问；
+- WebDAV 库仅管理员可见。
+
+首次启用时 users 数据库必须为空，用 `-username`/`-password` 引导管理员：
+
+```bash
+linksave-server \
+  -root /var/lib/linksave-server/admin \
+  -users-db /var/lib/linksave-server/users.sqlite \
+  -users-root /var/lib/linksave-server/users \
+  -username admin -password 'change-me-now'
+```
+
+- `-users-root` 与 `-root` 必须是互不嵌套的目录；每个普通用户得到
+  `<users-root>/<username>`；
+- 密码使用 bcrypt，users/sessions 存在持久 SQLite 中，和可重建的索引分开；
+- 用户创建、密码重置、停用后会话会立即失效；管理员不能停用自己；
+- 未配置 `-users-db` 时保持 v0.3.4 的单管理员/旧 Basic 行为。
 
 ### WebDAV 存储库
 
@@ -99,9 +135,13 @@
 - HTTP API v1（`/v1/objects`）仍只操作本地 `-root`，与 WebDAV 管理互不影响。
 - 网页上传只接受 LinkSave 存档：电池存档为 `.sav`；即时存档为单文件 `.state` 或 linkSlot 环状 zip（`resume.state` + 时间戳 `.state`/`.png`）。服务端会校验路径/文件名/meta/schema，并重新生成 `meta.json`、递增 version、计算哈希；不会上传任意 WebDAV 文件。
 - 删除/替换会先移到隐藏回收站；LinkSave 客户端看不到回收站。但删除不是 tombstone：仍有本地存档的设备下次同步可能重新推送，页面会明确提示。
-- 凭据只在服务端使用，不下发浏览器；管理页仍使用服务端自己的 Basic 认证。生产环境请配置 `-username`/`-password` 并使用 HTTPS。
+- 凭据只在服务端使用，不下发浏览器；单管理员模式使用服务端自己的 Basic 认证，多用户模式使用登录会话。生产环境请配置认证并使用 HTTPS。
 
-认证与 HTTP API 共用一套 Basic 认证：配置了 `-username` 后，页面和 API 都需要登录；未配置时页面匿名可访问（仅适合本机/可信网络）。删除请求必须携带页面自动发送的 `X-LinkSave-Web: 1`，避免跨站请求借 Basic 凭据误删。删除不可撤销，请先确认云端已有备份。
+认证方式：
+
+- 单管理员模式（未配置 `-users-db`）：配置了 `-username` 后，页面和 API 共用 HTTP Basic；未配置时页面匿名可访问（仅适合本机/可信网络）。
+- 多用户模式（配置 `-users-db`）：Web 页面使用登录会话，CLI/API 使用 Basic；管理员 Web 可管理所有库，普通用户只能访问自己的本地库。
+- 删除/创建/停用等写请求必须携带页面自动发送的 `X-LinkSave-Web: 1`，避免跨站请求借凭据误操作。删除不可撤销，请先确认云端已有备份。
 
 > 服务端默认监听 `0.0.0.0:8788`（局域网可访问）。未配置 `-username` 时没有任何认证，任何能访问该端口的人都能读取、修改或删除存档；请务必配置账号，或显式改成 `-listen 127.0.0.1:8788`。
 
@@ -153,6 +193,10 @@ export LINKSAVE_SERVER_PASSWORD='change-me'
 | `-tls-cert` | `LINKSAVE_SERVER_CERT` | 空 |
 | `-tls-key` | `LINKSAVE_SERVER_KEY` | 空 |
 | `-index` | `LINKSAVE_SERVER_INDEX` | 可执行文件同目录 `linksave-server.sqlite`；`off` 关闭 |
+| `-libraries` | `LINKSAVE_SERVER_LIBRARIES` | 空；WebDAV 存储库 JSON |
+| `-backends` | `LINKSAVE_SERVER_BACKENDS` | 空；`-libraries` 的兼容别名 |
+| `-users-db` | `LINKSAVE_SERVER_USERS_DB` | 空；设置后启用多用户 Web 登录 |
+| `-users-root` | `LINKSAVE_SERVER_USERS_ROOT` | 空；默认 `<users-db 目录>/users` |
 
 `-tls-cert` 和 `-tls-key` 必须同时提供。公网或不可信局域网部署建议放在 TLS 终止代理之后，或直接使用这两个参数；若使用私有 CA，LinkSave 侧配置 `ca_cert`。
 
@@ -228,14 +272,14 @@ linksave sync --storage http ...
 - 路径穿越会被拒绝；作为对象本身的符号链接不会被跟随。`-root` 内部不应放置指向根外的符号链接（父目录由运维保证）。
 - 写入使用同目录临时文件 + rename（Unix 上为原子替换；Windows 替换已有目标时有短暂窗口）。
 - `move` 在同一文件系统上是原子的；`overwrite` 为真时替换目标。
-- 没有内置多用户 ACL。一个部署使用一个账号，或按存储根隔离。
+- 内置管理员/普通用户两级权限（多用户模式）：管理员管理全部存储库，普通用户只能访问自己的本地库；WebDAV 库仅管理员可见。没有按库共享给其他用户的 ACL。
 - LinkSave 仍负责 app 布局、冲突检测和备份；服务端只保存字节。
-- Web 管理页可以删除指定存档单元或整游戏，且没有回收站；生产部署请配置 `-username`/`-password`，不要匿名暴露到不可信网络。
+- Web 管理页可以删除指定存档单元或整游戏，删除进入回收站；生产部署请配置认证，不要匿名暴露到不可信网络。
 - 配置、日志和部署由运维侧负责；Web 页只读取云端布局，不修改 `layout.json` 或 `meta.json`。
 
 ## 版本
 
-服务端二进制有独立的 `Version`（`internal/httpapi.Version`，当前 `0.3.4`）和发布节奏。它**不会**修改 LinkSave CLI 的 `schema` / `protocol`，也不会修改 V2 云端 `layout` 或 `meta.json` schema。
+服务端二进制有独立的 `Version`（`internal/httpapi.Version`，当前 `0.3.5`）和发布节奏。它**不会**修改 LinkSave CLI 的 `schema` / `protocol`，也不会修改 V2 云端 `layout` 或 `meta.json` schema。
 
 ## 文档
 

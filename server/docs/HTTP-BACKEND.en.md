@@ -49,7 +49,7 @@ logs credentials.
 Returns `200` and:
 
 ```json
-{"ok":true,"service":"linksave-server","api":1,"version":"0.3.4"}
+{"ok":true,"service":"linksave-server","api":1,"version":"0.3.5"}
 ```
 
 Used as the LinkSave `probe()`.
@@ -113,7 +113,10 @@ JSON. The indexes are derived and rebuild automatically.
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/v1/web/libraries` | list local HTTP + WebDAV libraries, stats and status |
+| GET | `/v1/web/session` | current session/auth mode (public) |
+| POST | `/v1/web/login` | username/password login, sets a session cookie (public) |
+| POST | `/v1/web/logout` | destroy the browser session |
+| GET | `/v1/web/libraries` | libraries visible to the current user, with stats/status |
 | GET | `/v1/web/libraries/{id}/overview` | counters, platform breakdown, recent updates, server info |
 | GET | `/v1/web/libraries/{id}/games` | games grouped by platform + ROM SHA-256 |
 | GET | `/v1/web/libraries/{id}/game?platform=GBA&sha=...` | one game; units include raw `meta.json` |
@@ -126,11 +129,21 @@ JSON. The indexes are derived and rebuild automatically.
 | DELETE | `/v1/web/libraries/{id}/trash?name=...` | permanently purge a trash entry |
 | DELETE | `/v1/web/libraries/{id}/unit?platform=GBA&sha=...&unit=state&scope=...` | move a unit to trash |
 | DELETE | `/v1/web/libraries/{id}/game?platform=GBA&sha=...` | move a whole game to trash |
+| GET | `/v1/web/users` | list users (admin) |
+| POST | `/v1/web/users` | create a normal user with a local library (admin) |
+| PATCH | `/v1/web/users/{username}` | reset password/enable/disable (admin) |
 
 The v0.0.7 `/v1/web/overview`, `/v1/web/games`, etc. endpoints remain
 compatibility aliases and accept `backend=<id>`; `local` is the default.
 Writes require `X-LinkSave-Web: 1`; a read-only library returns
 `403 read_only`.
+
+With `-users-db`, the console uses session cookies while the CLI keeps Basic:
+the admin sees every user local library and WebDAV; a normal user sees only their
+own local library. `/v1/objects` is bound to the authenticated user's library
+(admin: `-root`), and a browser session may only use GET/HEAD there. Users,
+password hashes and sessions live in a durable SQLite file, separate from the
+rebuildable indexes.
 
 Uploads are restricted to LinkSave files:
 

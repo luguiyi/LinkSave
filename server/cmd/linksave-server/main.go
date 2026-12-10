@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/luguiyi/linksave-server/internal/auth"
 	"github.com/luguiyi/linksave-server/internal/httpapi"
 	"github.com/luguiyi/linksave-server/internal/indexdb"
 	"github.com/luguiyi/linksave-server/internal/storage"
@@ -35,6 +36,8 @@ func main() {
 		indexPath     = envOr("LINKSAVE_SERVER_INDEX", "")
 		librariesPath = envOr("LINKSAVE_SERVER_LIBRARIES", "")
 		backendsPath  = envOr("LINKSAVE_SERVER_BACKENDS", "")
+		usersDB       = envOr("LINKSAVE_SERVER_USERS_DB", "")
+		usersRoot     = envOr("LINKSAVE_SERVER_USERS_ROOT", "")
 		showVer       = false
 	)
 	flag.StringVar(&listen, "listen", listen, "listen address, e.g. 0.0.0.0:8788")
@@ -47,6 +50,8 @@ func main() {
 	flag.StringVar(&indexPath, "index", indexPath, "SQLite index file (default: next to the executable; 'off' disables)")
 	flag.StringVar(&librariesPath, "libraries", librariesPath, "storage libraries JSON file (WebDAV libraries; local is automatic)")
 	flag.StringVar(&backendsPath, "backends", backendsPath, "deprecated alias for -libraries")
+	flag.StringVar(&usersDB, "users-db", usersDB, "users/sessions SQLite file (enables multi-user web login)")
+	flag.StringVar(&usersRoot, "users-root", usersRoot, "root directory for normal-user local libraries")
 	flag.BoolVar(&showVer, "version", false, "print the server version and exit")
 	flag.Parse()
 
@@ -96,7 +101,65 @@ func main() {
 		}
 	}
 
-	if strings.TrimSpace(username) == "" {
+	userIndexDir := ""
+	var userStore *auth.Store
+	usersDB = strings.TrimSpace(usersDB)
+	if usersDB != "" {
+		usersRoot = strings.TrimSpace(usersRoot)
+		if usersRoot == "" {
+			usersRoot = filepath.Join(filepath.Dir(usersDB), "users")
+		}
+		if pathsOverlap(root, usersRoot) {
+			log.Fatalf("users root %q must not overlap the admin storage root %q", usersRoot, root)
+		}
+		if pathsOverlap(root, usersDB) {
+			log.Fatalf("users database %q must be outside the storage root %q", usersDB, root)
+		}
+		if err := os.MkdirAll(usersRoot, 0o700); err != nil {
+			log.Fatalf("create users root: %v", err)
+		}
+		userStore, err = auth.Open(usersDB)
+		if err != nil {
+			log.Fatalf("open users database: %v", err)
+		}
+		defer func() {
+			if closeErr := userStore.Close(); closeErr != nil {
+				logger.Printf("close users database: %v", closeErr)
+			}
+		}()
+		count, countErr := userStore.Count()
+		if countErr != nil {
+			log.Fatalf("count users: %v", countErr)
+		}
+		if count == 0 {
+			if strings.TrimSpace(username) == "" || password == "" {
+				log.Fatalf("users database %q is empty; set -username/-password (or LINKSAVE_SERVER_USERNAME/PASSWORD) to bootstrap the administrator", usersDB)
+			}
+			if _, bootErr := userStore.BootstrapAdmin(username, password, "local", root); bootErr != nil {
+				log.Fatalf("bootstrap administrator: %v", bootErr)
+			}
+			logger.Printf("bootstrapped administrator %q", strings.TrimSpace(username))
+		}
+		users, listErr := userStore.List()
+		if listErr != nil {
+			log.Fatalf("list users: %v", listErr)
+		}
+		hasAdmin := false
+		for _, account := range users {
+			if account.Role == auth.RoleAdmin {
+				hasAdmin = true
+				break
+			}
+		}
+		if !hasAdmin {
+			log.Fatalf("users database %q has no administrator", usersDB)
+		}
+		if indexPath != "" {
+			userIndexDir = filepath.Dir(indexPath)
+		}
+		logger.Printf("multi-user mode: %d user(s), users root %s", len(users), usersRoot)
+	}
+	if userStore == nil && strings.TrimSpace(username) == "" {
 		logger.Printf("warning: -username is empty; authentication is disabled (listen=%s)", listen)
 	}
 
@@ -124,12 +187,15 @@ func main() {
 	}
 
 	handler := httpapi.New(httpapi.Config{
-		Store:       store,
-		Index:       index,
-		Username:    strings.TrimSpace(username),
-		Password:    password,
-		Logger:      logger,
-		WebBackends: webBackends,
+		Store:        store,
+		Index:        index,
+		Username:     strings.TrimSpace(username),
+		Password:     password,
+		Logger:       logger,
+		WebBackends:  webBackends,
+		Users:        userStore,
+		UsersRoot:    usersRoot,
+		UserIndexDir: userIndexDir,
 	})
 	server := &http.Server{
 		Addr:              listen,
@@ -311,4 +377,24 @@ func safeIndexName(id string) string {
 		return "backend"
 	}
 	return b.String()
+}
+
+func pathsOverlap(left, right string) bool {
+	leftAbs, err := filepath.Abs(left)
+	if err != nil {
+		return true
+	}
+	rightAbs, err := filepath.Abs(right)
+	if err != nil {
+		return true
+	}
+	if leftAbs == rightAbs {
+		return true
+	}
+	rel, err := filepath.Rel(leftAbs, rightAbs)
+	if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return true
+	}
+	rel, err = filepath.Rel(rightAbs, leftAbs)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }

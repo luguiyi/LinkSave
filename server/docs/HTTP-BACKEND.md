@@ -42,7 +42,7 @@ HTTP Basic。`-username` 为空时服务端关闭认证；默认监听 `0.0.0.0:
 返回 `200`：
 
 ```json
-{"ok":true,"service":"linksave-server","api":1,"version":"0.3.4"}
+{"ok":true,"service":"linksave-server","api":1,"version":"0.3.5"}
 ```
 
 LinkSave 用它作为 `probe()`。
@@ -98,7 +98,10 @@ LinkSave 用它作为 `probe()`。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/v1/web/libraries` | 列出本地 HTTP + WebDAV 存储库、统计和状态 |
+| GET | `/v1/web/session` | 当前会话/认证模式（公开） |
+| POST | `/v1/web/login` | 用户名密码登录，设置会话 cookie（公开） |
+| POST | `/v1/web/logout` | 退出并销毁会话 |
+| GET | `/v1/web/libraries` | 列出当前用户可见的存储库、统计和状态 |
 | GET | `/v1/web/libraries/{id}/overview` | 指定库的计数、平台分布、最近更新、服务信息 |
 | GET | `/v1/web/libraries/{id}/games` | 指定库的游戏/单元列表 |
 | GET | `/v1/web/libraries/{id}/game?platform=GBA&sha=...` | 指定库的单个游戏，含原始 `meta.json` |
@@ -111,11 +114,20 @@ LinkSave 用它作为 `probe()`。
 | DELETE | `/v1/web/libraries/{id}/trash?name=...` | 永久删除回收站条目 |
 | DELETE | `/v1/web/libraries/{id}/unit?platform=GBA&sha=...&unit=state&scope=...` | 删除指定单元到回收站 |
 | DELETE | `/v1/web/libraries/{id}/game?platform=GBA&sha=...` | 删除整游戏到回收站 |
+| GET | `/v1/web/users` | 管理员列出用户 |
+| POST | `/v1/web/users` | 管理员创建普通用户并自动分配本地库 |
+| PATCH | `/v1/web/users/{username}` | 管理员重置密码/停用/启用用户 |
 
 v0.0.7 的 `/v1/web/overview`、`/v1/web/games` 等旧接口保留为兼容别名，支持
 `backend=<id>`；不传时使用 `local`。管理页本身使用库作用域接口，不再有全局
 “当前后端”切换。写操作还需请求头 `X-LinkSave-Web: 1`；只读库会返回
 `403 read_only`。
+
+配置 `-users-db` 后进入多用户模式：Web 使用会话 cookie，CLI 继续使用 Basic；
+管理员能看到所有用户本地库 + WebDAV，普通用户只能看到并访问自己的本地库。
+`/v1/objects` 对普通用户绑定自己的库，管理员绑定管理员 `-root`；浏览器会话
+只允许对 `/v1/objects` 做 GET/HEAD。密码/用户/会话存独立的持久 SQLite，
+索引仍只是派生缓存。
 
 上传限制：
 
