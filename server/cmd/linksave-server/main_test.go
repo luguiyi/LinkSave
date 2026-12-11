@@ -53,6 +53,21 @@ func TestLoadWebBackendsRejectsDuplicates(t *testing.T) {
 	}
 }
 
+func TestLoadEmptyLibrariesConfig(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "libraries.json")
+	if err := os.WriteFile(path, []byte(`{"libraries":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	libraries, indexes, err := loadWebBackends(path, "", 1<<20, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(libraries) != 0 || len(indexes) != 0 {
+		t.Fatalf("empty libraries=%+v indexes=%d", libraries, len(indexes))
+	}
+}
+
 func TestLoadLibrariesConfig(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "libraries.json")

@@ -71,7 +71,7 @@ go build -o bin/linksave-server ./cmd/linksave-server
 
 然后新增一个 `kind = "http"` 的 `[[storage]]`，用 `--storage <id>` 选择；不传时仍走配置的 `active`（默认 WebDAV）。服务端说明见 [server/README.md](server/README.md)。
 
-服务端还内置 Web 管理页：启动后浏览器打开 `http://127.0.0.1:8788/`，可在“存储库总览”管理本地 HTTP 库和多个 WebDAV 库，查看游戏/单元版本、预览缩略图、下载存档、上传/替换电池存档与即时存档、删除到回收站；配置 `-libraries libraries.json` 后同时管理多个 WebDAV 云端。默认单管理员，配置 `-users-db` 可启用多用户 Web 登录和普通用户本地库。页面资源编译期嵌入二进制，查询走运行时生成的纯 Go SQLite 索引，无需额外静态文件。需要部署到飞牛 NAS 时，可用 `server/build/fnos/` 打成 `.fpk`（x86 + arm 同包）。
+服务端还内置 Web 管理页：启动后浏览器打开 `http://127.0.0.1:8788/`，可在“存储库总览”管理本地 HTTP 库和多个 WebDAV 库，查看游戏/单元版本、预览缩略图、下载存档、上传/替换电池存档与即时存档、删除到回收站；管理员可直接在“WebDAV”页添加/编辑/删除 WebDAV 连接。默认单管理员，配置 `-users-db` 可启用多用户 Web 登录和普通用户本地库。页面资源编译期嵌入二进制，查询走运行时生成的纯 Go SQLite 索引，无需额外静态文件。需要部署到飞牛 NAS 时，可用 `server/build/fnos/` 打成 `.fpk`（x86 + arm 同包）。
 
 ## 单元与身份
 

@@ -42,7 +42,7 @@ HTTP Basic。`-username` 为空时服务端关闭认证；默认监听 `0.0.0.0:
 返回 `200`：
 
 ```json
-{"ok":true,"service":"linksave-server","api":1,"version":"0.3.5"}
+{"ok":true,"service":"linksave-server","api":1,"version":"0.3.6"}
 ```
 
 LinkSave 用它作为 `probe()`。
@@ -117,6 +117,10 @@ LinkSave 用它作为 `probe()`。
 | GET | `/v1/web/users` | 管理员列出用户 |
 | POST | `/v1/web/users` | 管理员创建普通用户并自动分配本地库 |
 | PATCH | `/v1/web/users/{username}` | 管理员重置密码/停用/启用用户 |
+| GET | `/v1/web/webdav` | 管理员列出 WebDAV 连接配置（不含密码） |
+| POST | `/v1/web/webdav` | 管理员添加 WebDAV 连接 |
+| PATCH | `/v1/web/webdav/{id}` | 管理员编辑 WebDAV 连接 |
+| DELETE | `/v1/web/webdav/{id}` | 管理员删除连接配置，不删除远端数据 |
 
 v0.0.7 的 `/v1/web/overview`、`/v1/web/games` 等旧接口保留为兼容别名，支持
 `backend=<id>`；不传时使用 `local`。管理页本身使用库作用域接口，不再有全局
@@ -128,6 +132,12 @@ v0.0.7 的 `/v1/web/overview`、`/v1/web/games` 等旧接口保留为兼容别�
 `/v1/objects` 对普通用户绑定自己的库，管理员绑定管理员 `-root`；浏览器会话
 只允许对 `/v1/objects` 做 GET/HEAD。密码/用户/会话存独立的持久 SQLite，
 索引仍只是派生缓存。
+
+管理员也可以在 Web“WebDAV”页直接添加/编辑/删除连接，不需要手改 JSON 或重启。
+配置会写回 `-libraries` 文件；未指定时为 `<users-db 目录>/linksave-server-libraries.json`
+（无 users DB 时为 `-root` 父目录同名文件）。网页新增连接保存的是服务端配置文件中
+的密码，API 不返回密码；配置文件应限制为服务端可读（0600）。删除连接只删除配置，
+不会删除 WebDAV 上的存档。
 
 上传限制：
 

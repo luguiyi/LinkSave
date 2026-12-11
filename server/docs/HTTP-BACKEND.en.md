@@ -49,7 +49,7 @@ logs credentials.
 Returns `200` and:
 
 ```json
-{"ok":true,"service":"linksave-server","api":1,"version":"0.3.5"}
+{"ok":true,"service":"linksave-server","api":1,"version":"0.3.6"}
 ```
 
 Used as the LinkSave `probe()`.
@@ -132,6 +132,10 @@ JSON. The indexes are derived and rebuild automatically.
 | GET | `/v1/web/users` | list users (admin) |
 | POST | `/v1/web/users` | create a normal user with a local library (admin) |
 | PATCH | `/v1/web/users/{username}` | reset password/enable/disable (admin) |
+| GET | `/v1/web/webdav` | list WebDAV configs without passwords (admin) |
+| POST | `/v1/web/webdav` | add a WebDAV connection (admin) |
+| PATCH | `/v1/web/webdav/{id}` | edit a WebDAV connection (admin) |
+| DELETE | `/v1/web/webdav/{id}` | delete config only; remote data is untouched (admin) |
 
 The v0.0.7 `/v1/web/overview`, `/v1/web/games`, etc. endpoints remain
 compatibility aliases and accept `backend=<id>`; `local` is the default.
@@ -144,6 +148,13 @@ own local library. `/v1/objects` is bound to the authenticated user's library
 (admin: `-root`), and a browser session may only use GET/HEAD there. Users,
 password hashes and sessions live in a durable SQLite file, separate from the
 rebuildable indexes.
+
+The admin can also add/edit/delete WebDAV connections on the WebDAV page. The
+server writes them back to the `-libraries` file (or, when omitted, to
+`<users-db dir>/linksave-server-libraries.json`; without a users DB, next to the
+`-root` parent). Passwords entered in the UI are stored in that server-side file
+and are never returned by the API; restrict the file to the service account
+(0600). Deleting a connection removes config only, not remote saves.
 
 Uploads are restricted to LinkSave files:
 

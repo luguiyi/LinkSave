@@ -60,6 +60,10 @@ Endpoints:
 | GET | `/v1/web/users` | list users (admin only) |
 | POST | `/v1/web/users` | create a normal user with an automatic local library (admin only) |
 | PATCH | `/v1/web/users/{username}` | reset password / enable / disable (admin only) |
+| GET | `/v1/web/webdav` | list WebDAV configs without passwords (admin only) |
+| POST | `/v1/web/webdav` | add a WebDAV connection (admin only) |
+| PATCH | `/v1/web/webdav/{id}` | edit a WebDAV connection (admin only) |
+| DELETE | `/v1/web/webdav/{id}` | delete config only; remote data is untouched (admin only) |
 
 v0.0.7 endpoints such as `/v1/web/games` remain compatibility aliases and accept
 `backend=<id>`; without it they use `local`. Writes require
@@ -76,6 +80,8 @@ Open `http://127.0.0.1:8788/` (or the actual `-listen` address):
 - **Saves**: filter by platform, search by game name or SHA; inspect each game's `state`/`sav`/extra units with versions, devices, timestamps and file lists; preview thumbnails when present; download individual files; upload/replace battery saves and save states; add a missing `sav` or a state from an existing state-lane template; delete one save unit or a whole game after typing its name to confirm. Deletes move to the trash.
 - **Trash**: per-library web deletes move to that library's hidden `.linksave-trash/` directory, which LinkSave ignores; entries can be downloaded or permanently purged there.
 - **Files**: read-only browse of the local HTTP library tree with per-file downloads.
+- **WebDAV** (admin only): add/edit/delete WebDAV connections; changes persist on the server.
+- **Users** (admin only, multi-user mode): create/disable users, reset passwords, inspect their local libraries.
 - **About**: server version, storage root, authentication state and API list.
 
 ### WebDAV libraries
@@ -103,13 +109,19 @@ administrator-owned:
 ```
 
 - The local HTTP library is automatic and always present; it uses `-root`.
+- The admin **WebDAV** page can add/edit/delete connections without editing JSON
+  or restarting. Changes are written back to the `-libraries` file; when omitted,
+  the default is `<users-db dir>/linksave-server-libraries.json` (without a users
+  DB, next to the `-root` parent). UI-entered passwords stay in that server-side
+  file, are never returned by the API, and the file should be restricted to the
+  service account (0600). Deleting a connection removes config only.
 - `-backends backends.json` remains a compatibility alias. New deployments
   should use `-libraries`; a `backends` array is also accepted.
 - `url` is the WebDAV collection containing `layout.json`; the server stays
   inside that collection and rejects `..`, absolute paths and control
   characters.
-- `password_env` is preferred; the `password` field is only an emergency local
-  option. WebDAV credentials never reach the browser.
+- `password_env` is preferred for file-provided entries; UI-created entries use
+  the server-side `password` field. WebDAV credentials never reach the browser.
 - Each library gets its own SQLite index (`linksave-server-<id>.sqlite` next to
   the main index by default) and its own trash. `read_only: true` hides and
   rejects all writes.
@@ -341,5 +353,5 @@ so existing configurations keep working.
 ## Versioning
 
 The server binary has its own `Version` (`internal/httpapi.Version`, currently
-`0.3.5`) and its own release cadence. It does **not** change LinkSave's CLI
+`0.3.6`) and its own release cadence. It does **not** change LinkSave's CLI
 `protocol` or the V2 cloud layout.

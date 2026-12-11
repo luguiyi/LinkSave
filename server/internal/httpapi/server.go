@@ -22,7 +22,7 @@ import (
 // Version is the server's own version; it is independent of LinkSave's CLI
 // protocol and cloud layout versions. Release builds override it with
 // -ldflags "-X .../internal/httpapi.Version=<version>".
-var Version = "0.3.5"
+var Version = "0.3.6"
 
 // WebBackend is the read/write storage surface used by the web console. The
 // local filesystem store and the WebDAV client both implement it.
@@ -47,19 +47,31 @@ type WebBackendConfig struct {
 	ReadOnly  bool
 	Owner     string // username; empty means the administrator namespace
 	AdminOnly bool
+
+	// WebDAV metadata, preserved so the admin UI can edit/delete the
+	// connection and write the managed libraries file.
+	URL            string
+	Username       string
+	Password       string
+	PasswordEnv    string
+	TimeoutSeconds int
+	IndexConfig    string
+	IndexPath      string
 }
 
 // Config is the immutable HTTP server configuration.
 type Config struct {
-	Store        *storage.Store
-	Index        *indexdb.Index
-	Username     string
-	Password     string
-	Logger       *log.Logger
-	WebBackends  []WebBackendConfig
-	Users        *auth.Store
-	UsersRoot    string
-	UserIndexDir string
+	Store          *storage.Store
+	Index          *indexdb.Index
+	Username       string
+	Password       string
+	Logger         *log.Logger
+	WebBackends    []WebBackendConfig
+	Users          *auth.Store
+	UsersRoot      string
+	UserIndexDir   string
+	LibrariesPath  string
+	WebDAVIndexDir string
 }
 
 type webBackendState struct {
@@ -78,17 +90,20 @@ type Server struct {
 	logger   *log.Logger
 	mux      *http.ServeMux
 
-	users        *auth.Store
-	usersRoot    string
-	userIndexDir string
-	localStores  map[string]*storage.Store
-	ownedMu      sync.Mutex
-	ownedIndexes []*indexdb.Index
+	users          *auth.Store
+	usersRoot      string
+	userIndexDir   string
+	librariesPath  string
+	webDAVIndexDir string
+	localStores    map[string]*storage.Store
+	ownedMu        sync.Mutex
+	ownedIndexes   []*indexdb.Index
 
 	webMu       sync.RWMutex
 	webBackends map[string]*webBackendState
 	webOrder    []string
 	webDefault  string
+	webDAVOpMu  sync.Mutex
 
 	loginMu       sync.Mutex
 	loginFailures map[string]loginFailure
@@ -97,19 +112,21 @@ type Server struct {
 // New builds the API handler.
 func New(cfg Config) *Server {
 	s := &Server{
-		store:         cfg.Store,
-		catalog:       catalog.New(cfg.Store),
-		index:         cfg.Index,
-		username:      cfg.Username,
-		password:      cfg.Password,
-		logger:        cfg.Logger,
-		mux:           http.NewServeMux(),
-		users:         cfg.Users,
-		usersRoot:     strings.TrimSpace(cfg.UsersRoot),
-		userIndexDir:  strings.TrimSpace(cfg.UserIndexDir),
-		localStores:   map[string]*storage.Store{"local": cfg.Store},
-		webBackends:   map[string]*webBackendState{},
-		loginFailures: map[string]loginFailure{},
+		store:          cfg.Store,
+		catalog:        catalog.New(cfg.Store),
+		index:          cfg.Index,
+		username:       cfg.Username,
+		password:       cfg.Password,
+		logger:         cfg.Logger,
+		mux:            http.NewServeMux(),
+		users:          cfg.Users,
+		usersRoot:      strings.TrimSpace(cfg.UsersRoot),
+		userIndexDir:   strings.TrimSpace(cfg.UserIndexDir),
+		librariesPath:  strings.TrimSpace(cfg.LibrariesPath),
+		webDAVIndexDir: strings.TrimSpace(cfg.WebDAVIndexDir),
+		localStores:    map[string]*storage.Store{"local": cfg.Store},
+		webBackends:    map[string]*webBackendState{},
+		loginFailures:  map[string]loginFailure{},
 	}
 	if len(cfg.WebBackends) == 0 {
 		cfg.WebBackends = nil

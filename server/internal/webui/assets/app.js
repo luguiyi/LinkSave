@@ -15,6 +15,7 @@
     login: '/v1/web/login',
     logout: '/v1/web/logout',
     users: '/v1/web/users',
+    webdav: '/v1/web/webdav',
     libraries: '/v1/web/libraries',
     backends: '/v1/web/backends',
     overview: '/v1/web/overview',
@@ -40,6 +41,11 @@
       title: '用户',
       subtitle: '管理员创建、停用用户，重置密码并查看各自的本地存档库。',
       nav: 'users'
+    },
+    webdav: {
+      title: 'WebDAV',
+      subtitle: '管理员添加、编辑或删除 WebDAV 存储库连接；普通用户不可见。',
+      nav: 'webdav'
     },
     login: {
       title: '登录',
@@ -156,6 +162,26 @@
     },
     {
       method: 'GET',
+      path: '/v1/web/webdav',
+      desc: '管理员列出 WebDAV 连接配置；响应不包含密码。'
+    },
+    {
+      method: 'POST',
+      path: '/v1/web/webdav',
+      desc: '管理员添加 WebDAV 连接并持久化到服务端配置。'
+    },
+    {
+      method: 'PATCH',
+      path: '/v1/web/webdav/{id}',
+      desc: '管理员编辑 WebDAV 连接；密码留空保留原密码。'
+    },
+    {
+      method: 'DELETE',
+      path: '/v1/web/webdav/{id}',
+      desc: '管理员删除连接配置；远端数据不受影响。'
+    },
+    {
+      method: 'GET',
       path: '/v1/web/libraries/{id}/overview',
       desc: '读取指定库的统计、平台分布、最近更新和运行提示。'
     },
@@ -255,6 +281,12 @@
     users: {
       items: [],
       loaded: false
+    },
+    webdav: {
+      items: [],
+      loaded: false,
+      editingId: '',
+      configPath: ''
     },
     filters: {
       query: '',
@@ -936,6 +968,32 @@
         body: JSON.stringify(patch)
       });
     },
+    async getWebDAV() {
+      const payload = await requestJSON(API.webdav);
+      if (!Array.isArray(payload.libraries)) {
+        throw apiError('WebDAV 列表格式不正确。', { code: 'invalid_response' });
+      }
+      return payload;
+    },
+    async createWebDAV(payload) {
+      return requestJSON(API.webdav, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+    },
+    async updateWebDAV(id, payload) {
+      return requestJSON(`${API.webdav}/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+    },
+    async deleteWebDAV(id) {
+      return requestJSON(`${API.webdav}/${encodeURIComponent(id)}`, {
+        method: 'DELETE'
+      });
+    },
     async getLibraries() {
       const payload = await requestJSON(API.libraries);
       if (!Array.isArray(payload.libraries)) {
@@ -1091,6 +1149,8 @@
     asArray(dom.navLinks).forEach((link) => {
       if (link.getAttribute('data-nav') === 'users') {
         link.hidden = !state.auth.authenticated || !canManageUsers();
+      } else if (link.getAttribute('data-nav') === 'webdav') {
+        link.hidden = !state.auth.authenticated || !isAdmin();
       } else {
         link.hidden = !state.auth.authenticated;
       }
@@ -1497,6 +1557,243 @@
     });
     root.appendChild(h('div', { class: 'libraries-grid' }, cards));
     return root;
+  }
+
+  function renderWebDAVSkeleton() {
+    return h('div', { class: 'route-page' },
+      skeletonPageHead('WebDAV', ROUTE_META.webdav.subtitle),
+      loadingLabel('正在加载 WebDAV 连接…'),
+      h('div', { class: 'skeleton-panel' },
+        skeletonLine('sk-30'),
+        skeletonLine('sk-90'),
+        skeletonLine('sk-70')
+      )
+    );
+  }
+
+  function webDAVFormItem() {
+    const items = asArray(state.webdav.items);
+    const id = state.webdav.editingId;
+    return items.find((item) => item.id === id) || null;
+  }
+
+  function renderWebDAVPage() {
+    const editing = webDAVFormItem();
+    const items = asArray(state.webdav.items);
+    const root = h('div', { class: 'route-page' },
+      pageHead(
+        'WebDAV',
+        ROUTE_META.webdav.subtitle,
+        [h('button', {
+          class: 'btn btn-ghost btn-sm',
+          type: 'button',
+          'data-action': 'refresh-webdav',
+          text: '刷新列表'
+        })]
+      )
+    );
+    root.appendChild(h('section', { class: 'card webdav-form-card' },
+      h('h2', { class: 'section-title', text: editing ? `编辑 ${editing.name || editing.id}` : '添加 WebDAV' }),
+      h('p', { class: 'section-hint', text: '连接配置保存在服务端；密码不会返回浏览器。编辑时留空密码表示保留原密码。' }),
+      h('div', { class: 'webdav-form-grid' },
+        h('label', { class: 'login-field' },
+          h('span', { text: '名称' }),
+          h('input', { id: 'webdav-name', type: 'text', value: editing ? (editing.name || '') : '', autocomplete: 'off' })
+        ),
+        h('label', { class: 'login-field webdav-url-field' },
+          h('span', { text: 'WebDAV URL（包含 layout.json 的 collection）' }),
+          h('input', { id: 'webdav-url', type: 'url', value: editing ? (editing.url || '') : '', autocomplete: 'off', spellcheck: 'false' })
+        ),
+        h('label', { class: 'login-field' },
+          h('span', { text: '用户名' }),
+          h('input', { id: 'webdav-username', type: 'text', value: editing ? (editing.username || '') : '', autocomplete: 'off' })
+        ),
+        h('label', { class: 'login-field' },
+          h('span', { text: editing ? '新密码（留空保留）' : '密码' }),
+          h('input', { id: 'webdav-password', type: 'password', value: '', autocomplete: 'new-password' })
+        ),
+        h('label', { class: 'login-field' },
+          h('span', { text: '超时秒数' }),
+          h('input', { id: 'webdav-timeout', type: 'number', min: '1', max: '300', value: editing ? String(editing.timeout_seconds || 30) : '30' })
+        ),
+        h('label', { class: 'webdav-check' },
+          h('input', { id: 'webdav-read-only', type: 'checkbox', checked: editing ? Boolean(editing.read_only) : false }),
+          h('span', { text: '只读（禁止网页写入）' })
+        )
+      ),
+      h('div', { class: 'webdav-form-actions' },
+        h('button', {
+          class: 'btn btn-primary',
+          type: 'button',
+          'data-action': 'save-webdav',
+          text: editing ? '保存修改' : '添加连接'
+        }),
+        editing
+          ? h('button', {
+            class: 'btn btn-ghost',
+            type: 'button',
+            'data-action': 'cancel-webdav-edit',
+            text: '取消编辑'
+          })
+          : null
+      )
+    ));
+
+    if (state.webdav.configPath) {
+      root.appendChild(h('p', { class: 'webdav-config-path', text: `配置文件：${state.webdav.configPath}` }));
+    }
+    if (!items.length) {
+      root.appendChild(buildEmptyState({
+        title: '还没有 WebDAV 连接',
+        text: '使用上方表单添加一个 WebDAV 存储库。'
+      }));
+      return root;
+    }
+    const rows = items.map((item) => {
+      const statusLabel = item.status === 'error' ? '连接异常' : (item.status === 'configured' ? '已配置' : '在线');
+      const statusClass = item.status === 'error' ? 'is-error' : 'is-ok';
+      const source = item.password_source === 'env'
+        ? '环境变量'
+        : (item.password_source === 'config' ? '配置文件' : '无密码');
+      return h('article', { class: 'card webdav-card' },
+        h('div', { class: 'webdav-card-head' },
+          h('div', {},
+            h('h3', { class: 'webdav-name', text: item.name || item.id }),
+            h('code', { class: 'webdav-url', text: item.url || '—' })
+          ),
+          h('span', { class: `status-pill ${statusClass}`, text: statusLabel })
+        ),
+        h('p', { class: 'webdav-meta', text: `${item.id} · 用户 ${item.username || '—'} · 密码来源 ${source}${item.read_only ? ' · 只读' : ''}` }),
+        h('div', { class: 'webdav-card-actions' },
+          h('button', {
+            class: 'btn btn-sm',
+            type: 'button',
+            'data-action': 'edit-webdav',
+            'data-id': item.id,
+            text: '编辑'
+          }),
+          h('button', {
+            class: 'btn btn-danger btn-sm',
+            type: 'button',
+            'data-action': 'delete-webdav',
+            'data-id': item.id,
+            text: '删除连接'
+          })
+        )
+      );
+    });
+    root.appendChild(h('div', { class: 'webdav-list' }, rows));
+    return root;
+  }
+
+  async function loadWebDAVRoute(token) {
+    if (!isAdmin()) {
+      dom.view.replaceChildren(renderNotFoundPage());
+      return true;
+    }
+    dom.view.replaceChildren(renderWebDAVSkeleton());
+    try {
+      const payload = await api.getWebDAV();
+      if (token !== state.routeToken || state.route.name !== 'webdav') {
+        return false;
+      }
+      state.webdav.items = payload.libraries;
+      state.webdav.configPath = typeof payload.config_path === 'string' ? payload.config_path : '';
+      if (state.webdav.editingId && !state.webdav.items.some((item) => item.id === state.webdav.editingId)) {
+        state.webdav.editingId = '';
+      }
+      state.webdav.loaded = true;
+      dom.view.replaceChildren(renderWebDAVPage());
+      return true;
+    } catch (error) {
+      if (token !== state.routeToken || state.route.name !== 'webdav') {
+        return false;
+      }
+      dom.view.replaceChildren(buildRouteErrorPage('webdav', error));
+      return false;
+    }
+  }
+
+  function webDAVFormPayload() {
+    const name = document.getElementById('webdav-name');
+    const url = document.getElementById('webdav-url');
+    const username = document.getElementById('webdav-username');
+    const password = document.getElementById('webdav-password');
+    const timeout = document.getElementById('webdav-timeout');
+    const readOnly = document.getElementById('webdav-read-only');
+    return {
+      name: name ? name.value.trim() : '',
+      url: url ? url.value.trim() : '',
+      username: username ? username.value.trim() : '',
+      password: password ? password.value : '',
+      read_only: Boolean(readOnly && readOnly.checked),
+      timeout_seconds: timeout ? Number(timeout.value) || 30 : 30
+    };
+  }
+
+  async function saveWebDAV(button) {
+    const payload = webDAVFormPayload();
+    if (payload.url === '') {
+      showToast('WebDAV URL 不能为空。', 'error');
+      return;
+    }
+    if (button) {
+      button.disabled = true;
+    }
+    try {
+      if (state.webdav.editingId) {
+        await api.updateWebDAV(state.webdav.editingId, payload);
+        showToast('WebDAV 连接已更新。', 'success');
+      } else {
+        await api.createWebDAV(payload);
+        showToast('WebDAV 连接已添加。', 'success');
+      }
+      state.webdav.editingId = '';
+      await router.show({ scroll: false });
+    } catch (error) {
+      showToast(`保存失败：${describeError(error).message}`, 'error');
+      if (button) {
+        button.disabled = false;
+      }
+    }
+  }
+
+  async function editWebDAV(button) {
+    const id = button.getAttribute('data-id') || '';
+    if (!id) {
+      return;
+    }
+    state.webdav.editingId = id;
+    await router.show({ scroll: false });
+    const form = document.querySelector('.webdav-form-card');
+    if (form) {
+      form.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }
+
+  async function cancelWebDAVEdit() {
+    state.webdav.editingId = '';
+    await router.show({ scroll: false });
+  }
+
+  async function deleteWebDAV(button) {
+    const id = button.getAttribute('data-id') || '';
+    const item = asArray(state.webdav.items).find((entry) => entry.id === id);
+    if (!id || !window.confirm(`删除 WebDAV 连接“${item ? item.name || item.id : id}”？\n只删除服务端连接配置，不删除远端存档数据。`)) {
+      return;
+    }
+    button.disabled = true;
+    try {
+      await api.deleteWebDAV(id);
+      showToast('WebDAV 连接已删除，远端数据未受影响。', 'success');
+      if (state.webdav.editingId === id) {
+        state.webdav.editingId = '';
+      }
+      await router.show({ scroll: false });
+    } catch (error) {
+      showToast(`删除失败：${describeError(error).message}`, 'error');
+      button.disabled = false;
+    }
   }
 
   function renderUsersSkeleton() {
@@ -3783,6 +4080,9 @@
     if (pathname === '/users') {
       return { name: 'users', library: '', filePath: '', filesPathError: '' };
     }
+    if (pathname === '/webdav') {
+      return { name: 'webdav', library: '', filePath: '', filesPathError: '' };
+    }
     const libraryMatch = pathname.match(/^\/libraries\/([^/]+)(?:\/(saves|trash))?$/);
     if (libraryMatch) {
       let library = '';
@@ -3997,6 +4297,8 @@
           ok = await loadLibrariesRoute(token);
         } else if (state.route.name === 'users') {
           ok = await loadUsersRoute(token);
+        } else if (state.route.name === 'webdav') {
+          ok = await loadWebDAVRoute(token);
         } else if (state.route.name === 'saves' || state.route.name === 'trash') {
           if (!resolveLibraryForRoute()) {
             if (token === state.routeToken) {
@@ -4204,6 +4506,26 @@
       }
       if (action === 'refresh-users') {
         router.show({ scroll: false });
+        return;
+      }
+      if (action === 'refresh-webdav') {
+        router.show({ scroll: false });
+        return;
+      }
+      if (action === 'save-webdav') {
+        await saveWebDAV(actionTarget);
+        return;
+      }
+      if (action === 'edit-webdav') {
+        await editWebDAV(actionTarget);
+        return;
+      }
+      if (action === 'cancel-webdav-edit') {
+        await cancelWebDAVEdit();
+        return;
+      }
+      if (action === 'delete-webdav') {
+        await deleteWebDAV(actionTarget);
         return;
       }
       if (action === 'create-user') {

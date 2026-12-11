@@ -50,6 +50,10 @@
 | GET | `/v1/web/users` | 管理员列出用户（普通用户 403） |
 | POST | `/v1/web/users` | 管理员创建普通用户并自动分配本地库 |
 | PATCH | `/v1/web/users/{username}` | 管理员重置密码/停用/启用用户 |
+| GET | `/v1/web/webdav` | 管理员列出 WebDAV 连接配置（不含密码） |
+| POST | `/v1/web/webdav` | 管理员添加 WebDAV 连接 |
+| PATCH | `/v1/web/webdav/{id}` | 管理员编辑 WebDAV 连接 |
+| DELETE | `/v1/web/webdav/{id}` | 管理员删除连接配置（不删除远端数据） |
 
 规范接口是 `/v1/web/libraries/{id}/...`；旧 `backend=<id>` 参数保留一个版本周期。写操作还需要 `X-LinkSave-Web: 1`。
 
@@ -66,6 +70,7 @@
 - **回收站**：按库查看；网页删除的单元/整游戏先移到该库根目录的 `.linksave-trash/`，不参与 LinkSave 同步；可下载或永久删除。
 - **文件**：只读浏览本地 HTTP 库的目录树，逐层进入并下载文件。
 - **关于**：服务端版本、存储根、认证状态和 API 列表。
+- **WebDAV**（仅管理员）：添加/编辑/删除 WebDAV 连接，配置持久化到服务端；普通用户看不到。
 - **用户**（仅管理员，多用户模式）：创建/停用普通用户、重置密码、查看各自的本地库。
 
 ### 多用户模式
@@ -97,7 +102,7 @@ linksave-server \
 
 ### WebDAV 存储库
 
-除本地 `-root` 外，可通过 `-libraries libraries.json` 让 Web 管理页同时管理多个 WebDAV 云端。配置文件是管理员维护的 JSON，例如：
+除本地 `-root` 外，Web 管理页可以管理多个 WebDAV 云端。管理员可以直接在 Web“WebDAV”页添加/编辑/删除连接，也可以继续用 `-libraries libraries.json` 预置。配置例如：
 
 ```json
 {
@@ -126,10 +131,11 @@ linksave-server \
 }
 ```
 
-- 本地 HTTP 库是**自动的**，不需要写在 JSON 里，始终使用 `-root`。
+- Web“WebDAV”页仅管理员可见；添加/编辑/删除会立即生效并持久化到配置文件，网页新增的密码会写入该文件（权限尽量设为 0600）。删除连接只删配置，不删远端数据。
+- 未传 `-libraries` 时，默认管理文件是 `<users-db 目录>/linksave-server-libraries.json`（无 users DB 时为 `-root` 父目录下的同名文件）；第一次通过网页添加时会自动创建。
 - `-backends backends.json` 是旧格式兼容别名；新配置请用 `-libraries`，JSON 也可以用 `backends` 数组。
 - `url` 是包含 `layout.json` 的 WebDAV collection；服务端只访问该 collection 内部，拒绝 `..`、绝对路径和控制字符。
-- 密码优先从 `password_env` 指定的环境变量读取；`password` 字段只建议在受限权限的本地配置里应急使用。
+- 密码优先从 `password_env` 指定的环境变量读取；网页表单新增的连接使用服务端配置文件中的 `password`，不会下发浏览器。配置文件中的密码应视为敏感数据。
 - 每个库有独立 SQLite 索引（默认 `linksave-server-<id>.sqlite`，与主索引同目录）和独立回收站；`read_only: true` 时页面隐藏写操作，服务端也会拒绝写请求。
 - Web 管理页是**存储库总览 + 分库页面**，没有全局“切换后端”下拉；本地库和所有 WebDAV 库同时显示。
 - HTTP API v1（`/v1/objects`）仍只操作本地 `-root`，与 WebDAV 管理互不影响。
@@ -279,7 +285,7 @@ linksave sync --storage http ...
 
 ## 版本
 
-服务端二进制有独立的 `Version`（`internal/httpapi.Version`，当前 `0.3.5`）和发布节奏。它**不会**修改 LinkSave CLI 的 `schema` / `protocol`，也不会修改 V2 云端 `layout` 或 `meta.json` schema。
+服务端二进制有独立的 `Version`（`internal/httpapi.Version`，当前 `0.3.6`）和发布节奏。它**不会**修改 LinkSave CLI 的 `schema` / `protocol`，也不会修改 V2 云端 `layout` 或 `meta.json` schema。
 
 ## 文档
 

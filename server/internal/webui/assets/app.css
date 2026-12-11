@@ -4047,3 +4047,100 @@ body.auth-login .main-nav {
     display: none;
   }
 }
+.webdav-form-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 18px;
+  margin-bottom: 16px;
+}
+
+.webdav-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  align-items: end;
+}
+
+.webdav-url-field {
+  grid-column: 1 / -1;
+}
+
+.webdav-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 38px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.webdav-check input {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+}
+
+.webdav-form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.webdav-config-path {
+  margin: 0 0 12px;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.webdav-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.webdav-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 16px 18px;
+}
+
+.webdav-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.webdav-name {
+  margin: 0 0 4px;
+  font-size: 17px;
+}
+
+.webdav-url {
+  overflow-wrap: anywhere;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.webdav-meta {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.webdav-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+@media (max-width: 760px) {
+  .webdav-form-grid {
+    grid-template-columns: 1fr;
+  }
+}

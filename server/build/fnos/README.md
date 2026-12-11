@@ -80,18 +80,17 @@ password = "<credentials.txt 里的密码>"
 
 ## WebDAV 存储库
 
-本地 HTTP 库始终存在，使用应用数据目录下的存储根。若要同时管理 WebDAV：
+本地 HTTP 库始终存在，使用应用数据目录下的存储根。管理员登录后可以直接在
+Web“WebDAV”页添加/编辑/删除连接：
 
-1. 把管理员维护的 `libraries.json` 放到应用数据目录（或任意可读路径）；
-2. 在 `server.env` 加：
-   ```sh
-   LINKSAVE_SERVER_LIBRARIES=/path/to/libraries.json
-   LINKSAVE_WEBDAV_NEXTCLOUD_PASSWORD=...
-   ```
-3. 重启应用，打开 Web 管理页的“存储库”总览。
-
-配置格式见 `server/configs/libraries.example.json`；旧的
-`LINKSAVE_SERVER_BACKENDS`/`-backends` 仍兼容。WebDAV 凭据只保存在服务端。
+- 网页添加的连接保存在服务端配置文件中；启用多用户时默认是 users DB 同目录的
+  `linksave-server-libraries.json`，无 users DB 时在管理员存储根父目录；
+- 也可以用 `LINKSAVE_SERVER_LIBRARIES` 预置 `libraries.json`，格式见
+  `server/configs/libraries.example.json`；
+- 网页新增密码保存在该配置文件（服务端本地，权限应限制为仅服务账号可读），
+  不会下发浏览器；
+- 删除连接只删除配置，不删除 WebDAV 上的存档；
+- 旧的 `LINKSAVE_SERVER_BACKENDS`/`-backends` 仍兼容。WebDAV 凭据只保存在服务端。
 
 ## 多用户模式
 

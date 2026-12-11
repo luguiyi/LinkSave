@@ -165,12 +165,22 @@ func main() {
 
 	var webBackends []httpapi.WebBackendConfig
 	var webIndexes []*indexdb.Index
-	configPath := strings.TrimSpace(librariesPath)
-	if configPath == "" {
-		configPath = strings.TrimSpace(backendsPath)
+	explicitConfigPath := strings.TrimSpace(librariesPath)
+	if explicitConfigPath == "" {
+		explicitConfigPath = strings.TrimSpace(backendsPath)
 	}
-	if configPath != "" {
-		opened, indexes, openErr := loadWebBackends(configPath, indexPath, maxBody, logger)
+	librariesConfigPath := explicitConfigPath
+	if librariesConfigPath == "" {
+		librariesConfigPath = defaultLibrariesPath(root, usersDB)
+	}
+	loadConfig := explicitConfigPath != ""
+	if !loadConfig {
+		if _, statErr := os.Stat(librariesConfigPath); statErr == nil {
+			loadConfig = true
+		}
+	}
+	if loadConfig {
+		opened, indexes, openErr := loadWebBackends(librariesConfigPath, indexPath, maxBody, logger)
 		if openErr != nil {
 			logger.Fatalf("load webdav libraries: %v", openErr)
 		}
@@ -186,16 +196,22 @@ func main() {
 		logger.Printf("web console WebDAV libraries: %d", len(webBackends))
 	}
 
+	webDAVIndexDir := ""
+	if indexPath != "" {
+		webDAVIndexDir = filepath.Dir(indexPath)
+	}
 	handler := httpapi.New(httpapi.Config{
-		Store:        store,
-		Index:        index,
-		Username:     strings.TrimSpace(username),
-		Password:     password,
-		Logger:       logger,
-		WebBackends:  webBackends,
-		Users:        userStore,
-		UsersRoot:    usersRoot,
-		UserIndexDir: userIndexDir,
+		Store:          store,
+		Index:          index,
+		Username:       strings.TrimSpace(username),
+		Password:       password,
+		Logger:         logger,
+		WebBackends:    webBackends,
+		Users:          userStore,
+		UsersRoot:      usersRoot,
+		UserIndexDir:   userIndexDir,
+		LibrariesPath:  librariesConfigPath,
+		WebDAVIndexDir: webDAVIndexDir,
 	})
 	server := &http.Server{
 		Addr:              listen,
@@ -275,7 +291,7 @@ func loadWebBackends(path, indexPath string, maxBody int64, logger *log.Logger) 
 		entries = doc.Backends
 	}
 	if len(entries) == 0 {
-		return nil, nil, errors.New("libraries config has no WebDAV libraries")
+		return []httpapi.WebBackendConfig{}, []*indexdb.Index{}, nil
 	}
 	seen := map[string]bool{}
 	out := make([]httpapi.WebBackendConfig, 0, len(entries))
@@ -350,12 +366,19 @@ func loadWebBackends(path, indexPath string, maxBody int64, logger *log.Logger) 
 			}
 		}
 		out = append(out, httpapi.WebBackendConfig{
-			ID:       id,
-			Name:     name,
-			Kind:     kind,
-			Backend:  backend,
-			Index:    index,
-			ReadOnly: item.ReadOnly,
+			ID:             id,
+			Name:           name,
+			Kind:           kind,
+			Backend:        backend,
+			Index:          index,
+			ReadOnly:       item.ReadOnly,
+			URL:            item.URL,
+			Username:       item.Username,
+			Password:       item.Password,
+			PasswordEnv:    strings.TrimSpace(item.PasswordEnv),
+			TimeoutSeconds: item.TimeoutSeconds,
+			IndexConfig:    strings.TrimSpace(item.Index),
+			IndexPath:      backendIndex,
 		})
 		if logger != nil {
 			logger.Printf("webdav library %s: %s (read_only=%t)", id, backend.Root(), item.ReadOnly)
@@ -397,4 +420,16 @@ func pathsOverlap(left, right string) bool {
 	}
 	rel, err = filepath.Rel(rightAbs, leftAbs)
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func defaultLibrariesPath(root, usersDB string) string {
+	base := filepath.Dir(root)
+	if strings.TrimSpace(usersDB) != "" {
+		base = filepath.Dir(usersDB)
+	}
+	abs, err := filepath.Abs(base)
+	if err == nil {
+		base = abs
+	}
+	return filepath.Join(base, "linksave-server-libraries.json")
 }

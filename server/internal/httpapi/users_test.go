@@ -158,6 +158,11 @@ func TestWebUsersAndLibraryACL(t *testing.T) {
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("alice users status = %d", resp.StatusCode)
 	}
+	resp = sessionRequest(t, http.MethodGet, server.URL+"/v1/web/webdav", aliceCookie, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("alice webdav admin status = %d", resp.StatusCode)
+	}
 	createBody := []byte(`{"username":"bob","display_name":"Bob","password":"bob-password"}`)
 	req, _ := http.NewRequest(http.MethodPost, server.URL+"/v1/web/users", bytes.NewReader(createBody))
 	req.AddCookie(adminCookie)
