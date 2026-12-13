@@ -175,7 +175,7 @@
 
 ```json
 {"action":"version","ok":true,"result":"ok","error":"none",
- "version":"0.0.7",
+ "version":"0.0.8",
  "features":["sync","status","resolve","state","sav","conflict-resolve","remote-batch","custom-models","custom-layout","data-dir","log-control","user-agent","profile","storage-trait","config-owned","rom-sha256","hash-cache","http-backend","state-format"]}
 ```
 
@@ -319,6 +319,8 @@ HTTP backend 是可选存储适配器，不改变 CLI 的 `schema`/`protocol` �
 
 定位：`path` 是**存储内的相对 key**，不是"WebDAV 路径"。内置 WebDAV 与可选 HTTP 后端（`kind = "http"`，服务端 API v1 见 [server/README.md](../server/README.md)）；将来支持 S3 等后端时，本协议**不变**，只换 LinkSave 内部的适配器。不同后端能力可能不同，用 `{"op":"caps"}` 查询后端支持的操作，不支持的操作用 `error:"unsupported"` 表达（`move` 已如此）。
 
+`list` 的 `path: ""` 表示列出 `remote_root` 本身；其他操作仍要求非空相对路径。`/`、`.`、`..` 和绝对路径始终被拒绝。
+
 - **输入**：stdin，一行一个 JSON 操作；
 - **输出**：stdout，一行一个 JSON 结果，**顺序与输入严格一致**；
 - **退出码**：`0` = 批量已处理（单条可失败）；`3` = 输入非法或配置无法加载（遇到非法行会立即停止）。
@@ -330,6 +332,7 @@ HTTP backend 是可选存储适配器，不改变 CLI 的 `schema`/`protocol` �
 {"op":"put","path":"GBA/<sha>/achievements.json","body":"<base64>","storage":"default"}
 {"op":"mkdir","path":"GBA"}
 {"op":"list","path":"GBA/<sha>","storage":"default"}
+{"op":"list","path":"","storage":"default"}
 {"op":"stat","path":"GBA/<sha>/meta.json"}
 {"op":"move","from":"GBA/<sha>/achievements.json.tmp","to":"GBA/<sha>/achievements.json"}
 {"op":"delete","path":"GBA/<sha>/achievements.json.tmp"}
@@ -365,7 +368,7 @@ HTTP backend 是可选存储适配器，不改变 CLI 的 `schema`/`protocol` �
 | `get` | `path`（文件） | `storage`、`max_bytes` |
 | `put` | `path`（文件）、`body`（base64） | `storage` |
 | `mkdir` | `path`（目录） | `storage` |
-| `list` | `path`（目录） | `storage` |
+| `list` | `path`（目录；空字符串表示 `remote_root` 根目录） | `storage` |
 | `stat` | `path`（文件或目录） | `storage` |
 | `move` | `from`、`to` | `storage` |
 | `delete` | `path`（文件） | `storage` |

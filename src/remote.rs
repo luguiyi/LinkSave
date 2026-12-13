@@ -13,6 +13,7 @@
 //! {"op":"put","path":"GBA/<sha>/achievements.json","body":"<base64>","storage":"default"}
 //! {"op":"mkdir","path":"GBA"}
 //! {"op":"list","path":"GBA"}
+//! {"op":"list","path":""}
 //! {"op":"stat","path":"GBA/<sha>/playtime.json"}
 //! {"op":"move","from":"GBA/a.tmp","to":"GBA/a.json"}
 //! {"op":"delete","path":"GBA/a.tmp"}
@@ -38,7 +39,9 @@
 //!
 //! Paths are always **relative to the configured `remote_root`**; absolute
 //! paths, `..` segments, empty segments and control characters are refused so
-//! an extension cannot escape its cloud directory.
+//! an extension cannot escape its cloud directory.  `list` additionally accepts
+//! `path: ""` to list `remote_root` itself; all other operations require a
+//! non-empty path.
 
 use std::collections::HashMap;
 use std::io::BufRead;
@@ -202,7 +205,7 @@ fn op_list(
     clients: &mut HashMap<String, Box<dyn Storage>>,
     rep: &mut Reporter,
 ) -> Result<Value> {
-    let segments = request_path(request)?;
+    let segments = request_list_path(request)?;
     let storage = request_storage(request);
     let client = client_for(config, storage.as_deref(), clients, rep)?;
     Ok(match client.list(rep, &refs(&segments))? {
@@ -320,6 +323,22 @@ fn request_path(request: &Value) -> Result<Vec<String>> {
         .and_then(Value::as_str)
         .ok_or_else(|| LinkError::config("缺少 path"))?;
     parse_path(raw)
+}
+
+/// `list` is the one operation where an empty path names the remote root.
+/// The storage layer receives an empty segment list, which both the WebDAV and
+/// HTTP adapters interpret as `remote_root` itself. Absolute paths and `..`
+/// remain prohibited.
+fn request_list_path(request: &Value) -> Result<Vec<String>> {
+    let raw = request
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| LinkError::config("缺少 path"))?;
+    if raw.trim().is_empty() {
+        Ok(Vec::new())
+    } else {
+        parse_path(raw)
+    }
 }
 
 /// Validate a relative cloud path and split it into segments.
@@ -483,6 +502,28 @@ mod tests {
         assert_eq!(parse_path("GBA/a/b").unwrap(), ["GBA", "a", "b"]);
         for bad in ["", "/abs", "a//b", "a/../b", "a/./b", "a\\b"] {
             assert!(parse_path(bad).is_err(), "{bad:?} should be refused");
+        }
+    }
+
+    #[test]
+    fn list_accepts_an_empty_path_for_the_remote_root() {
+        assert!(request_list_path(&json!({"path": ""})).unwrap().is_empty());
+        assert!(request_list_path(&json!({"path": "   "}))
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            request_list_path(&json!({"path": "GBA/a"})).unwrap(),
+            vec!["GBA".to_string(), "a".to_string()]
+        );
+        for bad in [
+            json!({}),
+            json!({"path": "/"}),
+            json!({"path": "/abs"}),
+            json!({"path": "."}),
+            json!({"path": ".."}),
+            json!({"path": "a/../b"}),
+        ] {
+            assert!(request_list_path(&bad).is_err(), "{bad} should be refused");
         }
     }
 

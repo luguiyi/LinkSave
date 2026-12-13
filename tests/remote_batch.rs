@@ -262,6 +262,29 @@ fn list_missing_directory_is_not_an_error() {
 }
 
 #[test]
+fn list_root_with_empty_path() {
+    let harness = Harness::new("batch-list-root");
+    let (code, results, stderr) = run_ops(
+        &harness,
+        &[
+            json!({"op":"mkdir","path":"GBA/root-list"}),
+            json!({"op":"list","path":""}),
+        ],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(results.len(), 2, "{results:?}");
+    assert_eq!(results[1]["op"], "list");
+    assert_eq!(results[1]["ok"], true, "{results:?}");
+    let names: Vec<&str> = results[1]["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|entry| entry["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"GBA"), "{names:?}");
+}
+
+#[test]
 fn move_and_delete_round_trip() {
     let harness = Harness::new("batch-move-delete");
     let (code, results, stderr) = run_ops(
