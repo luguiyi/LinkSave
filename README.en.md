@@ -187,8 +187,9 @@ Select it with `linksave sync --storage http ...`; without `--storage`, the
 The server also ships a built-in web console: open `http://127.0.0.1:8788/` to
 inspect games/unit versions, preview thumbnails, download saves, upload/replace
 battery saves and save states, and delete to a trash that never syncs. With
-`-libraries libraries.json` it can manage multiple WebDAV libraries; the admin can
-also add/edit/delete WebDAV connections directly on the console's WebDAV page.
+multiple libraries, a library card can sync selected saves to another library,
+skipping saves already present in the target. The admin can also add/edit/delete
+WebDAV connections directly on the console's WebDAV page.
 The default is single-admin; set `-users-db` to enable multi-user web login and
 per-user local libraries. The page assets are embedded into the binary at build time and
 queries use a runtime-generated pure-Go SQLite index. For fnOS (Feiniu) NAS deployments,

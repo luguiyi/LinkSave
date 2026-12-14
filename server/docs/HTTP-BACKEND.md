@@ -103,6 +103,8 @@ LinkSave 用它作为 `probe()`。
 | POST | `/v1/web/logout` | 退出并销毁会话 |
 | GET | `/v1/web/libraries` | 列出当前用户可见的存储库、统计和状态 |
 | GET | `/v1/web/libraries/{id}/overview` | 指定库的计数、平台分布、最近更新、服务信息 |
+| GET | `/v1/web/libraries/{id}/sync` | 可同步目标库、源库存档和目标冲突标记 |
+| POST | `/v1/web/libraries/{id}/sync` | 把选中存档复制到目标库；已有项跳过 |
 | GET | `/v1/web/libraries/{id}/games` | 指定库的游戏/单元列表 |
 | GET | `/v1/web/libraries/{id}/game?platform=GBA&sha=...` | 指定库的单个游戏，含原始 `meta.json` |
 | GET | `/v1/web/libraries/{id}/download?path=...` | 下载指定库文件 |

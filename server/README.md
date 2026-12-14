@@ -35,6 +35,8 @@
 | GET | `/v1/web/libraries` | 列出当前用户可见的存储库及统计/状态 |
 | GET | `/v1/web/backends` | `/libraries` 的兼容别名 |
 | GET | `/v1/web/libraries/{id}/overview` | 指定库的统计、平台分布和最近更新 |
+| GET | `/v1/web/libraries/{id}/sync` | 可同步目标库、源库存档和目标已有项标记 |
+| POST | `/v1/web/libraries/{id}/sync` | 把选中存档复制到目标库；已有项跳过 |
 | GET | `/v1/web/libraries/{id}/games` | 指定库的游戏/单元列表 |
 | GET | `/v1/web/libraries/{id}/game?platform=&sha=` | 指定库的单个游戏详情（含 `meta.json`） |
 | GET | `/v1/web/libraries/{id}/download?path=...` | 以附件下载指定库文件 |
@@ -66,7 +68,7 @@
 
 浏览器打开 `http://127.0.0.1:8788/`（或实际 `-listen` 地址）即可：
 
-- **存储库**：存储库总览列出本地 HTTP 库和所有 WebDAV 库，显示在线状态、只读状态、游戏/单元/文件/容量；进入某个库后再浏览存档。
+- **存储库**：存储库总览列出本地 HTTP 库和所有 WebDAV 库，显示在线状态、只读状态、游戏/单元/文件/容量；进入某个库后再浏览存档。库卡片上的“同步存档”可以把选中的存档复制到另一个可访问的库，目标已有项默认跳过。
 - **存档库**：按平台筛选、按游戏名/SHA 搜索；查看每个游戏的 `state`/`sav`/附加单元版本、设备、更新时间与文件列表；有缩略图时直接预览；下载单个文件；上传/替换电池存档和即时存档；在已有游戏下补 `sav`，或从已有 state lane 模板补即时存档；删除指定存档单元或整游戏（需输入游戏名确认，删除会进入回收站）。
 - **回收站**：按库查看；网页删除的单元/整游戏先移到该库根目录的 `.linksave-trash/`，不参与 LinkSave 同步；可下载或永久删除。
 - **文件**：只读浏览本地 HTTP 库的目录树，逐层进入并下载文件。
@@ -139,6 +141,7 @@ linksave-server \
 - 密码优先从 `password_env` 指定的环境变量读取；网页表单新增的连接使用服务端配置文件中的 `password`，不会下发浏览器。配置文件中的密码应视为敏感数据。
 - 每个库有独立 SQLite 索引（默认 `linksave-server-<id>.sqlite`，与主索引同目录）和独立回收站；`read_only: true` 时页面隐藏写操作，服务端也会拒绝写请求。
 - Web 管理页是**存储库总览 + 分库页面**，没有全局“切换后端”下拉；本地库和所有 WebDAV 库同时显示。
+- 库卡片的“同步存档”弹窗选择目标库和具体单元后，把 `meta.json` 与载荷文件复制到目标；目标已有同单元时跳过，不覆盖。目标库必须已有 `layout.json` 且不能是只读库；源库可以是只读的。同步不会删除源文件。
 - HTTP API v1（`/v1/objects`）仍只操作本地 `-root`，与 WebDAV 管理互不影响。
 - 网页上传只接受 LinkSave 存档：电池存档为 `.sav`；即时存档为单文件 `.state` 或 linkSlot 环状 zip（`resume.state` + 时间戳 `.state`/`.png`）。服务端会校验路径/文件名/meta/schema，并重新生成 `meta.json`、递增 version、计算哈希；不会上传任意 WebDAV 文件。
 - 删除/替换会先移到隐藏回收站；LinkSave 客户端看不到回收站。但删除不是 tombstone：仍有本地存档的设备下次同步可能重新推送，页面会明确提示。

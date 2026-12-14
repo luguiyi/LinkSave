@@ -282,6 +282,8 @@ func (s *Server) handleWebLibraryScoped(w http.ResponseWriter, r *http.Request) 
 		s.handleWebTrash(w, scoped)
 	case "trash/download":
 		s.handleWebTrashDownload(w, scoped)
+	case "sync":
+		s.handleWebLibrarySync(w, scoped, id)
 	default:
 		writeError(w, http.StatusNotFound, "not_found", "unknown library endpoint")
 	}

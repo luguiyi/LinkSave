@@ -118,6 +118,8 @@ JSON. The indexes are derived and rebuild automatically.
 | POST | `/v1/web/logout` | destroy the browser session |
 | GET | `/v1/web/libraries` | libraries visible to the current user, with stats/status |
 | GET | `/v1/web/libraries/{id}/overview` | counters, platform breakdown, recent updates, server info |
+| GET | `/v1/web/libraries/{id}/sync` | sync targets, source saves and target-conflict flags |
+| POST | `/v1/web/libraries/{id}/sync` | copy selected saves to a target; existing target saves are skipped |
 | GET | `/v1/web/libraries/{id}/games` | games grouped by platform + ROM SHA-256 |
 | GET | `/v1/web/libraries/{id}/game?platform=GBA&sha=...` | one game; units include raw `meta.json` |
 | GET | `/v1/web/libraries/{id}/download?path=...` | download one file as an attachment |

@@ -192,6 +192,16 @@
     },
     {
       method: 'GET',
+      path: '/v1/web/libraries/{id}/sync',
+      desc: '列出可同步的目标库和源库存档；已有目标存档会标记为跳过。'
+    },
+    {
+      method: 'POST',
+      path: '/v1/web/libraries/{id}/sync',
+      desc: '把选中的存档复制到另一个库；目标已有项跳过。'
+    },
+    {
+      method: 'GET',
       path: '/v1/web/libraries/{id}/games',
       desc: '列出指定库的全部游戏、存档单元和文件摘要。'
     },
@@ -319,6 +329,26 @@
       overlay: null,
       refs: null,
       returnFocus: null
+    },
+    sync: {
+      open: false,
+      busy: false,
+      loading: false,
+      sourceId: '',
+      sourceName: '',
+      targetId: '',
+      targets: [],
+      games: [],
+      units: [],
+      selected: {},
+      targetReady: false,
+      warnings: [],
+      error: null,
+      lastResult: null,
+      overlay: null,
+      refs: null,
+      returnFocus: null,
+      token: 0
     },
     toastSeq: 0
   };
@@ -1011,6 +1041,17 @@
       }
       return payload;
     },
+    async getLibrarySync(sourceId, targetId) {
+      const query = targetId ? { target: targetId } : {};
+      return requestJSON(`/v1/web/libraries/${encodeURIComponent(sourceId)}/sync`, { query });
+    },
+    async syncLibrary(sourceId, payload) {
+      return requestJSON(`/v1/web/libraries/${encodeURIComponent(sourceId)}/sync`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+    },
     async getOverview() {
       return requestJSON(`${libraryBase()}/overview`);
     },
@@ -1561,6 +1602,15 @@
           : null,
         h('div', { class: 'library-actions' },
           h('a', { class: 'btn btn-primary', href: `${base}/saves`, text: '管理存档库' }),
+          libraries.length > 1
+            ? h('button', {
+              class: 'btn btn-ghost',
+              type: 'button',
+              'data-action': 'sync-library',
+              'data-id': id,
+              text: '同步存档'
+            })
+            : null,
           h('a', { class: 'btn btn-ghost', href: `${base}/trash`, text: '回收站' })
         )
       );
@@ -3834,10 +3884,13 @@
   function closeAllModals(options) {
     const settings = options || {};
     state.detail.token += 1;
+    state.sync.token += 1;
     removeOverlay(state.detail.overlay);
     removeOverlay(state.confirm.overlay);
+    removeOverlay(state.sync.overlay);
     resetDetailState();
     resetConfirmState();
+    resetSyncState();
     syncModalRoot();
     setDocumentTitle(routeTitle());
     if (settings.restoreFocus && settings.restoreFocus.isConnected) {
@@ -3968,6 +4021,466 @@
     syncModalRoot();
     setDocumentTitle('删除确认');
     built.refs.input.focus();
+  }
+
+  function resetSyncState() {
+    state.sync.open = false;
+    state.sync.busy = false;
+    state.sync.loading = false;
+    state.sync.sourceId = '';
+    state.sync.sourceName = '';
+    state.sync.targetId = '';
+    state.sync.targets = [];
+    state.sync.games = [];
+    state.sync.units = [];
+    state.sync.selected = {};
+    state.sync.targetReady = false;
+    state.sync.warnings = [];
+    state.sync.error = null;
+    state.sync.lastResult = null;
+    state.sync.overlay = null;
+    state.sync.refs = null;
+    state.sync.returnFocus = null;
+  }
+
+  function closeSync(options) {
+    const settings = options || {};
+    if (!state.sync.open || state.sync.busy) {
+      return;
+    }
+    const returnFocus = state.sync.returnFocus;
+    state.sync.token += 1;
+    removeOverlay(state.sync.overlay);
+    resetSyncState();
+    syncModalRoot();
+    setDocumentTitle(routeTitle());
+    if (settings.restoreFocus !== false && returnFocus && returnFocus.isConnected) {
+      returnFocus.focus();
+    }
+  }
+
+  function buildSyncShell() {
+    const closeButton = h('button', {
+      class: 'modal-close',
+      type: 'button',
+      'data-modal-action': 'close-sync',
+      'aria-label': '关闭同步存档',
+      text: '×'
+    });
+    const body = h('div', { class: 'modal-body sync-body' });
+    const footer = h('div', { class: 'modal-footer' });
+    const subtitle = h('p', { class: 'modal-subtitle', text: '从当前存储库复制到另一个存储库' });
+    const panel = h('div', {
+      class: 'modal-panel sync-panel',
+      role: 'dialog',
+      'aria-modal': 'true',
+      'aria-labelledby': 'sync-title',
+      tabindex: '-1'
+    },
+      h('div', { class: 'modal-header' },
+        h('div', { class: 'modal-heading' },
+          h('h2', { class: 'modal-title', id: 'sync-title', text: '同步存档' }),
+          subtitle
+        ),
+        closeButton
+      ),
+      body,
+      footer
+    );
+    const overlay = h('div', {
+      class: 'modal-backdrop sync-backdrop',
+      'data-modal-layer': 'sync'
+    }, panel);
+    return { overlay, panel, body, footer, closeButton, subtitle };
+  }
+
+  async function openSyncModal(trigger) {
+    const sourceId = trigger ? trigger.getAttribute('data-id') || '' : '';
+    const source = asArray(state.backends).find((library) => library.id === sourceId);
+    if (!sourceId || !source) {
+      return;
+    }
+    if (state.confirm.open) {
+      closeConfirm({ restoreFocus: false });
+    }
+    if (state.detail.open) {
+      closeDetail({ restoreFocus: false });
+    }
+    const shell = buildSyncShell();
+    const previousFocus = trigger || document.activeElement;
+    resetSyncState();
+    state.sync.open = true;
+    state.sync.sourceId = sourceId;
+    state.sync.sourceName = libraryDisplayName(source);
+    shell.subtitle.textContent = `从“${state.sync.sourceName}”复制到另一个存储库`;
+    state.sync.overlay = shell.overlay;
+    state.sync.refs = shell;
+    state.sync.returnFocus = previousFocus;
+    state.sync.token = 1;
+    dom.modalRoot.hidden = false;
+    dom.modalRoot.appendChild(shell.overlay);
+    syncModalRoot();
+    setDocumentTitle('同步存档');
+    shell.closeButton.focus();
+    await loadSyncOptions();
+  }
+
+  function syncUnitRows(games) {
+    const rows = [];
+    asArray(games).forEach((game) => {
+      asArray(game.units).forEach((unit) => {
+        rows.push({
+          platform: game.platform || '',
+          sha: game.sha || '',
+          game: game.game || '',
+          unit: unit.unit || '',
+          scope: unit.scope || '',
+          version: unit.version,
+          bytes: unit.bytes,
+          files: unit.files,
+          conflict: Boolean(unit.conflict),
+          selectable: Boolean(unit.selectable),
+          reason: unit.reason || '',
+          error: unit.error || ''
+        });
+      });
+    });
+    return rows;
+  }
+
+  function syncUnitTitle(unit) {
+    const scope = unit.scope ? `（${scopeText(unit.scope)}）` : '';
+    return `${unitLabel(unit.unit)}${scope}`;
+  }
+
+  function renderSyncLoading() {
+    const refs = state.sync.refs;
+    if (!refs) {
+      return;
+    }
+    refs.body.replaceChildren(loadingLabel('正在读取存档列表…'));
+    refs.footer.replaceChildren(h('div', { class: 'modal-actions' },
+      h('button', {
+        class: 'btn btn-ghost',
+        type: 'button',
+        'data-modal-action': 'close-sync',
+        text: '取消'
+      })
+    ));
+  }
+
+  function renderSyncError(error) {
+    const refs = state.sync.refs;
+    if (!refs) {
+      return;
+    }
+    const info = describeError(error);
+    refs.body.replaceChildren(h('div', { class: 'empty-state compact' },
+      h('p', { class: 'empty-title', text: '读取同步选项失败' }),
+      h('p', { class: 'empty-text', text: info.message }),
+      h('button', {
+        class: 'btn btn-primary',
+        type: 'button',
+        'data-modal-action': 'retry-sync',
+        text: '重试'
+      })
+    ));
+    refs.footer.replaceChildren(h('div', { class: 'modal-actions' },
+      h('button', {
+        class: 'btn btn-ghost',
+        type: 'button',
+        'data-modal-action': 'close-sync',
+        text: '关闭'
+      })
+    ));
+  }
+
+  function renderSyncTargetSelect() {
+    const targets = asArray(state.sync.targets);
+    const select = h('select', {
+      id: 'sync-target',
+      'data-role': 'sync-target',
+      disabled: state.sync.busy || state.sync.loading || targets.length === 0
+    }, targets.map((target) => h('option', {
+      value: target.id,
+      selected: target.id === state.sync.targetId
+    }, `${target.name || target.id}${target.read_only ? '（只读）' : ''}`)));
+    return h('label', { class: 'sync-target-field' },
+      h('span', { text: '目标存储库' }),
+      select
+    );
+  }
+
+  function renderSyncBody() {
+    const refs = state.sync.refs;
+    if (!refs) {
+      return;
+    }
+    if (state.sync.error) {
+      renderSyncError(state.sync.error);
+      return;
+    }
+    const body = fragment();
+    const targets = asArray(state.sync.targets);
+    if (!targets.length) {
+      body.appendChild(h('div', { class: 'empty-state compact' },
+        h('p', { class: 'empty-title', text: '没有可同步的目标库' }),
+        h('p', { class: 'empty-text', text: '至少需要两个你当前可访问的存储库。' })
+      ));
+      refs.body.replaceChildren(body);
+      refs.footer.replaceChildren(h('div', { class: 'modal-actions' },
+        h('button', { class: 'btn btn-ghost', type: 'button', 'data-modal-action': 'close-sync', text: '关闭' })
+      ));
+      return;
+    }
+    body.appendChild(renderSyncTargetSelect());
+    if (!state.sync.targetReady) {
+      body.appendChild(h('p', { class: 'sync-warning', text: '目标库当前不可写或缺少 layout.json，暂时不能同步。' }));
+    }
+    if (state.sync.lastResult) {
+      const result = state.sync.lastResult;
+      body.appendChild(h('div', { class: 'sync-result' },
+        h('strong', { text: `上次同步：复制 ${result.copied || 0}，跳过 ${result.skipped || 0}，失败 ${result.failed || 0}` }),
+        result.warning ? h('p', { class: 'sync-warning', text: String(result.warning) }) : null,
+        asArray(result.items).filter((item) => item.status === 'failed').slice(0, 8).map((item) =>
+          h('p', { class: 'sync-failure', text: `${item.platform || ''}/${shortSha(item.sha || '', 8)} ${syncUnitTitle(item)}：${item.detail || '失败'}` })
+        )
+      ));
+    }
+    const games = asArray(state.sync.games);
+    if (!state.sync.units.length) {
+      body.appendChild(h('div', { class: 'empty-state compact' },
+        h('p', { class: 'empty-title', text: '源库没有可同步的存档' })
+      ));
+    } else {
+      const list = h('div', { class: 'sync-game-list' });
+      let unitIndex = 0;
+      games.forEach((game) => {
+        const units = asArray(game.units);
+        if (!units.length) {
+          return;
+        }
+        const gameBlock = h('section', { class: 'sync-game' },
+          h('div', { class: 'sync-game-head' },
+            h('h3', { class: 'sync-game-name', text: game.game || '未知游戏' }),
+            h('span', { class: 'sync-game-meta', text: `${displayPlatform(game.platform)} · ${shortSha(game.sha, 10)}` })
+          )
+        );
+        units.forEach((unit) => {
+          const index = unitIndex;
+          unitIndex += 1;
+          const selectable = Boolean(unit.selectable) && state.sync.targetReady && !state.sync.busy;
+          const checkbox = h('input', {
+            type: 'checkbox',
+            'data-role': 'sync-item',
+            'data-unit-index': String(index),
+            checked: Boolean(state.sync.selected[index]),
+            disabled: !selectable
+          });
+          gameBlock.appendChild(h('label', { class: `sync-unit ${selectable ? '' : 'is-disabled'}` },
+            checkbox,
+            h('span', { class: 'sync-unit-main' },
+              h('span', { class: 'sync-unit-title', text: syncUnitTitle(unit) }),
+              h('span', {
+                class: 'sync-unit-meta',
+                text: `v${unit.version || 0} · ${unit.files || 0} 个文件 · ${formatBytes(unit.bytes || 0)}`
+              }),
+              unit.conflict
+                ? h('span', { class: 'badge badge-warn', text: '目标已有' })
+                : null,
+              !selectable && unit.reason
+                ? h('span', { class: 'sync-unit-reason', text: unit.reason })
+                : null
+            )
+          ));
+        });
+        list.appendChild(gameBlock);
+      });
+      body.appendChild(list);
+    }
+    if (state.sync.warnings.length) {
+      body.appendChild(h('p', { class: 'sync-warning', text: state.sync.warnings[0] }));
+    }
+    refs.body.replaceChildren(body);
+    renderSyncFooter();
+  }
+
+  function selectedSyncUnits() {
+    return Object.keys(state.sync.selected)
+      .filter((key) => state.sync.selected[key])
+      .map((key) => state.sync.units[Number(key)])
+      .filter(Boolean);
+  }
+
+  function renderSyncFooter() {
+    const refs = state.sync.refs;
+    if (!refs) {
+      return;
+    }
+    const selected = selectedSyncUnits();
+    const selectable = state.sync.units.filter((unit) => unit.selectable);
+    const allSelected = selectable.length > 0 && selected.length === selectable.length;
+    const syncButton = h('button', {
+      class: 'btn btn-primary',
+      type: 'button',
+      'data-modal-action': 'sync-start',
+      disabled: state.sync.busy || state.sync.loading || !state.sync.targetReady || selected.length === 0,
+      text: state.sync.busy ? '正在同步…' : '开始同步'
+    });
+    const selectAllButton = h('button', {
+      class: 'btn btn-ghost btn-sm',
+      type: 'button',
+      'data-modal-action': 'sync-select-all',
+      disabled: state.sync.busy || state.sync.loading || selectable.length === 0,
+      text: allSelected ? '取消全选' : '全选可同步'
+    });
+    refs.footer.replaceChildren(
+      h('p', { class: 'modal-footer-note', text: `已选择 ${selected.length} 个存档；目标已有项默认跳过。` }),
+      h('div', { class: 'modal-actions' }, selectAllButton,
+        h('button', {
+          class: 'btn btn-ghost',
+          type: 'button',
+          'data-modal-action': 'close-sync',
+          disabled: state.sync.busy,
+          text: '取消'
+        }),
+        syncButton
+      )
+    );
+  }
+
+  async function loadSyncOptions() {
+    if (!state.sync.open) {
+      return;
+    }
+    const token = state.sync.token + 1;
+    state.sync.token = token;
+    state.sync.loading = true;
+    state.sync.error = null;
+    state.sync.lastResult = null;
+    renderSyncLoading();
+    try {
+      const payload = await api.getLibrarySync(state.sync.sourceId, state.sync.targetId);
+      if (!state.sync.open || state.sync.token !== token) {
+        return;
+      }
+      state.sync.targets = asArray(payload.targets);
+      state.sync.targetId = payload.selected_target && payload.selected_target.id
+        ? payload.selected_target.id
+        : '';
+      state.sync.targetReady = Boolean(payload.target_ready);
+      state.sync.games = asArray(payload.games);
+      state.sync.units = syncUnitRows(state.sync.games);
+      state.sync.warnings = asArray(payload.warnings);
+      state.sync.selected = {};
+      state.sync.loading = false;
+      renderSyncBody();
+    } catch (error) {
+      if (!state.sync.open || state.sync.token !== token) {
+        return;
+      }
+      state.sync.loading = false;
+      state.sync.error = error;
+      renderSyncError(error);
+    }
+  }
+
+  function handleSyncTargetChange(select) {
+    if (!state.sync.open || state.sync.busy || !select) {
+      return;
+    }
+    state.sync.targetId = select.value;
+    state.sync.selected = {};
+    loadSyncOptions();
+  }
+
+  function handleSyncSelectionChange(checkbox) {
+    if (!state.sync.open || state.sync.busy || !checkbox) {
+      return;
+    }
+    const index = Number(checkbox.getAttribute('data-unit-index'));
+    if (!Number.isInteger(index) || !state.sync.units[index]) {
+      return;
+    }
+    if (checkbox.checked) {
+      state.sync.selected[index] = true;
+    } else {
+      delete state.sync.selected[index];
+    }
+    renderSyncFooter();
+  }
+
+  function selectAllSync() {
+    if (!state.sync.open || state.sync.busy) {
+      return;
+    }
+    const selectable = state.sync.units
+      .map((unit, index) => ({ unit, index }))
+      .filter((entry) => entry.unit.selectable);
+    const selected = selectedSyncUnits();
+    const allSelected = selectable.length > 0 && selected.length === selectable.length;
+    state.sync.selected = {};
+    if (!allSelected) {
+      selectable.forEach((entry) => {
+        state.sync.selected[entry.index] = true;
+      });
+    }
+    const checkboxes = state.sync.refs && state.sync.refs.body
+      ? state.sync.refs.body.querySelectorAll('[data-role="sync-item"]')
+      : [];
+    checkboxes.forEach((checkbox) => {
+      const index = Number(checkbox.getAttribute('data-unit-index'));
+      checkbox.checked = Boolean(state.sync.selected[index]);
+    });
+    renderSyncFooter();
+  }
+
+  async function startSync() {
+    if (!state.sync.open || state.sync.busy || state.sync.loading || !state.sync.targetReady) {
+      return;
+    }
+    const units = selectedSyncUnits();
+    if (!units.length) {
+      showToast('请先选择要同步的存档。', 'info');
+      return;
+    }
+    state.sync.busy = true;
+    state.sync.lastResult = null;
+    const token = state.sync.token;
+    renderSyncBody();
+    try {
+      const payload = await api.syncLibrary(state.sync.sourceId, {
+        target: state.sync.targetId,
+        items: units.map((unit) => ({
+          platform: unit.platform,
+          sha: unit.sha,
+          unit: unit.unit,
+          scope: unit.scope
+        }))
+      });
+      if (!state.sync.open || state.sync.token !== token) {
+        return;
+      }
+      state.sync.busy = false;
+      const result = payload.result || { copied: 0, skipped: 0, failed: 0, items: [] };
+      if (Number(result.failed) > 0) {
+        state.sync.lastResult = result;
+        renderSyncBody();
+        showToast(`同步完成：复制 ${result.copied || 0}，跳过 ${result.skipped || 0}，失败 ${result.failed || 0}。`, 'error');
+        return;
+      }
+      closeSync({ restoreFocus: false });
+      showToast(`同步完成：复制 ${result.copied || 0} 个存档，跳过 ${result.skipped || 0} 个已有项。`, 'success');
+      await router.show({ scroll: false });
+    } catch (error) {
+      if (!state.sync.open || state.sync.token !== token) {
+        return;
+      }
+      state.sync.busy = false;
+      state.sync.lastResult = null;
+      renderSyncBody();
+      showToast(`同步失败：${describeError(error).message}`, 'error');
+    }
   }
 
   function setDeleteBusy(busy) {
@@ -4530,6 +5043,10 @@
         router.show({ scroll: false });
         return;
       }
+      if (action === 'sync-library') {
+        await openSyncModal(actionTarget);
+        return;
+      }
       if (action === 'retry-route') {
         router.show({ scroll: false });
         return;
@@ -4681,6 +5198,8 @@
         closeConfirm();
       } else if (state.detail.open && target === state.detail.overlay) {
         closeDetail();
+      } else if (state.sync.open && target === state.sync.overlay) {
+        closeSync();
       }
       return;
     }
@@ -4695,6 +5214,22 @@
     }
     if (action === 'close-confirm') {
       closeConfirm();
+      return;
+    }
+    if (action === 'close-sync') {
+      closeSync();
+      return;
+    }
+    if (action === 'retry-sync') {
+      loadSyncOptions();
+      return;
+    }
+    if (action === 'sync-start') {
+      startSync();
+      return;
+    }
+    if (action === 'sync-select-all') {
+      selectAllSync();
       return;
     }
     if (action === 'upload-sav' || action === 'create-sav') {
@@ -4760,6 +5295,18 @@
     }
   }
 
+  function handleModalChange(event) {
+    const target = event.target;
+    if (!(target instanceof Element) || !state.sync.open) {
+      return;
+    }
+    if (target.matches('[data-role="sync-target"]')) {
+      handleSyncTargetChange(target);
+    } else if (target.matches('[data-role="sync-item"]')) {
+      handleSyncSelectionChange(target);
+    }
+  }
+
   function handleModalKeydown(event) {
     const target = event.target;
     if (!(target instanceof Element)) {
@@ -4785,6 +5332,11 @@
       if (state.detail.open) {
         event.preventDefault();
         closeDetail();
+        return;
+      }
+      if (state.sync.open) {
+        event.preventDefault();
+        closeSync();
       }
       return;
     }
@@ -4803,6 +5355,10 @@
     }
     if (state.detail.open) {
       await refreshDetail();
+      return;
+    }
+    if (state.sync.open) {
+      showToast('请先完成或取消同步。', 'info');
       return;
     }
     await router.show({ manual: true, scroll: false });
@@ -4831,6 +5387,7 @@
     dom.view.addEventListener('keydown', handleViewKeydown);
     dom.modalRoot.addEventListener('click', handleModalClick);
     dom.modalRoot.addEventListener('input', handleModalInput);
+    dom.modalRoot.addEventListener('change', handleModalChange);
     dom.modalRoot.addEventListener('keydown', handleModalKeydown);
     document.addEventListener('keydown', handleGlobalKeydown);
     window.addEventListener('hashchange', handleHashChange);

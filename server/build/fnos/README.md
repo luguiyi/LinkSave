@@ -96,6 +96,8 @@ Web“WebDAV”页添加/编辑/删除连接：
   `linksave-server-libraries.json`，无 users DB 时在管理员存储根父目录；
 - 每张 WebDAV 连接卡片可以点击“测试连接”；服务端只对远端根目录做 PROPFIND，
   不扫描整库，也不修改配置；
+- 存储库卡片可以点击“同步存档”，选择另一个库和具体存档后复制；目标已有项
+  跳过，目标库必须是可写且已有 `layout.json`；
 - 也可以用 `LINKSAVE_SERVER_LIBRARIES` 预置 `libraries.json`，格式见
   `server/configs/libraries.example.json`；
 - 网页新增密码保存在该配置文件（服务端本地，权限应限制为仅服务账号可读），
