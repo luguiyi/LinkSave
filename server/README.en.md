@@ -286,6 +286,12 @@ The output is `dist/fnos/linksave.fpk`. It contains
 The first start generates an `admin` password and writes it to
 `credentials.txt`.
 
+Starting with 0.3.7, a **fresh installation** writes `users.sqlite` / `users/`
+and enables multi-user mode by default; the Users page is available, but only
+the admin is created initially. Upgrades that already have `server.env` are not
+migrated automatically and keep single-admin/HTTP Basic until the operator adds
+`LINKSAVE_SERVER_USERS_DB` / `LINKSAVE_SERVER_USERS_ROOT` and restarts.
+
 Packaging needs `fnpack` (a Windows build is vendored as
 `build/fnos/fnpack-*`). See [build/fnos/README.md](build/fnos/README.md) for
 details.
@@ -353,5 +359,5 @@ so existing configurations keep working.
 ## Versioning
 
 The server binary has its own `Version` (`internal/httpapi.Version`, currently
-`0.3.6`) and its own release cadence. It does **not** change LinkSave's CLI
+`0.3.7`) and its own release cadence. It does **not** change LinkSave's CLI
 `protocol` or the V2 cloud layout.

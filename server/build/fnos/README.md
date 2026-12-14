@@ -40,16 +40,25 @@ server/dist/fnos/VERSION.txt
 
 ## 安装与首次启动
 
+> 0.3.7 起，**全新安装**默认启用多用户模式：首次启动自动创建管理员、
+> `users.sqlite` 和 `users/`，管理员登录后可直接在“用户”页添加普通用户。
+> 默认**不创建任何普通用户**。已有安装升级后仍保持原来的单管理员模式，
+> 不会自动迁移；需要时按下面的“多用户模式”手动启用。
+
 1. 飞牛桌面 → 应用中心 → 手动安装 → 选择 `linksave.fpk`。
 2. 打开应用入口（HTTP，端口 `8788`）。
 3. 首次启动会在应用持久化目录生成：
-   - `server.env`：HTTP Basic 账号配置；
+   - `server.env`：登录账号与多用户配置；
    - `credentials.txt`：初始 `admin` 密码；
    - `data/`：LinkSave 云端对象存储（`-root`）；
+   - `users.sqlite` / `users/`：多用户账号与普通用户本地库（全新安装默认）；
    - `linksave-server.sqlite`：Web 查询索引；
    - `service.log`：服务日志。
-4. 浏览器会弹出 HTTP Basic 登录框，使用 `credentials.txt` 里的
-   `admin` / 密码登录。
+4. 浏览器打开后使用 `credentials.txt` 里的 `admin` / 密码登录 Web 管理页。
+   首次登录后“用户”页可用；默认没有普通用户。
+
+已有安装升级时不会改写 `server.env`，因此仍保持 HTTP Basic 单管理员模式，
+“用户”菜单也不会出现；如需启用，按“多用户模式”手动添加配置并重启。
 
 飞牛的应用数据目录通常是：
 
@@ -94,7 +103,12 @@ Web“WebDAV”页添加/编辑/删除连接：
 
 ## 多用户模式
 
-默认是单管理员模式。要启用多用户 Web 登录，在 `server.env` 增加：
+**全新安装的 0.3.7+ 默认已经启用多用户模式**，会自动创建管理员、users DB 和
+`users/`，不需要手工配置。默认只创建管理员，**不会自动创建普通用户**；管理员
+登录后在 Web“用户”页添加普通用户。
+
+**已有安装升级后不会自动迁移**，仍保持单管理员/HTTP Basic。要手动启用，在
+`server.env` 增加：
 
 ```sh
 LINKSAVE_SERVER_USERS_DB=/path/to/linksave-server/users.sqlite
@@ -102,16 +116,21 @@ LINKSAVE_SERVER_USERS_ROOT=/path/to/linksave-server/users
 ```
 
 首次启动且 users 数据库为空时，`LINKSAVE_SERVER_USERNAME` /
-`LINKSAVE_SERVER_PASSWORD` 只用于创建管理员；之后普通用户由管理员在
-Web“用户”页创建。`USERS_ROOT` 与管理员存储根（应用数据目录 `data/`）不能重叠。
+`LINKSAVE_SERVER_PASSWORD` 只用于创建管理员；数据库创建后，修改 `server.env`
+里的密码**不会**重置管理员密码。之后普通用户由管理员在 Web“用户”页创建。
+`USERS_ROOT` 与管理员存储根（应用数据目录 `data/`）不能重叠。
 LinkSave CLI 仍使用 HTTP Basic；普通用户只能访问自己的本地 HTTP 库。
 
 ## 认证与安全
 
-- 首次启动自动生成随机密码，默认**不是匿名服务**；
-- 修改账号/密码：编辑 `server.env`，重启应用；
-- 想关闭认证：清空 `LINKSAVE_SERVER_USERNAME`（不建议暴露到局域网）；
-- `.fpk` 默认用 HTTP（Basic 凭据明文传输）。公网/不可信网络请：
+- 首次启动自动生成随机管理员密码，默认**不是匿名服务**；
+- 全新安装默认多用户：Web 使用登录页 + 会话 cookie，CLI 使用 HTTP Basic；
+- 单管理员模式修改账号/密码：编辑 `server.env`，重启应用；
+- 多用户模式：`server.env` 的账号/密码只用于首次 bootstrap；之后修改它不会
+  重置数据库里的管理员密码，需通过 Web 用户管理或备份后重新初始化 users DB；
+- 想关闭认证：清空 `LINKSAVE_SERVER_USERNAME`（不建议暴露到局域网），且不要
+  配置 users DB；
+- `.fpk` 默认用 HTTP（Basic 凭据/登录密码明文传输）。公网/不可信网络请：
   - 在 `server.env` 加入 `LINKSAVE_SERVER_CERT` / `LINKSAVE_SERVER_KEY` 指向证书（服务端支持 HTTPS），或
   - 放在飞牛反向代理/TLS 终止之后；
 - 应用以 `package` 用户运行，数据目录由应用自己持有，不需要额外授权外部文件夹；

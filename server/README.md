@@ -235,6 +235,11 @@ SQLite 索引、日志和生成的 `server.env` 都在飞牛的持久化目录
 `TRIM_PKGVAR` 中，升级不会覆盖。首次启动会生成随机 `admin` 密码并写入
 `credentials.txt`。
 
+0.3.7 起，**全新安装**默认写入 `users.sqlite` / `users/` 并启用多用户模式；
+“用户”页出现，但默认只创建管理员，不创建普通用户。已有安装升级时若已有
+`server.env`，不会自动迁移，仍保持单管理员/HTTP Basic；需要时手动添加
+`LINKSAVE_SERVER_USERS_DB` / `LINKSAVE_SERVER_USERS_ROOT` 并重启。
+
 打包需要 `fnpack`（仓库在 `build/fnos/fnpack-*` 带了 Windows 版）；完整说明见
 [build/fnos/README.md](build/fnos/README.md)。
 
@@ -285,7 +290,7 @@ linksave sync --storage http ...
 
 ## 版本
 
-服务端二进制有独立的 `Version`（`internal/httpapi.Version`，当前 `0.3.6`）和发布节奏。它**不会**修改 LinkSave CLI 的 `schema` / `protocol`，也不会修改 V2 云端 `layout` 或 `meta.json` schema。
+服务端二进制有独立的 `Version`（`internal/httpapi.Version`，当前 `0.3.7`）和发布节奏。它**不会**修改 LinkSave CLI 的 `schema` / `protocol`，也不会修改 V2 云端 `layout` 或 `meta.json` schema。
 
 ## 文档
 

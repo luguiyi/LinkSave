@@ -22,7 +22,7 @@ import (
 // Version is the server's own version; it is independent of LinkSave's CLI
 // protocol and cloud layout versions. Release builds override it with
 // -ldflags "-X .../internal/httpapi.Version=<version>".
-var Version = "0.3.6"
+var Version = "0.3.7"
 
 // WebBackend is the read/write storage surface used by the web console. The
 // local filesystem store and the WebDAV client both implement it.

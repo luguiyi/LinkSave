@@ -49,7 +49,7 @@ logs credentials.
 Returns `200` and:
 
 ```json
-{"ok":true,"service":"linksave-server","api":1,"version":"0.3.6"}
+{"ok":true,"service":"linksave-server","api":1,"version":"0.3.7"}
 ```
 
 Used as the LinkSave `probe()`.

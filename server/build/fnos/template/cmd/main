@@ -36,8 +36,10 @@ fi
 mkdir -p "${VAR_DIR}/data" || fail "无法创建数据目录 ${VAR_DIR}/data"
 
 # First start: create an authenticated admin account. The generated password is
-# written to credentials.txt because fnOS opens the page directly on the port
-# and the browser will ask for HTTP Basic credentials.
+# written to credentials.txt because fnOS opens the page directly on the port.
+# Fresh installations also default to multi-user mode so the Users page is
+# available immediately. Existing installations keep their current server.env
+# and therefore stay in single-admin mode until the operator opts in.
 if [ ! -f "${ENV_FILE}" ]; then
     umask 077
     PASSWORD="$(head -c 48 /dev/urandom 2>/dev/null | base64 2>/dev/null | tr -dc 'A-Za-z0-9' | head -c 20)"
@@ -47,8 +49,13 @@ if [ ! -f "${ENV_FILE}" ]; then
     cat > "${ENV_FILE}" <<EOF
 # LinkSave HTTP backend environment. Restart the app after editing.
 # Leave LINKSAVE_SERVER_USERNAME empty to disable authentication (not recommended).
+# These credentials bootstrap the users DB on first start; after that, use the
+# Web Users page. Editing the password here does not reset the admin password.
 LINKSAVE_SERVER_USERNAME=admin
 LINKSAVE_SERVER_PASSWORD=${PASSWORD}
+# Fresh-install default: multi-user web login with per-user local libraries.
+LINKSAVE_SERVER_USERS_DB="${VAR_DIR}/users.sqlite"
+LINKSAVE_SERVER_USERS_ROOT="${VAR_DIR}/users"
 EOF
     cat > "${CRED_FILE}" <<EOF
 LinkSave 初始登录信息
@@ -56,8 +63,12 @@ LinkSave 初始登录信息
 用户名: admin
 密码: ${PASSWORD}
 
-修改账号或密码: ${ENV_FILE}
-修改后重启应用生效。
+Web 管理页使用此账号登录。
+首次登录后可在“用户”页创建普通用户；默认不会创建普通用户。
+
+启用多用户后，server.env 中的密码只在 users DB 首次创建时使用；
+之后修改它不会重置管理员密码。请通过 Web 管理账号，或备份后
+移走 users.sqlite 重新初始化管理员。
 EOF
 fi
 
