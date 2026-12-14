@@ -63,6 +63,7 @@ Endpoints:
 | GET | `/v1/web/webdav` | list WebDAV configs without passwords (admin only) |
 | POST | `/v1/web/webdav` | add a WebDAV connection (admin only) |
 | PATCH | `/v1/web/webdav/{id}` | edit a WebDAV connection (admin only) |
+| POST | `/v1/web/webdav/{id}/test` | test a connection by probing the remote root (admin only) |
 | DELETE | `/v1/web/webdav/{id}` | delete config only; remote data is untouched (admin only) |
 
 v0.0.7 endpoints such as `/v1/web/games` remain compatibility aliases and accept
@@ -110,11 +111,13 @@ administrator-owned:
 
 - The local HTTP library is automatic and always present; it uses `-root`.
 - The admin **WebDAV** page can add/edit/delete connections without editing JSON
-  or restarting. Changes are written back to the `-libraries` file; when omitted,
-  the default is `<users-db dir>/linksave-server-libraries.json` (without a users
-  DB, next to the `-root` parent). UI-entered passwords stay in that server-side
-  file, are never returned by the API, and the file should be restricted to the
-  service account (0600). Deleting a connection removes config only.
+  or restarting. Each connection card has a **Test** button that probes only the
+  remote root, not the whole library. Changes are written back to the `-libraries`
+  file; when omitted, the default is `<users-db dir>/linksave-server-libraries.json`
+  (without a users DB, next to the `-root` parent). UI-entered passwords stay in
+  that server-side file, are never returned by the API, and the file should be
+  restricted to the service account (0600). Deleting a connection removes config
+  only.
 - `-backends backends.json` remains a compatibility alias. New deployments
   should use `-libraries`; a `backends` array is also accepted.
 - `url` is the WebDAV collection containing `layout.json`; the server stays

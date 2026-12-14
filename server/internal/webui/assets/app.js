@@ -181,6 +181,11 @@
       desc: '管理员删除连接配置；远端数据不受影响。'
     },
     {
+      method: 'POST',
+      path: '/v1/web/webdav/{id}/test',
+      desc: '管理员测试现有 WebDAV 连接：只探测远端根目录，不扫描整库。'
+    },
+    {
       method: 'GET',
       path: '/v1/web/libraries/{id}/overview',
       desc: '读取指定库的统计、平台分布、最近更新和运行提示。'
@@ -994,6 +999,11 @@
         method: 'DELETE'
       });
     },
+    async testWebDAV(id) {
+      return requestJSON(`${API.webdav}/${encodeURIComponent(id)}/test`, {
+        method: 'POST'
+      });
+    },
     async getLibraries() {
       const payload = await requestJSON(API.libraries);
       if (!Array.isArray(payload.libraries)) {
@@ -1668,6 +1678,13 @@
           h('button', {
             class: 'btn btn-sm',
             type: 'button',
+            'data-action': 'test-webdav',
+            'data-id': item.id,
+            text: '测试连接'
+          }),
+          h('button', {
+            class: 'btn btn-sm',
+            type: 'button',
             'data-action': 'edit-webdav',
             'data-id': item.id,
             text: '编辑'
@@ -1755,6 +1772,31 @@
       if (button) {
         button.disabled = false;
       }
+    }
+  }
+
+  async function testWebDAVConnection(button) {
+    const id = button.getAttribute('data-id') || '';
+    if (!id) {
+      return;
+    }
+    const label = button.textContent;
+    button.disabled = true;
+    button.textContent = '测试中…';
+    try {
+      const result = await api.testWebDAV(id);
+      if (result && result.ok) {
+        const count = Number(result.entries) || 0;
+        showToast(`连接成功：远端根目录可访问（${count} 项）。`, 'success');
+      } else {
+        const detail = result && result.detail ? String(result.detail) : '无法访问 WebDAV 根目录';
+        showToast(`连接失败：${detail}`, 'error');
+      }
+    } catch (error) {
+      showToast(`连接测试失败：${describeError(error).message}`, 'error');
+    } finally {
+      button.disabled = false;
+      button.textContent = label;
     }
   }
 
@@ -4518,6 +4560,10 @@
       }
       if (action === 'edit-webdav') {
         await editWebDAV(actionTarget);
+        return;
+      }
+      if (action === 'test-webdav') {
+        await testWebDAVConnection(actionTarget);
         return;
       }
       if (action === 'cancel-webdav-edit') {

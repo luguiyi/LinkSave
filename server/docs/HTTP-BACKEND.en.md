@@ -135,6 +135,7 @@ JSON. The indexes are derived and rebuild automatically.
 | GET | `/v1/web/webdav` | list WebDAV configs without passwords (admin) |
 | POST | `/v1/web/webdav` | add a WebDAV connection (admin) |
 | PATCH | `/v1/web/webdav/{id}` | edit a WebDAV connection (admin) |
+| POST | `/v1/web/webdav/{id}/test` | test a connection: PROPFIND on the remote root only (admin) |
 | DELETE | `/v1/web/webdav/{id}` | delete config only; remote data is untouched (admin) |
 
 The v0.0.7 `/v1/web/overview`, `/v1/web/games`, etc. endpoints remain

@@ -80,6 +80,20 @@ func TestWebDAVAdminCRUDAndPersistence(t *testing.T) {
 		t.Fatalf("config does not contain saved username: %s", mustRead(t, configPath))
 	}
 
+	req, _ = http.NewRequest(http.MethodPost, server.URL+"/v1/web/webdav/"+id+"/test", nil)
+	req.Header.Set(webCSRFHeader, "1")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	value = decodeJSON(t, resp)
+	if resp.StatusCode != http.StatusOK || value["ok"] != true {
+		t.Fatalf("test connection status=%d value=%+v", resp.StatusCode, value)
+	}
+	if value["status"] != "online" {
+		t.Fatalf("test connection status field = %+v", value)
+	}
+
 	update := map[string]any{
 		"name":            "Renamed DAV",
 		"url":             davServer.URL + "/dav",
@@ -105,6 +119,21 @@ func TestWebDAVAdminCRUDAndPersistence(t *testing.T) {
 	}
 	if !strings.Contains(mustRead(t, configPath), "secret-pass") {
 		t.Fatal("empty edit password should preserve the stored password")
+	}
+
+	davServer.Close()
+	req, _ = http.NewRequest(http.MethodPost, server.URL+"/v1/web/webdav/"+id+"/test", nil)
+	req.Header.Set(webCSRFHeader, "1")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	value = decodeJSON(t, resp)
+	if resp.StatusCode != http.StatusOK || value["ok"] != false || value["status"] != "error" {
+		t.Fatalf("failed test status=%d value=%+v", resp.StatusCode, value)
+	}
+	if value["detail"] == "" {
+		t.Fatalf("failed test has no detail: %+v", value)
 	}
 
 	req, _ = http.NewRequest(http.MethodDelete, server.URL+"/v1/web/webdav/"+id, nil)

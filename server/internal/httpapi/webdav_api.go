@@ -236,11 +236,15 @@ func (s *Server) uniqueWebDAVID(requested, name, rawURL string) (string, error) 
 	}
 }
 
-func (s *Server) buildWebDAVState(cfg WebBackendConfig) (*webBackendState, error) {
-	resolvedPassword := cfg.Password
+func webDAVResolvedPassword(cfg WebBackendConfig) string {
 	if cfg.PasswordEnv != "" {
-		resolvedPassword = os.Getenv(cfg.PasswordEnv)
+		return os.Getenv(cfg.PasswordEnv)
 	}
+	return cfg.Password
+}
+
+func (s *Server) buildWebDAVState(cfg WebBackendConfig) (*webBackendState, error) {
+	resolvedPassword := webDAVResolvedPassword(cfg)
 	timeout := time.Duration(cfg.TimeoutSeconds) * time.Second
 	backend, err := linkswebdav.New(linkswebdav.Config{
 		URL:      cfg.URL,
@@ -327,9 +331,36 @@ func (s *Server) handleWebDAVConnection(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusInternalServerError, "libraries_not_configured", "managed WebDAV config is not configured")
 		return
 	}
-	id := strings.Trim(strings.TrimPrefix(r.URL.Path, "/v1/web/webdav/"), "/")
-	if id == "" || strings.Contains(id, "/") {
+	raw := strings.Trim(strings.TrimPrefix(r.URL.Path, "/v1/web/webdav/"), "/")
+	parts := strings.Split(raw, "/")
+	if len(parts) == 0 || parts[0] == "" || len(parts) > 2 {
 		writeError(w, http.StatusNotFound, "not_found", "WebDAV library not found")
+		return
+	}
+	id := parts[0]
+	action := ""
+	if len(parts) == 2 {
+		if parts[1] != "test" {
+			writeError(w, http.StatusNotFound, "not_found", "WebDAV library action not found")
+			return
+		}
+		action = parts[1]
+	}
+	if action == "test" {
+		if r.Method != http.MethodPost {
+			methodNotAllowed(w, "POST")
+			return
+		}
+		if r.Header.Get(webCSRFHeader) != "1" {
+			writeError(w, http.StatusForbidden, "forbidden", "missing "+webCSRFHeader+": 1 header")
+			return
+		}
+		state, ok := s.webDAVState(id)
+		if !ok {
+			writeError(w, http.StatusNotFound, "not_found", "WebDAV library not found")
+			return
+		}
+		s.testWebDAVConnection(w, state)
 		return
 	}
 	if r.Method != http.MethodPatch && r.Method != http.MethodDelete {
@@ -350,6 +381,43 @@ func (s *Server) handleWebDAVConnection(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.updateWebDAVConnection(w, r, state)
+}
+
+// testWebDAVConnection performs a lightweight PROPFIND on the configured
+// collection root. It verifies URL/TLS/auth without scanning the whole library
+// or touching the persisted configuration.
+func (s *Server) testWebDAVConnection(w http.ResponseWriter, state *webBackendState) {
+	cfg := state.cfg
+	backend, err := linkswebdav.New(linkswebdav.Config{
+		URL:      cfg.URL,
+		Username: cfg.Username,
+		Password: webDAVResolvedPassword(cfg),
+		Timeout:  time.Duration(cfg.TimeoutSeconds) * time.Second,
+		MaxBody:  s.store.MaxBody(),
+	})
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":     false,
+			"status": "error",
+			"detail": err.Error(),
+		})
+		return
+	}
+	entries, storageErr := backend.List("")
+	if storageErr != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":     false,
+			"status": "error",
+			"detail": storageErr.Error(),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"status":  "online",
+		"message": "连接成功",
+		"entries": len(entries),
+	})
 }
 
 func (s *Server) webDAVState(id string) (*webBackendState, bool) {

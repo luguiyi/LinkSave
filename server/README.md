@@ -53,6 +53,7 @@
 | GET | `/v1/web/webdav` | 管理员列出 WebDAV 连接配置（不含密码） |
 | POST | `/v1/web/webdav` | 管理员添加 WebDAV 连接 |
 | PATCH | `/v1/web/webdav/{id}` | 管理员编辑 WebDAV 连接 |
+| POST | `/v1/web/webdav/{id}/test` | 管理员测试连接（只探测远端根目录） |
 | DELETE | `/v1/web/webdav/{id}` | 管理员删除连接配置（不删除远端数据） |
 
 规范接口是 `/v1/web/libraries/{id}/...`；旧 `backend=<id>` 参数保留一个版本周期。写操作还需要 `X-LinkSave-Web: 1`。
@@ -131,7 +132,7 @@ linksave-server \
 }
 ```
 
-- Web“WebDAV”页仅管理员可见；添加/编辑/删除会立即生效并持久化到配置文件，网页新增的密码会写入该文件（权限尽量设为 0600）。删除连接只删配置，不删远端数据。
+- Web“WebDAV”页仅管理员可见；添加/编辑/删除会立即生效并持久化到配置文件，每张连接卡片可以直接“测试连接”（只探测远端根目录，不扫描整库）。网页新增的密码会写入该文件（权限尽量设为 0600）。删除连接只删配置，不删远端数据。
 - 未传 `-libraries` 时，默认管理文件是 `<users-db 目录>/linksave-server-libraries.json`（无 users DB 时为 `-root` 父目录下的同名文件）；第一次通过网页添加时会自动创建。
 - `-backends backends.json` 是旧格式兼容别名；新配置请用 `-libraries`，JSON 也可以用 `backends` 数组。
 - `url` 是包含 `layout.json` 的 WebDAV collection；服务端只访问该 collection 内部，拒绝 `..`、绝对路径和控制字符。

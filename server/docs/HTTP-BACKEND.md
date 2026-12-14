@@ -120,6 +120,7 @@ LinkSave 用它作为 `probe()`。
 | GET | `/v1/web/webdav` | 管理员列出 WebDAV 连接配置（不含密码） |
 | POST | `/v1/web/webdav` | 管理员添加 WebDAV 连接 |
 | PATCH | `/v1/web/webdav/{id}` | 管理员编辑 WebDAV 连接 |
+| POST | `/v1/web/webdav/{id}/test` | 管理员测试连接：只对远端根目录做 PROPFIND |
 | DELETE | `/v1/web/webdav/{id}` | 管理员删除连接配置，不删除远端数据 |
 
 v0.0.7 的 `/v1/web/overview`、`/v1/web/games` 等旧接口保留为兼容别名，支持
