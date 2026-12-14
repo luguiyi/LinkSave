@@ -4158,7 +4158,16 @@
     if (!refs) {
       return;
     }
-    refs.body.replaceChildren(loadingLabel('正在读取存档列表…'));
+    const target = asArray(state.sync.targets).find((entry) => entry.id === state.sync.targetId);
+    const targetName = target ? (target.name || target.id) : '目标库';
+    refs.body.replaceChildren(h('div', { class: 'sync-loading', role: 'status', 'aria-live': 'polite' },
+      h('div', { class: 'sync-progress', 'aria-hidden': 'true' }, h('span', { class: 'sync-progress-bar' })),
+      h('p', { class: 'sync-loading-title', text: `正在读取“${targetName}”的存档索引…` }),
+      h('p', {
+        class: 'sync-loading-note',
+        text: '首次读取 WebDAV 目标可能需要一些时间；完成后会显示可勾选的存档。'
+      })
+    ));
     refs.footer.replaceChildren(h('div', { class: 'modal-actions' },
       h('button', {
         class: 'btn btn-ghost',

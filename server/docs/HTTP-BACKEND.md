@@ -42,7 +42,7 @@ HTTP Basic。`-username` 为空时服务端关闭认证；默认监听 `0.0.0.0:
 返回 `200`：
 
 ```json
-{"ok":true,"service":"linksave-server","api":1,"version":"0.3.7"}
+{"ok":true,"service":"linksave-server","api":1,"version":"0.3.8"}
 ```
 
 LinkSave 用它作为 `probe()`。

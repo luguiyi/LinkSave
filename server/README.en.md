@@ -368,5 +368,5 @@ so existing configurations keep working.
 ## Versioning
 
 The server binary has its own `Version` (`internal/httpapi.Version`, currently
-`0.3.7`) and its own release cadence. It does **not** change LinkSave's CLI
+`0.3.8`) and its own release cadence. It does **not** change LinkSave's CLI
 `protocol` or the V2 cloud layout.

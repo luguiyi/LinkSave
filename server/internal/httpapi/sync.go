@@ -134,7 +134,10 @@ func (s *Server) handleWebLibrarySync(w http.ResponseWriter, r *http.Request, so
 
 func (s *Server) syncOptions(w http.ResponseWriter, r *http.Request, source *webBackendState) {
 	user := userFromRequest(r)
-	sourceGames, _, sourceWarnings, err := s.freshGames(source)
+	// Use the normal index TTL here instead of forcing a full scan on every
+	// target switch. The sync POST rechecks the target and skips units that
+	// already appeared, so a briefly stale conflict marker is safe.
+	sourceGames, _, sourceWarnings, err := s.loadGames(source)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "io", err.Error())
 		return
@@ -157,7 +160,7 @@ func (s *Server) syncOptions(w http.ResponseWriter, r *http.Request, source *web
 	var targetLayout *catalog.LayoutInfo
 	var targetWarnings []string
 	if target != nil {
-		targetGames, targetLayout, targetWarnings, err = s.freshGames(target)
+		targetGames, targetLayout, targetWarnings, err = s.loadGames(target)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "io", err.Error())
 			return

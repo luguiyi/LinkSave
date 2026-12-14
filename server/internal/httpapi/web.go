@@ -73,7 +73,11 @@ func (s *Server) handleWebIndex(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
-		_, _ = w.Write(webui.Index())
+		html := string(webui.Index())
+		assetVersion := Version
+		html = strings.ReplaceAll(html, "/assets/app.css", "/assets/app.css?v="+assetVersion)
+		html = strings.ReplaceAll(html, "/assets/app.js", "/assets/app.js?v="+assetVersion)
+		_, _ = w.Write([]byte(html))
 	}
 }
 
@@ -90,7 +94,14 @@ func (s *Server) handleWebAsset(w http.ResponseWriter, r *http.Request) {
 	}
 	setWebHeaders(w)
 	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Cache-Control", "private, max-age=600")
+	if r.URL.Query().Get("v") != "" {
+		// The index embeds the server version in this query, so a versioned
+		// asset URL can be cached forever and changes on every release.
+		w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	} else {
+		// Direct visits without a version must not keep a stale UI.
+		w.Header().Set("Cache-Control", "no-cache")
+	}
 	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {

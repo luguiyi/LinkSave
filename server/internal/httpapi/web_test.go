@@ -119,6 +119,10 @@ func TestWebIndexAndAssets(t *testing.T) {
 	if !strings.Contains(string(body), "LinkSave") {
 		t.Fatalf("index does not look like the UI: %q", body[:min(len(body), 200)])
 	}
+	if !strings.Contains(string(body), "/assets/app.js?v="+Version) ||
+		!strings.Contains(string(body), "/assets/app.css?v="+Version) {
+		t.Fatalf("index does not version embedded assets: %q", body[:min(len(body), 500)])
+	}
 	if csp := resp.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "default-src 'self'") {
 		t.Fatalf("missing CSP: %q", csp)
 	}
@@ -131,6 +135,19 @@ func TestWebIndexAndAssets(t *testing.T) {
 	}
 	if contentType := resp.Header.Get("Content-Type"); !strings.Contains(contentType, "text/css") {
 		t.Fatalf("css content type = %q", contentType)
+	}
+	if cache := resp.Header.Get("Cache-Control"); !strings.Contains(cache, "no-cache") {
+		t.Fatalf("unversioned css cache = %q", cache)
+	}
+
+	resp = request(t, http.MethodGet, server.URL+"/assets/app.js?v="+Version, nil, "", "")
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(body) == 0 {
+		t.Fatalf("versioned js status=%d len=%d", resp.StatusCode, len(body))
+	}
+	if cache := resp.Header.Get("Cache-Control"); !strings.Contains(cache, "immutable") {
+		t.Fatalf("versioned js cache = %q", cache)
 	}
 
 	resp = request(t, http.MethodGet, server.URL+"/v1/unknown", nil, "", "")
