@@ -4139,9 +4139,18 @@
           bytes: unit.bytes,
           files: unit.files,
           conflict: Boolean(unit.conflict),
+          targetExists: Boolean(unit.target_exists),
+          targetVersion: unit.target_version,
+          targetUpdatedAt: unit.target_updated_at || '',
+          targetBytes: unit.target_bytes,
+          targetFiles: unit.target_files,
+          identical: Boolean(unit.identical),
+          different: Boolean(unit.different),
+          overwrite: Boolean(unit.overwrite),
           selectable: Boolean(unit.selectable),
           reason: unit.reason || '',
-          error: unit.error || ''
+          error: unit.error || '',
+          diffs: asArray(unit.diffs)
         });
       });
     });
@@ -4151,6 +4160,22 @@
   function syncUnitTitle(unit) {
     const scope = unit.scope ? `（${scopeText(unit.scope)}）` : '';
     return `${unitLabel(unit.unit)}${scope}`;
+  }
+
+  function syncDiffText(diff) {
+    const name = diff.name || '文件';
+    switch (diff.status) {
+      case 'source_only':
+        return `目标缺少 ${name}`;
+      case 'target_only':
+        return `目标多出 ${name}`;
+      case 'size':
+        return `大小不同 ${name}（源 ${formatBytes(diff.source_size || 0)} / 目标 ${formatBytes(diff.target_size || 0)}）`;
+      case 'sha256':
+        return `SHA 不同 ${name}`;
+      default:
+        return `${name} 内容不同`;
+    }
   }
 
   function renderSyncLoading() {
@@ -4249,7 +4274,9 @@
     if (state.sync.lastResult) {
       const result = state.sync.lastResult;
       body.appendChild(h('div', { class: 'sync-result' },
-        h('strong', { text: `上次同步：复制 ${result.copied || 0}，跳过 ${result.skipped || 0}，失败 ${result.failed || 0}` }),
+        h('strong', {
+          text: `上次同步：新增 ${result.copied || 0}，覆盖 ${result.overwritten || 0}，跳过 ${result.skipped || 0}，失败 ${result.failed || 0}`
+        }),
         result.warning ? h('p', { class: 'sync-warning', text: String(result.warning) }) : null,
         asArray(result.items).filter((item) => item.status === 'failed').slice(0, 8).map((item) =>
           h('p', { class: 'sync-failure', text: `${item.platform || ''}/${shortSha(item.sha || '', 8)} ${syncUnitTitle(item)}：${item.detail || '失败'}` })
@@ -4279,6 +4306,11 @@
           const index = unitIndex;
           unitIndex += 1;
           const selectable = Boolean(unit.selectable) && state.sync.targetReady && !state.sync.busy;
+          const targetMeta = unit.targetExists
+            ? `目标 v${unit.targetVersion || 0} · ${formatDateTime(unit.targetUpdatedAt)} · ${formatNumber(unit.targetFiles)} 个文件 · ${formatBytes(unit.targetBytes || 0)}`
+            : '';
+          const diffs = unit.different ? asArray(unit.diffs) : [];
+          const shownDiffs = diffs.slice(0, 6);
           const checkbox = h('input', {
             type: 'checkbox',
             'data-role': 'sync-item',
@@ -4294,8 +4326,22 @@
                 class: 'sync-unit-meta',
                 text: `v${unit.version || 0} · ${unit.files || 0} 个文件 · ${formatBytes(unit.bytes || 0)}`
               }),
-              unit.conflict
-                ? h('span', { class: 'badge badge-warn', text: '目标已有' })
+              unit.different
+                ? h('span', { class: 'badge badge-warn', text: '可覆盖旧版本' })
+                : (unit.identical ? h('span', { class: 'badge badge-neutral', text: '内容相同' }) : null),
+              unit.different
+                ? h('span', { class: 'sync-target-meta', text: targetMeta })
+                : null,
+              unit.different && shownDiffs.length
+                ? h('span', { class: 'sync-diffs' },
+                  shownDiffs.map((diff) => h('span', { class: 'sync-diff-item', text: syncDiffText(diff) })),
+                  diffs.length > shownDiffs.length
+                    ? h('span', { class: 'sync-diff-item', text: `还有 ${diffs.length - shownDiffs.length} 处差异` })
+                    : null
+                )
+                : null,
+              unit.identical
+                ? h('span', { class: 'sync-target-meta', text: targetMeta })
                 : null,
               !selectable && unit.reason
                 ? h('span', { class: 'sync-unit-reason', text: unit.reason })
@@ -4344,7 +4390,10 @@
       text: allSelected ? '取消全选' : '全选可同步'
     });
     refs.footer.replaceChildren(
-      h('p', { class: 'modal-footer-note', text: `已选择 ${selected.length} 个存档；目标已有项默认跳过。` }),
+      h('p', {
+        class: 'modal-footer-note',
+        text: `已选择 ${selected.length} 个存档；内容相同自动跳过，内容不同会覆盖并先进入目标库回收站。`
+      }),
       h('div', { class: 'modal-actions' }, selectAllButton,
         h('button', {
           class: 'btn btn-ghost',
@@ -4464,7 +4513,8 @@
           platform: unit.platform,
           sha: unit.sha,
           unit: unit.unit,
-          scope: unit.scope
+          scope: unit.scope,
+          overwrite: Boolean(unit.overwrite)
         }))
       });
       if (!state.sync.open || state.sync.token !== token) {
@@ -4479,7 +4529,10 @@
         return;
       }
       closeSync({ restoreFocus: false });
-      showToast(`同步完成：复制 ${result.copied || 0} 个存档，跳过 ${result.skipped || 0} 个已有项。`, 'success');
+      showToast(
+        `同步完成：新增 ${result.copied || 0}，覆盖 ${result.overwritten || 0}，跳过 ${result.skipped || 0}。`,
+        'success'
+      );
       await router.show({ scroll: false });
     } catch (error) {
       if (!state.sync.open || state.sync.token !== token) {

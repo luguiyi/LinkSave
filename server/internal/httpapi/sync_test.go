@@ -3,8 +3,10 @@ package httpapi
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -36,6 +38,39 @@ func seedSyncTargetLayout(t *testing.T, store *storage.Store) {
 	if _, err := store.Put("layout.json", []byte(`{"layout":2,"app":"linksave","units":["state","sav"]}`)); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func seedSyncTargetUnit(t *testing.T, store *storage.Store, sha, version, fileSHA, payload, updatedAt string) {
+	t.Helper()
+	seedSyncTargetLayout(t, store)
+	if _, err := store.Mkdir("GBA/" + sha + "/sav"); err != nil {
+		t.Fatal(err)
+	}
+	meta := []byte(`{"schema":2,"kind":"sav","unit":{"platform":"GBA","rom_sha256":"` + sha + `","game":"同步游戏"},"version":` + version + `,"device_id":"old-device","updated_at":"` + updatedAt + `","files":{"同步游戏.sav":{"sha256":"` + fileSHA + `","size":` + fmt.Sprintf("%d", len(payload)) + `}}}`)
+	if _, err := store.Put("GBA/"+sha+"/sav/meta.json", meta); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Put("GBA/"+sha+"/sav/同步游戏.sav", []byte(payload)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func findTrashPayload(t *testing.T, store *storage.Store, rel string) ([]byte, bool) {
+	t.Helper()
+	entries, err := store.List(".linksave-trash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if !entry.IsDir {
+			continue
+		}
+		data, getErr := store.Get(path.Join(".linksave-trash", entry.Name, rel))
+		if getErr == nil {
+			return data, true
+		}
+	}
+	return nil, false
 }
 
 func TestWebLibrarySyncCopiesAndSkipsExisting(t *testing.T) {
@@ -249,5 +284,141 @@ func TestWebLibrarySyncCopiesToWebDAV(t *testing.T) {
 	}
 	if _, getErr := target.Get("GBA/" + testSHA + "/sav/同步游戏.sav"); getErr != nil {
 		t.Fatalf("webdav target payload missing: %v", getErr)
+	}
+}
+
+func TestWebLibrarySyncComparesContentAndOverwritesWithTrash(t *testing.T) {
+	sourceStore, err := storage.New(t.TempDir(), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetStore, err := storage.New(t.TempDir(), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedSyncSource(t, sourceStore, testSHA)
+	seedSyncTargetUnit(t, targetStore, testSHA, "1", strings.Repeat("b", 64), "old0", "2026-12-13T10:00:00Z")
+	handler := New(Config{
+		Store: sourceStore,
+		WebBackends: []WebBackendConfig{
+			{ID: "a", Name: "源库", Kind: "local", Backend: sourceStore},
+			{ID: "b", Name: "目标库", Kind: "local", Backend: targetStore},
+		},
+	})
+	server := httptest.NewServer(handler)
+	defer server.Close()
+
+	r := request(t, http.MethodGet, server.URL+"/v1/web/libraries/a/sync?target=b", nil, "", "")
+	value := decodeJSON(t, r)
+	units := value["games"].([]any)[0].(map[string]any)["units"].([]any)
+	unit := units[0].(map[string]any)
+	if unit["target_exists"] != true || unit["target_version"] != float64(1) {
+		t.Fatalf("target metadata = %+v", unit)
+	}
+	if unit["identical"] != false || unit["different"] != true || unit["overwrite"] != true || unit["selectable"] != true {
+		t.Fatalf("content comparison = %+v", unit)
+	}
+	diffs := unit["diffs"].([]any)
+	if len(diffs) == 0 || diffs[0].(map[string]any)["status"] != "sha256" {
+		t.Fatalf("diffs = %+v", diffs)
+	}
+
+	body, _ := json.Marshal(map[string]any{
+		"target": "b",
+		"items": []map[string]any{{
+			"platform": "GBA", "sha": testSHA, "unit": "sav",
+		}},
+	})
+	req, _ := http.NewRequest(http.MethodPost, server.URL+"/v1/web/libraries/a/sync", bytes.NewReader(body))
+	req.Header.Set(webCSRFHeader, "1")
+	r, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	value = decodeJSON(t, r)
+	result := value["result"].(map[string]any)
+	if result["skipped"] != float64(1) || result["overwritten"] != float64(0) {
+		t.Fatalf("no-overwrite result = %+v", result)
+	}
+	oldPayload, getErr := targetStore.Get("GBA/" + testSHA + "/sav/同步游戏.sav")
+	if getErr != nil || string(oldPayload) != "old0" {
+		t.Fatalf("target must remain unchanged without overwrite: %q %v", oldPayload, getErr)
+	}
+
+	body, _ = json.Marshal(map[string]any{
+		"target": "b",
+		"items": []map[string]any{{
+			"platform": "GBA", "sha": testSHA, "unit": "sav", "overwrite": true,
+		}},
+	})
+	req, _ = http.NewRequest(http.MethodPost, server.URL+"/v1/web/libraries/a/sync", bytes.NewReader(body))
+	req.Header.Set(webCSRFHeader, "1")
+	r, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	value = decodeJSON(t, r)
+	result = value["result"].(map[string]any)
+	if result["overwritten"] != float64(1) || result["failed"] != float64(0) {
+		t.Fatalf("overwrite result = %+v", result)
+	}
+	newPayload, getErr := targetStore.Get("GBA/" + testSHA + "/sav/同步游戏.sav")
+	if getErr != nil || string(newPayload) != "sram" {
+		t.Fatalf("target payload after overwrite = %q %v", newPayload, getErr)
+	}
+	trashPayload, found := findTrashPayload(t, targetStore, path.Join("GBA", testSHA, "sav", "同步游戏.sav"))
+	if !found || string(trashPayload) != "old0" {
+		t.Fatalf("old target payload was not moved to trash: %q found=%v", trashPayload, found)
+	}
+}
+
+func TestWebLibrarySyncSkipsIdenticalFilesDespiteMetaVersion(t *testing.T) {
+	sourceStore, err := storage.New(t.TempDir(), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetStore, err := storage.New(t.TempDir(), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedSyncSource(t, sourceStore, testSHA)
+	seedSyncTargetUnit(t, targetStore, testSHA, "1", strings.Repeat("a", 64), "sram", "2026-12-13T10:00:00Z")
+	handler := New(Config{
+		Store: sourceStore,
+		WebBackends: []WebBackendConfig{
+			{ID: "a", Name: "源库", Kind: "local", Backend: sourceStore},
+			{ID: "b", Name: "目标库", Kind: "local", Backend: targetStore},
+		},
+	})
+	server := httptest.NewServer(handler)
+	defer server.Close()
+
+	r := request(t, http.MethodGet, server.URL+"/v1/web/libraries/a/sync?target=b", nil, "", "")
+	value := decodeJSON(t, r)
+	unit := value["games"].([]any)[0].(map[string]any)["units"].([]any)[0].(map[string]any)
+	if unit["identical"] != true || unit["different"] != false || unit["selectable"] != false {
+		t.Fatalf("identical comparison = %+v", unit)
+	}
+
+	body, _ := json.Marshal(map[string]any{
+		"target": "b",
+		"items": []map[string]any{{
+			"platform": "GBA", "sha": testSHA, "unit": "sav", "overwrite": true,
+		}},
+	})
+	req, _ := http.NewRequest(http.MethodPost, server.URL+"/v1/web/libraries/a/sync", bytes.NewReader(body))
+	req.Header.Set(webCSRFHeader, "1")
+	r, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	value = decodeJSON(t, r)
+	result := value["result"].(map[string]any)
+	if result["skipped"] != float64(1) || result["overwritten"] != float64(0) {
+		t.Fatalf("identical sync result = %+v", result)
+	}
+	meta, getErr := targetStore.Get("GBA/" + testSHA + "/sav/meta.json")
+	if getErr != nil || !strings.Contains(string(meta), `"version":1`) {
+		t.Fatalf("identical target meta should not be replaced: %s %v", meta, getErr)
 	}
 }

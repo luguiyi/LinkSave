@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"path"
+	"sort"
 	"strings"
 
 	"github.com/luguiyi/linksave-server/internal/auth"
@@ -14,10 +15,11 @@ import (
 const maxSyncItems = 500
 
 type syncSelection struct {
-	Platform string `json:"platform"`
-	SHA      string `json:"sha"`
-	Unit     string `json:"unit"`
-	Scope    string `json:"scope,omitempty"`
+	Platform  string `json:"platform"`
+	SHA       string `json:"sha"`
+	Unit      string `json:"unit"`
+	Scope     string `json:"scope,omitempty"`
+	Overwrite bool   `json:"overwrite,omitempty"`
 }
 
 type syncRequest struct {
@@ -25,16 +27,36 @@ type syncRequest struct {
 	Items  []syncSelection `json:"items"`
 }
 
+type syncFileDiff struct {
+	Name       string `json:"name"`
+	Status     string `json:"status"` // source_only, target_only, size, sha256
+	SourceSize int64  `json:"source_size,omitempty"`
+	TargetSize int64  `json:"target_size,omitempty"`
+	SourceSHA  string `json:"source_sha,omitempty"`
+	TargetSHA  string `json:"target_sha,omitempty"`
+	Detail     string `json:"detail,omitempty"`
+}
+
 type syncUnitOption struct {
-	Unit       string `json:"unit"`
-	Scope      string `json:"scope,omitempty"`
-	Version    uint64 `json:"version"`
-	Bytes      int64  `json:"bytes"`
-	Files      int    `json:"files"`
-	Conflict   bool   `json:"conflict"`
-	Selectable bool   `json:"selectable"`
-	Reason     string `json:"reason,omitempty"`
-	Error      string `json:"error,omitempty"`
+	Unit            string         `json:"unit"`
+	Scope           string         `json:"scope,omitempty"`
+	Version         uint64         `json:"version"`
+	UpdatedAt       string         `json:"updated_at,omitempty"`
+	Bytes           int64          `json:"bytes"`
+	Files           int            `json:"files"`
+	Conflict        bool           `json:"conflict"`
+	TargetExists    bool           `json:"target_exists"`
+	TargetVersion   uint64         `json:"target_version,omitempty"`
+	TargetUpdatedAt string         `json:"target_updated_at,omitempty"`
+	TargetBytes     int64          `json:"target_bytes,omitempty"`
+	TargetFiles     int            `json:"target_files,omitempty"`
+	Identical       bool           `json:"identical"`
+	Different       bool           `json:"different"`
+	Overwrite       bool           `json:"overwrite"`
+	Selectable      bool           `json:"selectable"`
+	Reason          string         `json:"reason,omitempty"`
+	Error           string         `json:"error,omitempty"`
+	Diffs           []syncFileDiff `json:"diffs,omitempty"`
 }
 
 type syncGameOption struct {
@@ -50,19 +72,21 @@ type syncUnitResult struct {
 	SHA      string `json:"sha"`
 	Unit     string `json:"unit"`
 	Scope    string `json:"scope,omitempty"`
-	Status   string `json:"status"` // copied, skipped, failed
+	Status   string `json:"status"` // copied, overwritten, skipped, failed
 	Bytes    int64  `json:"bytes,omitempty"`
 	Detail   string `json:"detail,omitempty"`
+	Trash    string `json:"trash,omitempty"`
 }
 
 type syncRunResult struct {
-	Target  string           `json:"target"`
-	Copied  int              `json:"copied"`
-	Skipped int              `json:"skipped"`
-	Failed  int              `json:"failed"`
-	Bytes   int64            `json:"bytes"`
-	Items   []syncUnitResult `json:"items"`
-	Warning string           `json:"warning,omitempty"`
+	Target      string           `json:"target"`
+	Copied      int              `json:"copied"`
+	Overwritten int              `json:"overwritten"`
+	Skipped     int              `json:"skipped"`
+	Failed      int              `json:"failed"`
+	Bytes       int64            `json:"bytes"`
+	Items       []syncUnitResult `json:"items"`
+	Warning     string           `json:"warning,omitempty"`
 }
 
 func syncGameKey(platform, sha string) string {
@@ -71,6 +95,70 @@ func syncGameKey(platform, sha string) string {
 
 func syncUnitKey(unit, scope string) string {
 	return unit + "\x00" + scope
+}
+
+func syncFileMap(unit catalog.Unit) map[string]catalog.File {
+	files := make(map[string]catalog.File, len(unit.Files))
+	for _, file := range unit.Files {
+		files[file.Name] = file
+	}
+	return files
+}
+
+// compareSyncUnit compares payload files only. meta.json is deliberately not
+// compared because version and updated_at differ even when save data is equal.
+func compareSyncUnit(source, target catalog.Unit) (bool, []syncFileDiff) {
+	sourceFiles := syncFileMap(source)
+	targetFiles := syncFileMap(target)
+	names := make(map[string]bool, len(sourceFiles)+len(targetFiles))
+	for name := range sourceFiles {
+		names[name] = true
+	}
+	for name := range targetFiles {
+		names[name] = true
+	}
+	sorted := make([]string, 0, len(names))
+	for name := range names {
+		sorted = append(sorted, name)
+	}
+	sort.Strings(sorted)
+	diffs := make([]syncFileDiff, 0)
+	for _, name := range sorted {
+		sourceFile, hasSource := sourceFiles[name]
+		targetFile, hasTarget := targetFiles[name]
+		switch {
+		case !hasTarget:
+			diffs = append(diffs, syncFileDiff{
+				Name: name, Status: "source_only",
+				SourceSize: sourceFile.Size, SourceSHA: sourceFile.SHA256,
+			})
+		case !hasSource:
+			diffs = append(diffs, syncFileDiff{
+				Name: name, Status: "target_only",
+				TargetSize: targetFile.Size, TargetSHA: targetFile.SHA256,
+			})
+		case sourceFile.Size != targetFile.Size:
+			diffs = append(diffs, syncFileDiff{
+				Name: name, Status: "size",
+				SourceSize: sourceFile.Size, TargetSize: targetFile.Size,
+				SourceSHA: sourceFile.SHA256, TargetSHA: targetFile.SHA256,
+			})
+		case sourceFile.SHA256 == "" || targetFile.SHA256 == "":
+			diffs = append(diffs, syncFileDiff{
+				Name: name, Status: "sha256",
+				SourceSize: sourceFile.Size, TargetSize: targetFile.Size,
+				SourceSHA: sourceFile.SHA256, TargetSHA: targetFile.SHA256,
+				Detail: "缺少 SHA-256，无法确认内容相同",
+			})
+		case sourceFile.SHA256 != targetFile.SHA256:
+			diffs = append(diffs, syncFileDiff{
+				Name: name, Status: "sha256",
+				SourceSize: sourceFile.Size, TargetSize: targetFile.Size,
+				SourceSHA: sourceFile.SHA256, TargetSHA: targetFile.SHA256,
+			})
+		}
+	}
+	return len(diffs) == 0, diffs
 }
 
 func (s *Server) freshGames(state *webBackendState) ([]catalog.Game, *catalog.LayoutInfo, []string, error) {
@@ -167,12 +255,13 @@ func (s *Server) syncOptions(w http.ResponseWriter, r *http.Request, source *web
 		}
 	}
 	targetReady := target != nil && targetLayout != nil && !target.cfg.ReadOnly
-	targetUnits := make(map[string]map[string]bool)
+	targetUnits := make(map[string]map[string]*catalog.Unit)
 	for _, game := range targetGames {
 		gameKey := syncGameKey(game.Platform, game.RomSHA256)
-		units := make(map[string]bool)
-		for _, unit := range game.Units {
-			units[syncUnitKey(unit.Kind, unit.Scope)] = true
+		units := make(map[string]*catalog.Unit)
+		for i := range game.Units {
+			unit := &game.Units[i]
+			units[syncUnitKey(unit.Kind, unit.Scope)] = unit
 		}
 		targetUnits[gameKey] = units
 	}
@@ -183,12 +272,24 @@ func (s *Server) syncOptions(w http.ResponseWriter, r *http.Request, source *web
 		units := make([]syncUnitOption, 0, len(game.Units))
 		for _, unit := range game.Units {
 			option := syncUnitOption{
-				Unit:    unit.Kind,
-				Scope:   unit.Scope,
-				Version: unit.Version,
-				Bytes:   unit.Bytes,
-				Files:   len(unit.Files),
-				Error:   unit.Error,
+				Unit:      unit.Kind,
+				Scope:     unit.Scope,
+				Version:   unit.Version,
+				UpdatedAt: unit.UpdatedAt,
+				Bytes:     unit.Bytes,
+				Files:     len(unit.Files),
+				Error:     unit.Error,
+			}
+			targetUnit := targetUnits[gameKey][syncUnitKey(unit.Kind, unit.Scope)]
+			if targetUnit != nil {
+				option.Conflict = true
+				option.TargetExists = true
+				option.TargetVersion = targetUnit.Version
+				option.TargetUpdatedAt = targetUnit.UpdatedAt
+				option.TargetBytes = targetUnit.Bytes
+				option.TargetFiles = len(targetUnit.Files)
+				option.Identical, option.Diffs = compareSyncUnit(unit, *targetUnit)
+				option.Different = !option.Identical
 			}
 			if unit.Error != "" {
 				option.Reason = "单元数据异常"
@@ -198,9 +299,12 @@ func (s *Server) syncOptions(w http.ResponseWriter, r *http.Request, source *web
 				option.Reason = "目标库为只读"
 			} else if targetLayout == nil {
 				option.Reason = "目标库缺少 layout.json"
-			} else if targetUnits[gameKey][syncUnitKey(unit.Kind, unit.Scope)] {
-				option.Conflict = true
-				option.Reason = "目标库已有该存档"
+			} else if targetUnit != nil && option.Identical {
+				option.Reason = "目标已有相同内容，自动跳过"
+			} else if targetUnit != nil {
+				option.Selectable = true
+				option.Overwrite = true
+				option.Reason = "目标已有旧版本/内容不同，选择后会覆盖并先进入目标库回收站"
 			} else {
 				option.Selectable = true
 			}
@@ -295,14 +399,15 @@ func (s *Server) runSync(w http.ResponseWriter, r *http.Request, source *webBack
 		sourceByGame[syncGameKey(game.Platform, game.RomSHA256)] = game
 	}
 	targetByGame := make(map[string]*catalog.Game, len(targetGames))
-	targetUnits := make(map[string]map[string]bool)
+	targetUnits := make(map[string]map[string]*catalog.Unit)
 	for i := range targetGames {
 		game := &targetGames[i]
 		key := syncGameKey(game.Platform, game.RomSHA256)
 		targetByGame[key] = game
-		units := make(map[string]bool)
-		for _, unit := range game.Units {
-			units[syncUnitKey(unit.Kind, unit.Scope)] = true
+		units := make(map[string]*catalog.Unit)
+		for j := range game.Units {
+			unit := &game.Units[j]
+			units[syncUnitKey(unit.Kind, unit.Scope)] = unit
 		}
 		targetUnits[key] = units
 	}
@@ -370,41 +475,82 @@ func (s *Server) runSync(w http.ResponseWriter, r *http.Request, source *webBack
 			result.Items = append(result.Items, item)
 			continue
 		}
-		if targetUnits[gameKey][unitKey] {
-			item.Status = "skipped"
-			item.Detail = "目标库已有该存档"
-			result.Skipped++
-			result.Items = append(result.Items, item)
-			continue
-		}
 		targetGame := targetByGame[gameKey]
+		targetUnit := targetUnits[gameKey][unitKey]
 		targetGameDir := ""
 		if targetGame != nil {
 			targetGameDir = targetGame.Dir
 		} else {
 			targetGameDir = path.Join(targetNamespace, sourceGame.Platform, sourceGame.RomSHA256)
 		}
-		suffix := strings.TrimPrefix(sourceUnit.Path, sourceGame.Dir+"/")
-		if suffix == "" || suffix == sourceUnit.Path || strings.HasPrefix(suffix, "/") {
-			item.Status = "failed"
-			item.Detail = "源存档路径不在游戏目录内"
-			result.Failed++
-			result.Items = append(result.Items, item)
-			continue
-		}
-		destDir := path.Join(targetGameDir, suffix)
-		// Recheck the destination after taking the write lock: another request
-		// may have copied the same unit while this batch was being prepared.
-		if _, existsErr := target.cfg.Backend.Get(path.Join(destDir, catalog.MetaName)); existsErr == nil {
-			item.Status = "skipped"
-			item.Detail = "目标库已有该存档"
-			result.Skipped++
-			result.Items = append(result.Items, item)
-			if targetUnits[gameKey] == nil {
-				targetUnits[gameKey] = make(map[string]bool)
+		destDir := ""
+		overwrite := false
+		if targetUnit != nil {
+			identical, _ := compareSyncUnit(*sourceUnit, *targetUnit)
+			if identical {
+				item.Status = "skipped"
+				item.Detail = "目标已有相同内容"
+				result.Skipped++
+				result.Items = append(result.Items, item)
+				continue
 			}
-			targetUnits[gameKey][unitKey] = true
-			continue
+			if !selection.Overwrite {
+				item.Status = "skipped"
+				item.Detail = "目标已有不同内容；未选择覆盖"
+				result.Skipped++
+				result.Items = append(result.Items, item)
+				continue
+			}
+			if targetGame == nil || targetUnit.Path == targetGame.Dir ||
+				!strings.HasPrefix(targetUnit.Path, targetGame.Dir+"/") {
+				item.Status = "failed"
+				item.Detail = "目标存档路径不在目标游戏目录内"
+				result.Failed++
+				result.Items = append(result.Items, item)
+				continue
+			}
+			destDir = targetUnit.Path
+			overwrite = true
+		} else {
+			suffix := strings.TrimPrefix(sourceUnit.Path, sourceGame.Dir+"/")
+			if suffix == "" || suffix == sourceUnit.Path || strings.HasPrefix(suffix, "/") {
+				item.Status = "failed"
+				item.Detail = "源存档路径不在游戏目录内"
+				result.Failed++
+				result.Items = append(result.Items, item)
+				continue
+			}
+			destDir = path.Join(targetGameDir, suffix)
+			// Recheck the destination after taking the write lock: another
+			// request may have copied the same unit while this batch was being
+			// prepared. A non-404 read error must not be treated as "absent".
+			if _, existsErr := target.cfg.Backend.Get(path.Join(destDir, catalog.MetaName)); existsErr == nil {
+				if !selection.Overwrite {
+					item.Status = "skipped"
+					item.Detail = "目标已有存档；未选择覆盖"
+					result.Skipped++
+					result.Items = append(result.Items, item)
+					continue
+				}
+				overwrite = true
+			} else if existsErr.Status != http.StatusNotFound {
+				item.Status = "failed"
+				item.Detail = existsErr.Message
+				result.Failed++
+				result.Items = append(result.Items, item)
+				continue
+			}
+		}
+		if overwrite {
+			trashed, trashErr := s.moveToTrash(target, destDir)
+			if trashErr != nil {
+				item.Status = "failed"
+				item.Detail = "移动目标旧版本到回收站失败：" + trashErr.Message
+				result.Failed++
+				result.Items = append(result.Items, item)
+				continue
+			}
+			item.Trash = trashed
 		}
 		copied, copyErr := copySyncUnit(source, target, *sourceUnit, destDir)
 		if copyErr != nil {
@@ -416,13 +562,22 @@ func (s *Server) runSync(w http.ResponseWriter, r *http.Request, source *webBack
 		}
 		item.Status = "copied"
 		item.Bytes = copied
-		result.Copied++
+		if overwrite {
+			item.Status = "overwritten"
+			result.Overwritten++
+		} else {
+			result.Copied++
+		}
 		result.Bytes += copied
 		result.Items = append(result.Items, item)
 		if targetUnits[gameKey] == nil {
-			targetUnits[gameKey] = make(map[string]bool)
+			targetUnits[gameKey] = make(map[string]*catalog.Unit)
 		}
-		targetUnits[gameKey][unitKey] = true
+		targetUnits[gameKey][unitKey] = &catalog.Unit{
+			Kind:  selection.Unit,
+			Scope: selection.Scope,
+			Path:  destDir,
+		}
 		if targetGame == nil {
 			targetByGame[gameKey] = &catalog.Game{Dir: targetGameDir}
 		}

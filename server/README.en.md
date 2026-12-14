@@ -47,7 +47,7 @@ Endpoints:
 | GET | `/v1/web/libraries` | libraries visible to the current user, with stats/status |
 | GET | `/v1/web/libraries/{id}/overview` | counters, platforms and recent updates for one library |
 | GET | `/v1/web/libraries/{id}/sync` | list sync targets and source saves (existing target units marked) |
-| POST | `/v1/web/libraries/{id}/sync` | copy selected saves to another library; skip existing target units |
+| POST | `/v1/web/libraries/{id}/sync` | copy/overwrite selected saves; overwritten target units move to trash first |
 | GET | `/v1/web/libraries/{id}/games` | game/unit list for one library |
 | GET | `/v1/web/libraries/{id}/game?platform=&sha=` | one game with raw `meta.json` |
 | GET | `/v1/web/libraries/{id}/download?path=...` | download one object as an attachment |
@@ -79,7 +79,7 @@ absolute paths, `..`, empty segments or control characters.
 
 Open `http://127.0.0.1:8788/` (or the actual `-listen` address):
 
-- **Libraries**: an overview of the local HTTP library and every WebDAV library, with status, read-only state, games/units/files and storage usage; enter one library to manage it. **Sync saves** on a library card copies selected saves to another accessible library and skips units already present in the target.
+- **Libraries**: an overview of the local HTTP library and every WebDAV library, with status, read-only state, games/units/files and storage usage; enter one library to manage it. **Sync saves** on a library card copies selected saves to another accessible library; identical content is skipped and differing content can be selected for overwrite.
 - **Saves**: filter by platform, search by game name or SHA; inspect each game's `state`/`sav`/extra units with versions, devices, timestamps and file lists; preview thumbnails when present; download individual files; upload/replace battery saves and save states; add a missing `sav` or a state from an existing state-lane template; delete one save unit or a whole game after typing its name to confirm. Deletes move to the trash.
 - **Trash**: per-library web deletes move to that library's hidden `.linksave-trash/` directory, which LinkSave ignores; entries can be downloaded or permanently purged there.
 - **Files**: read-only browse of the local HTTP library tree with per-file downloads.
@@ -134,9 +134,15 @@ administrator-owned:
   backend switch. The HTTP API v1 (`/v1/objects`) always operates on the local
   `-root`.
 - **Sync saves** on a library card copies selected units' `meta.json` and payload
-  files to another library. Units already present in the target are skipped, not
-  overwritten. The target must have a `layout.json` and must not be read-only;
-  the source may be read-only. Sync never deletes source data.
+  files to another library. Existing units are compared by file set, size and
+  SHA-256 (not by `meta.json` version/updated_at): identical files are skipped;
+  differing files show target version/update time/diffs and can be overwritten
+  after moving the old target unit into the target's `.linksave-trash/`. The
+  target must have a `layout.json` and must not be read-only; the source may be
+  read-only. Sync never deletes source data.
+- Sync options return `target_version`, `target_updated_at`, `identical`,
+  `different` and `diffs`. Each POST item may set `"overwrite": true`; without
+  that flag the server refuses to overwrite a differing target unit.
 - Uploads are limited to LinkSave saves: `.sav` for battery saves, `.state` or
   a linkSlot ring zip (`resume.state` plus timestamped `.state`/`.png`) for save
   states. The server validates schema/paths and regenerates `meta.json` with a
