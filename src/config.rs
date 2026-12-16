@@ -1052,14 +1052,22 @@ impl ConfigPatch {
         if let Some(access_key) = &self.s3_access_key {
             let access_key = access_key.trim();
             crate::s3::validate_access_key(access_key)?;
-            edited =
-                set_webdav_value(&edited, active_storage, "s3_access_key", &toml_string(access_key))?;
+            edited = set_webdav_value(
+                &edited,
+                active_storage,
+                "s3_access_key",
+                &toml_string(access_key),
+            )?;
             changed.push("s3_access_key".to_string());
         }
         if let Some(secret_key) = &self.s3_secret_key {
             crate::s3::validate_secret_key(secret_key)?;
-            edited =
-                set_webdav_value(&edited, active_storage, "s3_secret_key", &toml_string(secret_key))?;
+            edited = set_webdav_value(
+                &edited,
+                active_storage,
+                "s3_secret_key",
+                &toml_string(secret_key),
+            )?;
             changed.push("s3_secret_key".to_string());
         }
         if let Some(token) = &self.s3_session_token {
@@ -1074,8 +1082,12 @@ impl ConfigPatch {
         }
         if let Some(path_style) = &self.s3_path_style {
             let path_style = crate::s3::normalize_path_style(path_style)?;
-            edited =
-                set_webdav_value(&edited, active_storage, "s3_path_style", &toml_string(path_style))?;
+            edited = set_webdav_value(
+                &edited,
+                active_storage,
+                "s3_path_style",
+                &toml_string(path_style),
+            )?;
             changed.push("s3_path_style".to_string());
         }
         if let Some(app) = &self.app {

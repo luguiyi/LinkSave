@@ -18,9 +18,7 @@ use crate::error::{ErrorKind, LinkError, Result};
 use crate::hash;
 use crate::output::Reporter;
 use crate::storage::{Capabilities, MoveOutcome, Storage};
-use crate::webdav::{
-    encode_query_value, encode_segment, DavClient, DavEntry, DavTarget, Endpoint,
-};
+use crate::webdav::{encode_query_value, encode_segment, DavClient, DavEntry, DavTarget, Endpoint};
 
 pub const ACCESS_KEY_ENV: &str = "LINKSAVE_S3_ACCESS_KEY";
 pub const SECRET_KEY_ENV: &str = "LINKSAVE_S3_SECRET_KEY";
@@ -54,9 +52,7 @@ pub fn normalize_path_style(raw: &str) -> Result<&'static str> {
         Some(PathStyle::Auto) => Ok("auto"),
         Some(PathStyle::On) => Ok("on"),
         Some(PathStyle::Off) => Ok("off"),
-        None => Err(LinkError::config(
-            "s3_path_style 必须是 auto、on 或 off",
-        )),
+        None => Err(LinkError::config("s3_path_style 必须是 auto、on 或 off")),
     }
 }
 
@@ -144,8 +140,9 @@ pub fn validate_fields(
     if url.is_empty() {
         return Err(LinkError::config("配置错误：s3 的 url（endpoint）不能为空"));
     }
-    let endpoint = Endpoint::parse(url)
-        .map_err(|err| LinkError::config(format!("配置错误：s3 endpoint（url）{}", err.message())))?;
+    let endpoint = Endpoint::parse(url).map_err(|err| {
+        LinkError::config(format!("配置错误：s3 endpoint（url）{}", err.message()))
+    })?;
     if !endpoint.base_path.is_empty() {
         return Err(LinkError::config(
             "配置错误：s3 url 只能是 endpoint（scheme://host[:port]），不能包含路径",
@@ -173,9 +170,7 @@ fn is_ip_literal(host: &str) -> bool {
 
 fn validate_segment(segment: &str) -> Result<()> {
     if segment.is_empty() || segment == "." || segment == ".." {
-        return Err(LinkError::config(format!(
-            "S3 路径段无效：{segment:?}"
-        )));
+        return Err(LinkError::config(format!("S3 路径段无效：{segment:?}")));
     }
     if segment.contains('/') || segment.contains('\\') || segment.chars().any(char::is_control) {
         return Err(LinkError::config(format!(
@@ -286,8 +281,12 @@ impl S3Storage {
                 bucket.trim(),
                 endpoint.authority()
             );
-            Endpoint::parse(&virtual_url)
-                .map_err(|err| LinkError::config(format!("配置错误：S3 virtual-host 地址无效：{}", err.message())))?
+            Endpoint::parse(&virtual_url).map_err(|err| {
+                LinkError::config(format!(
+                    "配置错误：S3 virtual-host 地址无效：{}",
+                    err.message()
+                ))
+            })?
         };
         let target = DavTarget {
             endpoint: &effective,
@@ -384,16 +383,7 @@ impl S3Storage {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        self.request_signed_at(
-            rep,
-            method,
-            path,
-            query,
-            body,
-            extra_headers,
-            max_body,
-            now,
-        )
+        self.request_signed_at(rep, method, path, query, body, extra_headers, max_body, now)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -444,12 +434,7 @@ impl S3Storage {
             headers.push((name.as_str(), value.clone()));
         }
         let query_string = canonical_query(query);
-        let mut url = format!(
-            "{}://{}{}",
-            endpoint.scheme(),
-            endpoint.authority(),
-            path
-        );
+        let mut url = format!("{}://{}{}", endpoint.scheme(), endpoint.authority(), path);
         if !query_string.is_empty() {
             url.push('?');
             url.push_str(&query_string);
@@ -596,7 +581,8 @@ impl Storage for S3Storage {
         let mut entries: BTreeMap<String, DavEntry> = BTreeMap::new();
         let mut continuation: Option<String> = None;
         for _ in 0..MAX_LIST_PAGES {
-            let page = self.list_page(rep, &dir_prefix, Some("/"), 1000, continuation.as_deref())?;
+            let page =
+                self.list_page(rep, &dir_prefix, Some("/"), 1000, continuation.as_deref())?;
             for common in page.common_prefixes {
                 let Some(rest) = common.strip_prefix(&dir_prefix) else {
                     continue;
@@ -938,11 +924,7 @@ fn sign_v4(input: &SignInput<'_>) -> String {
         .iter()
         .map(|(name, value)| format!("{name}:{value}\n"))
         .collect();
-    let signed_headers = headers
-        .keys()
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(";");
+    let signed_headers = headers.keys().cloned().collect::<Vec<_>>().join(";");
     let canonical_request = format!(
         "{}\n{}\n{}\n{}\n{}\n{}",
         input.method,
@@ -952,10 +934,7 @@ fn sign_v4(input: &SignInput<'_>) -> String {
         signed_headers,
         input.payload_hash
     );
-    let scope = format!(
-        "{}/{}/s3/aws4_request",
-        input.date_stamp, input.region
-    );
+    let scope = format!("{}/{}/s3/aws4_request", input.date_stamp, input.region);
     let string_to_sign = format!(
         "AWS4-HMAC-SHA256\n{}\n{}\n{}",
         input.amz_date,
@@ -1033,8 +1012,8 @@ fn parse_list_response(body: &[u8]) -> Result<ListPage> {
         .map_err(|err| LinkError::new(ErrorKind::Server, format!("S3 列举响应 XML 无效：{err}")))?;
     let root = document.root_element();
     if root.tag_name().name() == "Error" {
-        let (code, message) = parse_error_xml(body)
-            .unwrap_or_else(|| ("Unknown".to_string(), String::new()));
+        let (code, message) =
+            parse_error_xml(body).unwrap_or_else(|| ("Unknown".to_string(), String::new()));
         return Err(LinkError::new(
             ErrorKind::Server,
             format!("S3 列举失败：{code} {message}"),
@@ -1126,10 +1105,7 @@ fn sanitize_error_text(text: &str) -> String {
 
 fn s3_status_error(status: u16, body: &[u8]) -> LinkError {
     let parsed = parse_error_xml(body);
-    let code = parsed
-        .as_ref()
-        .map(|(code, _)| code.as_str())
-        .unwrap_or("");
+    let code = parsed.as_ref().map(|(code, _)| code.as_str()).unwrap_or("");
     let message = parsed
         .as_ref()
         .map(|(_, message)| message.as_str())
@@ -1240,7 +1216,10 @@ mod tests {
         assert!(parse_path_style("").is_some());
         assert_eq!(parse_path_style("ON"), Some(PathStyle::On));
         assert!(parse_path_style("maybe").is_none());
-        assert_eq!(encode_raw_key("a/b c/中文+%.sav"), "a/b%20c/%E4%B8%AD%E6%96%87%2B%25.sav");
+        assert_eq!(
+            encode_raw_key("a/b c/中文+%.sav"),
+            "a/b%20c/%E4%B8%AD%E6%96%87%2B%25.sav"
+        );
         assert!(validate_bucket("bad/bucket").is_err());
         assert!(validate_region("us east 1").is_err());
         assert!(validate_fields(
@@ -1286,9 +1265,17 @@ mod tests {
             date_stamp: "20260102",
         };
         let auth = sign_v4(&input);
-        assert!(auth.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token"), "{auth}");
+        assert!(
+            auth.contains(
+                "SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token"
+            ),
+            "{auth}"
+        );
         // Changing only the token must change the signature.
-        let without_token = SignInput { session_token: "", ..input };
+        let without_token = SignInput {
+            session_token: "",
+            ..input
+        };
         let other = sign_v4(&without_token);
         assert_ne!(auth, other);
     }

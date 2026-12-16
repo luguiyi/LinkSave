@@ -217,7 +217,11 @@ fn handle(mut stream: TcpStream, shared: &Arc<Mutex<MockState>>) {
     state
         .requests
         .push((request.method.clone(), request.path.clone()));
-    let auth = request.headers.get("authorization").cloned().unwrap_or_default();
+    let auth = request
+        .headers
+        .get("authorization")
+        .cloned()
+        .unwrap_or_default();
     let signed_ok = auth.starts_with("AWS4-HMAC-SHA256 Credential=test-access-key/")
         && auth.contains("/us-east-1/s3/aws4_request")
         && request.headers.contains_key("x-amz-date")
@@ -228,7 +232,12 @@ fn handle(mut stream: TcpStream, shared: &Arc<Mutex<MockState>>) {
             .map(|value| value.len() == 64)
             .unwrap_or(false);
     if !signed_ok {
-        send(&mut stream, 403, "application/xml", &error_xml("AccessDenied"));
+        send(
+            &mut stream,
+            403,
+            "application/xml",
+            &error_xml("AccessDenied"),
+        );
         return;
     }
 
@@ -244,7 +253,12 @@ fn handle(mut stream: TcpStream, shared: &Arc<Mutex<MockState>>) {
             let body = list_response(&state, &request.query);
             send(&mut stream, 200, "application/xml", &body);
         } else {
-            send(&mut stream, 400, "application/xml", &error_xml("InvalidRequest"));
+            send(
+                &mut stream,
+                400,
+                "application/xml",
+                &error_xml("InvalidRequest"),
+            );
         }
         return;
     }
@@ -272,12 +286,7 @@ fn handle(mut stream: TcpStream, shared: &Arc<Mutex<MockState>>) {
                         b"<CopyObjectResult><ETag>\"mock\"</ETag></CopyObjectResult>",
                     );
                 }
-                None => send(
-                    &mut stream,
-                    404,
-                    "application/xml",
-                    &error_xml("NoSuchKey"),
-                ),
+                None => send(&mut stream, 404, "application/xml", &error_xml("NoSuchKey")),
             }
             return;
         }
@@ -290,12 +299,7 @@ fn handle(mut stream: TcpStream, shared: &Arc<Mutex<MockState>>) {
     if request.method == "GET" {
         match state.files.get(object_key) {
             Some(bytes) => send(&mut stream, 200, "application/octet-stream", bytes),
-            None => send(
-                &mut stream,
-                404,
-                "application/xml",
-                &error_xml("NoSuchKey"),
-            ),
+            None => send(&mut stream, 404, "application/xml", &error_xml("NoSuchKey")),
         }
         return;
     }
@@ -304,7 +308,12 @@ fn handle(mut stream: TcpStream, shared: &Arc<Mutex<MockState>>) {
         send(&mut stream, 204, "application/xml", b"");
         return;
     }
-    send(&mut stream, 400, "application/xml", &error_xml("InvalidRequest"));
+    send(
+        &mut stream,
+        400,
+        "application/xml",
+        &error_xml("InvalidRequest"),
+    );
 }
 
 fn spawn_mock() -> (u16, Arc<Mutex<MockState>>) {
@@ -366,10 +375,7 @@ fn temp_root(tag: &str) -> std::path::PathBuf {
     root
 }
 
-fn with_reporter<T>(
-    root: &std::path::Path,
-    f: impl FnOnce(&mut Reporter<'_>) -> T,
-) -> T {
+fn with_reporter<T>(root: &std::path::Path, f: impl FnOnce(&mut Reporter<'_>) -> T) -> T {
     let mut out = Vec::new();
     let mut err = Vec::new();
     let mut rep = Reporter::new(root, false, &mut out, &mut err);
@@ -395,11 +401,7 @@ fn s3_storage_round_trip_and_directory_semantics() {
 
         // Empty directories are visible thanks to marker objects.
         storage.mkcol(rep, &["empty"]).unwrap();
-        assert!(storage
-            .stat(rep, &["empty"])
-            .unwrap()
-            .unwrap()
-            .is_dir);
+        assert!(storage.stat(rep, &["empty"]).unwrap().unwrap().is_dir);
         assert_eq!(storage.list(rep, &["empty"]).unwrap().unwrap().len(), 0);
         assert_eq!(storage.list(rep, &[]).unwrap().unwrap()[0].name, "empty");
         assert!(storage
@@ -410,9 +412,7 @@ fn s3_storage_round_trip_and_directory_semantics() {
             .all(|entry| entry.name != ""));
 
         // Special characters are encoded/decoded consistently.
-        storage
-            .ensure_dir(rep, &["GBA", "abc", "state"])
-            .unwrap();
+        storage.ensure_dir(rep, &["GBA", "abc", "state"]).unwrap();
         let name = "状态 +100% (test).state";
         storage
             .put(rep, &["GBA", "abc", "state", name], b"hello s3")
@@ -430,7 +430,10 @@ fn s3_storage_round_trip_and_directory_semantics() {
             .unwrap();
         assert!(!stat.is_dir);
         assert_eq!(stat.size, 8);
-        let listed = storage.list(rep, &["GBA", "abc", "state"]).unwrap().unwrap();
+        let listed = storage
+            .list(rep, &["GBA", "abc", "state"])
+            .unwrap()
+            .unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name, name);
         // The marker objects never show up as files.
@@ -440,7 +443,9 @@ fn s3_storage_round_trip_and_directory_semantics() {
         {
             let state = state.lock().unwrap();
             assert!(state.files.contains_key("linksave/GBA/abc/state/"));
-            assert!(state.files.contains_key("linksave/GBA/abc/state/状态 +100% (test).state"));
+            assert!(state
+                .files
+                .contains_key("linksave/GBA/abc/state/状态 +100% (test).state"));
         }
 
         // Move is CopyObject + Delete.
@@ -484,7 +489,11 @@ fn s3_storage_round_trip_and_directory_semantics() {
         storage.put(rep, &["big"], &[1u8; 64]).unwrap();
         assert!(storage.get_limited(rep, &["big"], 32).is_err());
         assert_eq!(
-            storage.get_limited(rep, &["big"], 64).unwrap().unwrap().len(),
+            storage
+                .get_limited(rep, &["big"], 64)
+                .unwrap()
+                .unwrap()
+                .len(),
             64
         );
     });
@@ -608,10 +617,9 @@ fn s3_cli_sync_push_status_and_pull_roundtrip() {
             .files
             .keys()
             .any(|key| key.starts_with("linksave/GBA/") && key.ends_with("/meta.json")));
-        assert!(state
-            .files
-            .keys()
-            .any(|key| key.ends_with("/sav/Demo.sav") || key.ends_with("/sav.sav") || key.contains("/sav/")));
+        assert!(state.files.keys().any(|key| key.ends_with("/sav/Demo.sav")
+            || key.ends_with("/sav.sav")
+            || key.contains("/sav/")));
     }
 
     // No-op status after a successful push.
@@ -683,7 +691,10 @@ s3_secret_key = ""
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.contains("s3_bucket = \"my-bucket\""), "{text}");
     assert!(text.contains("s3_region = \"auto\""), "{text}");
-    assert!(text.contains("s3_secret_key = \"s3-secret-from-stdin\""), "{text}");
+    assert!(
+        text.contains("s3_secret_key = \"s3-secret-from-stdin\""),
+        "{text}"
+    );
     assert!(!String::from_utf8_lossy(&out).contains("s3-secret-from-stdin"));
     let _ = std::fs::remove_dir_all(&root);
 }
