@@ -11,6 +11,7 @@ The project started as the cloud-save CLI inside linkSlot, but it is no longer t
 - Quick start: [docs/QUICKSTART.md](docs/QUICKSTART.md)
 - Machine interface: [docs/PROTOCOL.md](docs/PROTOCOL.md)
 - Configuration: [docs/CONFIG.md](docs/CONFIG.md)
+- Recovery, disaster backup and compatibility matrix: [docs/RECOVERY.md](docs/RECOVERY.md)
 - Downloads: <https://github.com/luguiyi/LinkSave/releases>
 
 > The linked protocol, configuration, and quick-start documents are currently written in Chinese.
@@ -88,6 +89,10 @@ Save states additionally carry a core-build/caller lane in the cloud path (`--co
 | `linksave version [--json]` | Version, protocol number, and `features` capability list |
 | `linksave resolve … [--json]` | Resolve identity, local paths, and remote paths; no network, no writes |
 | `linksave status … [--offline] [--json]` | Read-only local/remote comparison; `--offline` reads only the cache |
+| `linksave verify … [--only state\|sav] [--json]` | Download active cloud units and verify every file's actual size and SHA-256 without modifying data |
+| `linksave history … [--only state\|sav] [--json]` | List cloud `.linksave-history.*`/`.conflict.*` backups and local `.conflict.*` copies with completeness (local sav and state copies are both restorable) |
+| `linksave restore … --snapshot <name> [--only state\|sav] [--json]` | Verify the selected cloud history/conflict backup, save the pre-restore version as history, and publish restored content as a new version; add `--local` to restore a local battery-save file or state conflict directory after backing up the current local unit |
+| `linksave conflicts export … --out <pack.tar> [--only state\|sav] [--json]` | Verify and package complete local `.conflict.*` copies into a portable TAR for Web “History & Recovery” upload and restore as a new cloud version |
 | `linksave sync … [--json]` | Smart bidirectional sync; exit code 2 on conflict |
 | `linksave push` / `pull … [--json]` | One direction; `state` by default, `--only <unit>` selects a unit |
 | `linksave config init\|show\|set …` | Create, inspect, or edit configuration |

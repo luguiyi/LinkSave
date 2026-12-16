@@ -1,11 +1,13 @@
 package httpapi
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"path"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/luguiyi/linksave-server/internal/auth"
 	"github.com/luguiyi/linksave-server/internal/catalog"
@@ -15,11 +17,13 @@ import (
 const maxSyncItems = 500
 
 type syncSelection struct {
-	Platform  string `json:"platform"`
-	SHA       string `json:"sha"`
-	Unit      string `json:"unit"`
-	Scope     string `json:"scope,omitempty"`
-	Overwrite bool   `json:"overwrite,omitempty"`
+	Platform       string  `json:"platform"`
+	SHA            string  `json:"sha"`
+	Unit           string  `json:"unit"`
+	Scope          string  `json:"scope,omitempty"`
+	Overwrite      bool    `json:"overwrite,omitempty"`
+	SourceRevision string  `json:"source_revision"`
+	TargetRevision *string `json:"target_revision"`
 }
 
 type syncRequest struct {
@@ -41,12 +45,14 @@ type syncUnitOption struct {
 	Unit            string         `json:"unit"`
 	Scope           string         `json:"scope,omitempty"`
 	Version         uint64         `json:"version"`
+	SourceRevision  string         `json:"source_revision"`
 	UpdatedAt       string         `json:"updated_at,omitempty"`
 	Bytes           int64          `json:"bytes"`
 	Files           int            `json:"files"`
 	Conflict        bool           `json:"conflict"`
 	TargetExists    bool           `json:"target_exists"`
 	TargetVersion   uint64         `json:"target_version,omitempty"`
+	TargetRevision  string         `json:"target_revision,omitempty"`
 	TargetUpdatedAt string         `json:"target_updated_at,omitempty"`
 	TargetBytes     int64          `json:"target_bytes,omitempty"`
 	TargetFiles     int            `json:"target_files,omitempty"`
@@ -68,14 +74,16 @@ type syncGameOption struct {
 }
 
 type syncUnitResult struct {
-	Platform string `json:"platform"`
-	SHA      string `json:"sha"`
-	Unit     string `json:"unit"`
-	Scope    string `json:"scope,omitempty"`
-	Status   string `json:"status"` // copied, overwritten, skipped, failed
-	Bytes    int64  `json:"bytes,omitempty"`
-	Detail   string `json:"detail,omitempty"`
-	Trash    string `json:"trash,omitempty"`
+	Platform      string `json:"platform"`
+	SHA           string `json:"sha"`
+	Unit          string `json:"unit"`
+	Scope         string `json:"scope,omitempty"`
+	Status        string `json:"status"` // copied, overwritten, skipped, failed
+	Version       uint64 `json:"version,omitempty"`
+	SourceVersion uint64 `json:"source_version,omitempty"`
+	Bytes         int64  `json:"bytes,omitempty"`
+	Detail        string `json:"detail,omitempty"`
+	Trash         string `json:"trash,omitempty"`
 }
 
 type syncRunResult struct {
@@ -272,19 +280,21 @@ func (s *Server) syncOptions(w http.ResponseWriter, r *http.Request, source *web
 		units := make([]syncUnitOption, 0, len(game.Units))
 		for _, unit := range game.Units {
 			option := syncUnitOption{
-				Unit:      unit.Kind,
-				Scope:     unit.Scope,
-				Version:   unit.Version,
-				UpdatedAt: unit.UpdatedAt,
-				Bytes:     unit.Bytes,
-				Files:     len(unit.Files),
-				Error:     unit.Error,
+				Unit:           unit.Kind,
+				Scope:          unit.Scope,
+				Version:        unit.Version,
+				SourceRevision: unitRevision(unit),
+				UpdatedAt:      unit.UpdatedAt,
+				Bytes:          unit.Bytes,
+				Files:          len(unit.Files),
+				Error:          unit.Error,
 			}
 			targetUnit := targetUnits[gameKey][syncUnitKey(unit.Kind, unit.Scope)]
 			if targetUnit != nil {
 				option.Conflict = true
 				option.TargetExists = true
 				option.TargetVersion = targetUnit.Version
+				option.TargetRevision = unitRevision(*targetUnit)
 				option.TargetUpdatedAt = targetUnit.UpdatedAt
 				option.TargetBytes = targetUnit.Bytes
 				option.TargetFiles = len(targetUnit.Files)
@@ -377,6 +387,23 @@ func (s *Server) runSync(w http.ResponseWriter, r *http.Request, source *webBack
 		writeError(w, http.StatusBadRequest, "bad_request", fmt.Sprintf("too many items (max %d)", maxSyncItems))
 		return
 	}
+	for _, selection := range form.Items {
+		if strings.TrimSpace(selection.SourceRevision) == "" || selection.TargetRevision == nil {
+			writeError(w, http.StatusBadRequest, "bad_request", "source_revision and target_revision are required for every item")
+			return
+		}
+	}
+	if recoverErr := s.ensureBackendRecovered(source); recoverErr != nil {
+		writeError(w, http.StatusInternalServerError, "io", "recover source transactions: "+recoverErr.Error())
+		return
+	}
+	if recoverErr := s.ensureBackendRecovered(target); recoverErr != nil {
+		writeError(w, http.StatusInternalServerError, "io", "recover target transactions: "+recoverErr.Error())
+		return
+	}
+
+	unlock := lockSyncPair(source, target)
+	defer unlock()
 
 	sourceGames, _, _, err := s.freshGames(source)
 	if err != nil {
@@ -422,8 +449,48 @@ func (s *Server) runSync(w http.ResponseWriter, r *http.Request, source *webBack
 		targetNamespace = target.catalog.CloudRoot()
 	}
 
-	unlock := lockSyncPair(source, target)
-	defer unlock()
+	// Preview revisions are checked only after taking the pair lock and
+	// re-reading both stores. No target bytes are touched before every selected
+	// item matches the exact versions the user previewed.
+	for _, selection := range form.Items {
+		gameKey := syncGameKey(selection.Platform, selection.SHA)
+		unitKey := syncUnitKey(selection.Unit, selection.Scope)
+		sourceGame := sourceByGame[gameKey]
+		actualSourceRevision := ""
+		if sourceGame != nil {
+			for i := range sourceGame.Units {
+				if sourceGame.Units[i].Kind == selection.Unit && sourceGame.Units[i].Scope == selection.Scope {
+					actualSourceRevision = unitRevision(sourceGame.Units[i])
+					break
+				}
+			}
+		}
+		actualTargetRevision := ""
+		if targetUnit := targetUnits[gameKey][unitKey]; targetUnit != nil {
+			actualTargetRevision = unitRevision(*targetUnit)
+		}
+		if actualSourceRevision == "" || actualSourceRevision != selection.SourceRevision ||
+			actualTargetRevision != *selection.TargetRevision {
+			detail := fmt.Sprintf("存档 %s/%s/%s 的源或目标已变化，请重新查看差异后再确认", selection.Platform, selection.SHA, selection.Unit)
+			if selection.Scope != "" {
+				detail = fmt.Sprintf("存档 %s/%s/%s(%s) 的源或目标已变化，请重新查看差异后再确认", selection.Platform, selection.SHA, selection.Unit, selection.Scope)
+			}
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"ok":       false,
+				"error":    "stale_confirmation",
+				"detail":   detail,
+				"platform": selection.Platform,
+				"sha":      selection.SHA,
+				"unit":     selection.Unit,
+				"scope":    selection.Scope,
+			})
+			return
+		}
+	}
+
+	if target.cfg.Index != nil {
+		target.cfg.Index.MarkDirty()
+	}
 
 	result := syncRunResult{Target: target.cfg.ID, Items: make([]syncUnitResult, 0, len(form.Items))}
 	seen := make(map[string]bool)
@@ -541,29 +608,40 @@ func (s *Server) runSync(w http.ResponseWriter, r *http.Request, source *webBack
 				continue
 			}
 		}
-		if overwrite {
-			trashed, trashErr := s.moveToTrash(target, destDir)
-			if trashErr != nil {
-				item.Status = "failed"
-				item.Detail = "移动目标旧版本到回收站失败：" + trashErr.Message
-				result.Failed++
-				result.Items = append(result.Items, item)
-				continue
-			}
-			item.Trash = trashed
-		}
-		copied, copyErr := copySyncUnit(source, target, *sourceUnit, destDir)
-		if copyErr != nil {
+		verified, verifyErr := readVerifiedUnit(source.cfg.Backend, sourceUnit.Path)
+		if verifyErr != nil {
 			item.Status = "failed"
-			item.Detail = copyErr.Message
+			item.Detail = verifyErr.Message
 			result.Failed++
 			result.Items = append(result.Items, item)
 			continue
 		}
+		importMeta, metaErr := buildImportedMetaRaw(verified, source, targetUnit)
+		if metaErr != nil {
+			item.Status = "failed"
+			item.Detail = metaErr.Message
+			result.Failed++
+			result.Items = append(result.Items, item)
+			continue
+		}
+		var importedVersion uint64
+		_ = json.Unmarshal(importMetaField(importMeta, "version"), &importedVersion)
+		trashed, commitErr := stageAndCommitUnit(target.cfg.Backend, destDir, verified.files, importMeta, overwrite, "library_import")
+		if commitErr != nil {
+			item.Status = "failed"
+			item.Detail = commitErr.Message
+			result.Failed++
+			result.Items = append(result.Items, item)
+			continue
+		}
+		copied := verified.total
 		item.Status = "copied"
 		item.Bytes = copied
+		item.Version = importedVersion
+		item.SourceVersion = sourceUnit.Version
 		if overwrite {
 			item.Status = "overwritten"
+			item.Trash = trashed
 			result.Overwritten++
 		} else {
 			result.Copied++
@@ -588,10 +666,59 @@ func (s *Server) runSync(w http.ResponseWriter, r *http.Request, source *webBack
 			result.Warning = "目标库索引刷新失败：" + refreshErr.Error()
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":     true,
+	status := http.StatusOK
+	succeeded := result.Failed == 0
+	if !succeeded {
+		status = http.StatusMultiStatus
+	}
+	writeJSON(w, status, map[string]any{
+		"ok":     succeeded,
 		"result": result,
 	})
+}
+
+// importMetaField is split out so tests and callers can read the rewritten
+// version without parsing the whole manifest twice.
+func importMetaField(raw []byte, key string) json.RawMessage {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil {
+		return nil
+	}
+	return fields[key]
+}
+
+func buildImportedMetaRaw(sourceUnit *verifiedUnit, source *webBackendState, targetUnit *catalog.Unit) ([]byte, *storage.Error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(sourceUnit.metaRaw, &fields); err != nil {
+		return nil, integrityError("source meta.json is invalid: %v", err)
+	}
+	var nextVersion uint64 = 1
+	if targetUnit != nil {
+		nextVersion = targetUnit.Version + 1
+	}
+	fields["version"], _ = json.Marshal(nextVersion)
+	if targetUnit != nil {
+		fields["previous_version"], _ = json.Marshal(targetUnit.Version)
+	} else {
+		delete(fields, "previous_version")
+	}
+	fields["device_id"], _ = json.Marshal("web-import")
+	importedAt := time.Now().UTC().Format(time.RFC3339)
+	fields["updated_at"], _ = json.Marshal(importedAt)
+	provenance := map[string]any{
+		"library_id":     source.cfg.ID,
+		"library_name":   source.cfg.Name,
+		"version":        sourceUnit.doc.Version,
+		"meta_sha256":    sha256Hex(sourceUnit.metaRaw),
+		"aggregate_hash": sourceUnit.doc.AggregateHash,
+		"imported_at":    importedAt,
+	}
+	fields["imported_from"], _ = json.Marshal(provenance)
+	raw, err := json.Marshal(fields)
+	if err != nil {
+		return nil, &storage.Error{Status: http.StatusInternalServerError, Code: "io", Message: err.Error()}
+	}
+	return raw, nil
 }
 
 func lockSyncPair(source, target *webBackendState) func() {
@@ -605,32 +732,4 @@ func lockSyncPair(source, target *webBackendState) func() {
 		second.writeMu.Unlock()
 		first.writeMu.Unlock()
 	}
-}
-
-func copySyncUnit(source, target *webBackendState, unit catalog.Unit, destDir string) (int64, *storage.Error) {
-	meta, err := source.cfg.Backend.Get(path.Join(unit.Path, catalog.MetaName))
-	if err != nil {
-		return 0, err
-	}
-	if _, err := target.cfg.Backend.Mkdir(destDir); err != nil {
-		return 0, err
-	}
-	var total int64
-	for _, file := range unit.Files {
-		if file.Name == "" || file.Name == catalog.MetaName || path.Base(file.Name) != file.Name {
-			return total, &storage.Error{Status: 409, Code: "conflict", Message: "source unit has an invalid file name"}
-		}
-		data, getErr := source.cfg.Backend.Get(path.Join(unit.Path, file.Name))
-		if getErr != nil {
-			return total, getErr
-		}
-		if _, putErr := target.cfg.Backend.Put(path.Join(destDir, file.Name), data); putErr != nil {
-			return total, putErr
-		}
-		total += int64(len(data))
-	}
-	if _, putErr := target.cfg.Backend.Put(path.Join(destDir, catalog.MetaName), meta); putErr != nil {
-		return total, putErr
-	}
-	return total, nil
 }

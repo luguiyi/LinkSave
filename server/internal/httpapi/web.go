@@ -265,8 +265,13 @@ func (s *Server) handleWebLibraryScoped(w http.ResponseWriter, r *http.Request) 
 	}
 	parts := strings.Split(rest, "/")
 	id := parts[0]
-	if _, ok := s.libraryForRequest(r, id); !ok {
+	state, ok := s.libraryForRequest(r, id)
+	if !ok {
 		writeError(w, http.StatusNotFound, "library_not_found", "library not found")
+		return
+	}
+	if recoverErr := s.ensureBackendRecovered(state); recoverErr != nil {
+		writeError(w, http.StatusInternalServerError, "io", "recover interrupted transactions: "+recoverErr.Error())
 		return
 	}
 	scoped := requestWithBackend(r, id)
@@ -295,8 +300,34 @@ func (s *Server) handleWebLibraryScoped(w http.ResponseWriter, r *http.Request) 
 		s.handleWebTrash(w, scoped)
 	case "trash/download":
 		s.handleWebTrashDownload(w, scoped)
+	case "trash/restore":
+		s.handleWebTrashRestore(w, scoped, state)
 	case "sync":
 		s.handleWebLibrarySync(w, scoped, id)
+	case "history":
+		s.handleWebHistory(w, scoped, state)
+	case "history/restore":
+		s.handleWebHistoryRestore(w, scoped, state)
+	case "history/pin":
+		s.handleWebHistoryPin(w, scoped, state)
+	case "history/prune":
+		s.handleWebHistoryPrune(w, scoped, state)
+	case "verify":
+		s.handleWebVerify(w, scoped, state)
+	case "conflicts":
+		s.handleWebConflicts(w, scoped, state)
+	case "conflicts/restore":
+		s.handleWebConflictRestore(w, scoped, state)
+	case "export":
+		s.handleWebExport(w, scoped, state)
+	case "import":
+		s.handleWebImport(w, scoped, state)
+	case "audit":
+		s.handleWebAudit(w, scoped, state)
+	case "local-conflicts/inspect":
+		s.handleWebLocalConflictInspect(w, scoped, state)
+	case "local-conflicts/restore":
+		s.handleWebLocalConflictRestore(w, scoped, state)
 	default:
 		writeError(w, http.StatusNotFound, "not_found", "unknown library endpoint")
 	}
@@ -317,6 +348,10 @@ func (s *Server) selectWebBackend(w http.ResponseWriter, r *http.Request) (*webB
 	}
 	if !s.canAccessLibrary(user, state) {
 		writeError(w, http.StatusNotFound, "library_not_found", "library not found")
+		return nil, false
+	}
+	if recoverErr := s.ensureBackendRecovered(state); recoverErr != nil {
+		writeError(w, http.StatusInternalServerError, "io", "recover interrupted transactions: "+recoverErr.Error())
 		return nil, false
 	}
 	return state, true
@@ -382,7 +417,7 @@ func (s *Server) handleWebOverview(w http.ResponseWriter, r *http.Request) {
 		"version":      Version,
 		"root":         backend.cfg.Backend.Root(),
 		"namespace":    s.webNamespace(backend, games),
-		"auth":         s.username != "",
+		"auth":         s.authenticationEnabled(),
 		"max_body":     backend.cfg.Backend.MaxBody(),
 		"layout":       layout,
 		"stats":        summary.Stats,
@@ -520,7 +555,30 @@ func (s *Server) handleWebGameDelete(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "game not found")
 		return
 	}
-	trashed, removeErr := s.moveToTrash(backend, game.Dir)
+	record := trashRecord{
+		GameName:  game.Game,
+		Platform:  game.Platform,
+		RomSHA256: game.RomSHA256,
+		Reason:    "web_delete_game",
+		Operator:  "web",
+	}
+	for _, unit := range game.Units {
+		suffix := strings.TrimPrefix(unit.Path, game.Dir+"/")
+		child := trashChildRecord{
+			Path:       suffix,
+			Kind:       unit.Kind,
+			Scope:      unit.Scope,
+			Version:    unit.Version,
+			DeviceID:   unit.DeviceID,
+			MetaSHA256: sha256Hex(unit.Meta),
+			FileCount:  len(unit.Files),
+			TotalBytes: unit.Bytes,
+		}
+		record.Children = append(record.Children, child)
+		record.Verified = record.Verified || (len(unit.Meta) > 0 && len(unit.Files) > 0)
+	}
+	record.Verified = len(record.Children) > 0 && record.Verified
+	trashed, removeErr := s.moveToTrashWithRecord(backend, game.Dir, record)
 	if removeErr != nil {
 		writeStoreError(w, removeErr)
 		return
@@ -609,7 +667,22 @@ func (s *Server) handleWebUnit(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "io", "unit path is outside the game directory")
 		return
 	}
-	trashed, removeErr := s.moveToTrash(backend, target.Path)
+	record := trashRecord{
+		GameName:   game.Game,
+		Platform:   game.Platform,
+		RomSHA256:  game.RomSHA256,
+		Unit:       target.Kind,
+		Scope:      target.Scope,
+		Version:    target.Version,
+		DeviceID:   target.DeviceID,
+		FileCount:  len(target.Files),
+		TotalBytes: target.Bytes,
+		Reason:     "web_delete_unit",
+		Operator:   "web",
+		MetaSHA256: sha256Hex(target.Meta),
+		Verified:   len(target.Meta) > 0 && len(target.Files) > 0,
+	}
+	trashed, removeErr := s.moveToTrashWithRecord(backend, target.Path, record)
 	if removeErr != nil {
 		writeStoreError(w, removeErr)
 		return

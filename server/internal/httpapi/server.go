@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -86,9 +87,11 @@ type Config struct {
 }
 
 type webBackendState struct {
-	cfg     WebBackendConfig
-	catalog *catalog.Catalog
-	writeMu sync.Mutex
+	cfg       WebBackendConfig
+	catalog   *catalog.Catalog
+	writeMu   sync.Mutex
+	recoverMu sync.Mutex
+	recovered bool
 }
 
 // Server implements http.Handler.
@@ -116,6 +119,9 @@ type Server struct {
 	webDefault  string
 	webDAVOpMu  sync.Mutex
 
+	objectTxMu sync.Mutex
+	objectTxs  map[string]*objectUploadTx
+
 	loginMu       sync.Mutex
 	loginFailures map[string]loginFailure
 }
@@ -137,6 +143,7 @@ func New(cfg Config) *Server {
 		webDAVIndexDir: strings.TrimSpace(cfg.WebDAVIndexDir),
 		localStores:    map[string]*storage.Store{"local": cfg.Store},
 		webBackends:    map[string]*webBackendState{},
+		objectTxs:      map[string]*objectUploadTx{},
 		loginFailures:  map[string]loginFailure{},
 	}
 	if len(cfg.WebBackends) == 0 {
@@ -222,6 +229,16 @@ func New(cfg Config) *Server {
 	}))
 	s.mux.HandleFunc("/v1/objects/move", s.authAPI(s.handleMove))
 	s.registerWebRoutes()
+	// A process may have died between moving the old unit aside and publishing
+	// the staged replacement. Recover before serving any reads or writes so a
+	// request never observes a half-committed game.
+	for _, id := range s.webOrder {
+		if state := s.webBackends[id]; state != nil {
+			if recoverErr := s.ensureBackendRecovered(state); recoverErr != nil && s.logger != nil {
+				s.logger.Printf("web: startup recovery for %s deferred: %v", id, recoverErr)
+			}
+		}
+	}
 	return s
 }
 
@@ -341,6 +358,14 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleObject(w http.ResponseWriter, r *http.Request) {
+	if state := s.objectBackendState(r); state != nil {
+		if recoverErr := s.ensureBackendRecovered(state); recoverErr != nil {
+			writeError(w, http.StatusInternalServerError, "io", "recover interrupted transactions: "+recoverErr.Error())
+			return
+		}
+		state.writeMu.Lock()
+		defer state.writeMu.Unlock()
+	}
 	path := r.URL.Query().Get("path")
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
@@ -406,9 +431,13 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request, path string)
 	writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
 }
 
-func (s *Server) handlePut(w http.ResponseWriter, r *http.Request, path string) {
+func (s *Server) handlePut(w http.ResponseWriter, r *http.Request, rel string) {
 	store, index, ok := s.requireObjectStore(w, r)
 	if !ok {
+		return
+	}
+	if isProtectedActiveObjectPut(store, rel) {
+		writeError(w, http.StatusConflict, "use_atomic_move", "direct writes to an active save unit are not allowed; upload a temporary file and MOVE it into place")
 		return
 	}
 	limit := store.MaxBody()
@@ -423,12 +452,26 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request, path string) 
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
-	created, putErr := store.Put(path, data)
+	target := rel
+	isTemp := false
+	if base := path.Base(rel); safeRelativePath(rel) {
+		if _, _, ok := splitObjectTempName(base); ok {
+			target = hiddenObjectTempPath(path.Dir(rel), base)
+			isTemp = true
+			if _, mkErr := store.Mkdir(path.Dir(target)); mkErr != nil {
+				writeStoreError(w, mkErr)
+				return
+			}
+		}
+	}
+	created, putErr := store.Put(target, data)
 	if putErr != nil {
 		writeStoreError(w, putErr)
 		return
 	}
-	s.markStoreIndexDirty(index)
+	if !isTemp {
+		s.markStoreIndexDirty(index)
+	}
 	if created {
 		w.WriteHeader(http.StatusCreated)
 	} else {
@@ -436,12 +479,29 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request, path string) 
 	}
 }
 
-func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request, path string) {
+func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request, rel string) {
 	store, index, ok := s.requireObjectStore(w, r)
 	if !ok {
 		return
 	}
-	deleted, err := store.Delete(path)
+	if safeRelativePath(rel) {
+		if base := path.Base(rel); base != "" {
+			if _, _, isTemp := splitObjectTempName(base); isTemp {
+				deleted, err := store.RemoveTree(hiddenObjectTempPath(path.Dir(rel), base))
+				if err != nil {
+					writeStoreError(w, err)
+					return
+				}
+				if !deleted {
+					writeError(w, http.StatusNotFound, "not_found", "object not found")
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+		}
+	}
+	deleted, err := store.Delete(rel)
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -458,6 +518,14 @@ func (s *Server) handleMkdir(w http.ResponseWriter, r *http.Request, path string
 	if r.Method != http.MethodPost {
 		methodNotAllowed(w, "POST")
 		return
+	}
+	if state := s.objectBackendState(r); state != nil {
+		if recoverErr := s.ensureBackendRecovered(state); recoverErr != nil {
+			writeError(w, http.StatusInternalServerError, "io", "recover interrupted transactions: "+recoverErr.Error())
+			return
+		}
+		state.writeMu.Lock()
+		defer state.writeMu.Unlock()
 	}
 	store, index, ok := s.requireObjectStore(w, r)
 	if !ok {
@@ -481,6 +549,15 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
 		methodNotAllowed(w, "POST")
 		return
 	}
+	state := s.objectBackendState(r)
+	if state != nil {
+		if recoverErr := s.ensureBackendRecovered(state); recoverErr != nil {
+			writeError(w, http.StatusInternalServerError, "io", "recover interrupted transactions: "+recoverErr.Error())
+			return
+		}
+		state.writeMu.Lock()
+		defer state.writeMu.Unlock()
+	}
 	store, index, ok := s.requireObjectStore(w, r)
 	if !ok {
 		return
@@ -494,6 +571,9 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
 	decoder := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
 	if err := decoder.Decode(&request); err != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
+		return
+	}
+	if state != nil && s.tryAtomicObjectMove(w, state, store, index, request.From, request.To) {
 		return
 	}
 	moved, err := store.Move(request.From, request.To, request.Overwrite)

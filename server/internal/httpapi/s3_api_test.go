@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"net/http"
@@ -190,12 +191,29 @@ func (f *fakeS3) handle(w http.ResponseWriter, r *http.Request) {
 		f.files[key] = data
 		w.WriteHeader(http.StatusOK)
 	case http.MethodDelete:
-		if _, ok := r.URL.Query()["delete"]; ok {
-			writeS3Error(w, http.StatusNotImplemented, "NotImplemented")
-			return
-		}
 		delete(f.files, key)
 		w.WriteHeader(http.StatusNoContent)
+	case http.MethodPost:
+		if _, ok := r.URL.Query()["delete"]; !ok {
+			writeS3Error(w, http.StatusBadRequest, "InvalidRequest")
+			return
+		}
+		var deleteRequest struct {
+			Objects []struct {
+				Key string `xml:"Key"`
+			} `xml:"Object"`
+		}
+		body, _ := io.ReadAll(r.Body)
+		if err := xml.Unmarshal(body, &deleteRequest); err != nil {
+			writeS3Error(w, http.StatusBadRequest, "MalformedXML")
+			return
+		}
+		for _, object := range deleteRequest.Objects {
+			delete(f.files, object.Key)
+		}
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprint(w, `<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"></DeleteResult>`)
 	default:
 		writeS3Error(w, http.StatusBadRequest, "InvalidRequest")
 	}

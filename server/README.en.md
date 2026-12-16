@@ -23,7 +23,7 @@ client sync path.
 
 - API version: `v1` (independent of LinkSave's CLI `protocol: 1`)
 - Base URL: `http://host:port/v1`
-- Authentication: HTTP Basic when `-username` is configured; otherwise open
+- Authentication: HTTP Basic when `-username` is configured, session login with `-users-db`, or loopback-only anonymous when neither is set
 - OpenAPI: [api/openapi.yaml](api/openapi.yaml)
 - Storage layout: LinkSave's V2 layout (`layout: 2`, `meta.json` schema 2) is
   stored as ordinary files under `-root`
@@ -133,16 +133,21 @@ administrator-owned:
 - The console uses a library overview plus per-library pages; there is no global
   backend switch. The HTTP API v1 (`/v1/objects`) always operates on the local
   `-root`.
-- **Sync saves** on a library card copies selected units' `meta.json` and payload
-  files to another library. Existing units are compared by file set, size and
-  SHA-256 (not by `meta.json` version/updated_at): identical files are skipped;
-  differing files show target version/update time/diffs and can be overwritten
-  after moving the old target unit into the target's `.linksave-trash/`. The
-  target must have a `layout.json` and must not be read-only; the source may be
-  read-only. Sync never deletes source data.
-- Sync options return `target_version`, `target_updated_at`, `identical`,
-  `different` and `diffs`. Each POST item may set `"overwrite": true`; without
-  that flag the server refuses to overwrite a differing target unit.
+- **Sync saves** on a library card validates the source file set, sizes and
+  actual payload SHA-256, stages the replacement in the target library's hidden
+  transaction area, and verifies the target copy before switching. Only after
+  every check passes is the old target unit moved into `.linksave-trash/`.
+  Interrupting or failing any step leaves the old version directly readable.
+  Identical files are skipped; differing files show target version/update
+  time/diffs. The target must have a `layout.json` and must not be read-only.
+- Sync options return each unit's `source_revision`, `target_revision`,
+  `target_version`, `target_updated_at`, `identical`, `different` and `diffs`.
+  Every POST item must carry the previewed `source_revision` and
+  `target_revision` (empty string when the target is absent) plus an explicit
+  `"overwrite": true` to replace different content. If either side changed
+  before confirmation, the request returns `409 stale_confirmation` without
+  writing or moving anything. Any failed item yields HTTP `207`, top-level
+  `ok=false` and per-item `failed` details.
 - Uploads are limited to LinkSave saves: `.sav` for battery saves, `.state` or
   a linkSlot ring zip (`resume.state` plus timestamped `.state`/`.png`) for save
   states. The server validates schema/paths and regenerates `meta.json` with a
@@ -150,6 +155,16 @@ administrator-owned:
 - Deletes/replacements move the old unit to the hidden trash. This is not a
   tombstone: a device that still has a local save may push it back on its next
   sync.
+- Each unit in game details has a **History & recovery** dialog: list immutable
+  snapshots, pin/unpin versions, restore a historical version or a verified
+  cloud conflict backup as a new version, and prune unpinned snapshots while
+  keeping the latest verified version. Save-state snapshots whose core/state
+  format is incompatible with the current unit are marked and cannot be restored.
+- For disaster recovery, `GET /v1/web/libraries/{id}/export` produces a ZIP of
+  active saves, history snapshots, cloud conflict backups and layout;
+  `POST .../import` restores it into an empty library (1 GiB limit, verifies
+  every unit and rolls back on failure). Trash and transaction/temp directories
+  are excluded; keep exported archives on a different disk or account.
 
 ### S3-compatible libraries (`kind: "s3"`)
 
@@ -239,16 +254,18 @@ linksave-server \
 - Without `-users-db`, the v0.3.4 single-admin/Basic behavior is preserved.
 
 Authentication in the legacy single-admin mode remains Basic: with `-username`
-set, both the console and the API require credentials; without it the console is
-anonymous and should only be exposed on a trusted network. Delete requests
+set, both the console and the API require credentials; without it anonymous
+access is allowed only on loopback. Non-loopback listeners require
+authentication unless `-allow-anonymous` is explicitly supplied. Delete requests
 must carry `X-LinkSave-Web: 1` (the page sends it automatically) so a cross-site
 request cannot delete saves through cached credentials. Deletes are
 irreversible; keep a backup.
 
-> The server now listens on `0.0.0.0:8788` by default, so it is reachable from
-> the LAN. Without `-username` there is no authentication: anyone who can reach
-> the port can read, modify or delete saves. Always set credentials, or pass
-> `-listen 127.0.0.1:8788` for local-only use.
+> The server listens on `127.0.0.1:8788` by default. For LAN/container access,
+> pass `-listen 0.0.0.0:8788` together with `-username`/`-password` or
+> `-users-db`; otherwise startup is refused. Anonymous non-loopback service
+> requires the explicit `-allow-anonymous` (or
+> `LINKSAVE_SERVER_ALLOW_ANONYMOUS=true`) switch and logs a warning.
 
 The LinkSave client's `remote_root` (for example `/linksave`) is a client-side
 namespace: the server looks for `layout.json` in `-root`, one level down, then
@@ -289,16 +306,16 @@ export LINKSAVE_SERVER_PASSWORD='change-me'
 ```
 
 The example explicitly uses `-listen 127.0.0.1:8788` for local-only access. When
-`-listen` is omitted the default is **`0.0.0.0:8788`**, reachable from the LAN;
-always configure `-username`/`-password` in that case.
+`-listen` is omitted the default is also `127.0.0.1:8788`; a non-loopback
+listener requires credentials (or an explicit anonymous opt-in).
 
 Flags / environment:
 
 | Flag | Environment | Default |
 |---|---|---|
-| `-listen` | `LINKSAVE_SERVER_LISTEN` | `0.0.0.0:8788` |
+| `-listen` | `LINKSAVE_SERVER_LISTEN` | `127.0.0.1:8788` |
 | `-root` | `LINKSAVE_SERVER_ROOT` | `./linksave-data` |
-| `-username` | `LINKSAVE_SERVER_USERNAME` | empty (auth disabled) |
+| `-username` | `LINKSAVE_SERVER_USERNAME` | empty (loopback-only anonymous unless explicitly allowed) |
 | `-password` | `LINKSAVE_SERVER_PASSWORD` | empty |
 | `-max-body` | `LINKSAVE_SERVER_MAX_BODY` | `67108864` (64 MiB) |
 | `-tls-cert` | `LINKSAVE_SERVER_CERT` | empty |
@@ -308,6 +325,7 @@ Flags / environment:
 | `-backends` | `LINKSAVE_SERVER_BACKENDS` | empty; compatibility alias for `-libraries` |
 | `-users-db` | `LINKSAVE_SERVER_USERS_DB` | empty; enables multi-user web login |
 | `-users-root` | `LINKSAVE_SERVER_USERS_ROOT` | empty; defaults to `<users-db dir>/users` |
+| `-allow-anonymous` | `LINKSAVE_SERVER_ALLOW_ANONYMOUS` | `false`; explicit anonymous read/write on non-loopback listens |
 
 `-tls-cert` and `-tls-key` must be supplied together. For a LAN or public
 deployment, put the server behind a TLS terminator or use these flags and

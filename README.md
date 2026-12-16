@@ -11,6 +11,7 @@ LinkSave 是一个**前端无关的存档同步 CLI**。它把一组游戏存档
 - 快速接入：[docs/QUICKSTART.md](docs/QUICKSTART.md)
 - 机器接口：[docs/PROTOCOL.md](docs/PROTOCOL.md)
 - 配置说明：[docs/CONFIG.md](docs/CONFIG.md)
+- 恢复、灾备与兼容矩阵：[docs/RECOVERY.md](docs/RECOVERY.md)
 - 下载：<https://github.com/luguiyi/LinkSave/releases>
 
 ## 版本线
@@ -98,6 +99,10 @@ platform + (emulator|scope) + game + ROM 全文件 SHA-256
 | `linksave version [--json]` | 版本、协议号与 `features` 能力列表 |
 | `linksave resolve … [--json]` | 解析单元身份、本地路径与云端路径；不联网、不写盘 |
 | `linksave status … [--offline] [--json]` | 只读对比本地/云端；`--offline` 只读缓存 |
+| `linksave verify … [--only state\|sav] [--json]` | 只读下载云端活动单元并逐文件校验实际大小与 SHA-256，不修改数据 |
+| `linksave history … [--only state\|sav] [--json]` | 列出云端 `.linksave-history.*`/`.conflict.*` 备份及本机 `.conflict.*` 冲突副本及其完整性；本机 `sav` 与 `state` 冲突副本均标记可恢复 |
+| `linksave restore … --snapshot <目录名> [--only state\|sav] [--json]` | 校验所选云端历史/冲突备份，将恢复前当前版另存历史，并以新版本发布恢复内容；加 `--local` 可恢复本机冲突副本（电池档 `.conflict.*.sav` 或即时存档目录 `.conflict.*`，均先备份当前本地档） |
+| `linksave conflicts export … --out <恢复包.tar> [--only state\|sav] [--json]` | 校验并打包本机完整 `.conflict.*` 副本为可移植 TAR，供 Web“历史与恢复”上传查看并恢复为云端新版本 |
 | `linksave sync … [--json]` | 智能双向同步；冲突时退出码 2 |
 | `linksave push` / `pull … [--json]` | 单方向；默认 `state`，可用 `--only <unit>` 指定单元 |
 | `linksave config init\|show\|set …` | 生成/查看/修改配置 |

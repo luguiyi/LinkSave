@@ -675,6 +675,21 @@ fn sync_resolve_upload_backs_up_cloud_then_overwrites() {
             .unwrap(),
         b"cloud-old"
     );
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &harness
+            .dav
+            .file(&format!("{backup_dir}/.linksave-conflict.json"))
+            .expect("backup manifest must be stored"),
+    )
+    .unwrap();
+    assert_eq!(manifest["schema"], 1);
+    assert_eq!(manifest["complete"], true);
+    assert_eq!(manifest["unit_version"], 2);
+    assert_eq!(manifest["files"]["resume.state"]["status"], "verified");
+    assert_eq!(
+        manifest["files"]["resume.state"]["sha256"],
+        hash::sha256_hex(b"cloud-old")
+    );
 
     // The overwrite actually happened.
     let meta = Meta::parse(&harness.dav.file(&harness.remote_meta_path(&unit)).unwrap()).unwrap();
@@ -752,6 +767,148 @@ fn sync_resolve_upload_works_for_forked_conflict() {
             .file(&harness.remote_path(&unit, "resume.state"))
             .unwrap(),
         b"local"
+    );
+}
+
+#[test]
+fn cloud_conflict_backups_in_same_second_are_unique_and_verified() {
+    let harness = Harness::new("conflict-unique");
+    let unit = harness.unit();
+    harness.seed_local(&unit, &[("resume.state", b"local-v1".as_slice())]);
+    harness.seed_remote(
+        &unit,
+        &[("resume.state", b"cloud-old".as_slice())],
+        2,
+        "other-dev",
+    );
+    let first = harness.push(PushOptions {
+        force: true,
+        ..PushOptions::default()
+    });
+    assert_eq!(first.outcome.result(), ResultKind::Ok, "{}", first.stderr);
+    harness.seed_local(&unit, &[("resume.state", b"local-v2".as_slice())]);
+    let second = harness.push(PushOptions {
+        force: true,
+        ..PushOptions::default()
+    });
+    assert_eq!(second.outcome.result(), ResultKind::Ok, "{}", second.stderr);
+
+    let dirs = harness.remote_conflict_dirs(&unit);
+    assert_eq!(dirs.len(), 2, "backups: {dirs:?}");
+    assert_ne!(dirs[0], dirs[1], "same-second backups must not collide");
+    for dir in &dirs {
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &harness
+                .dav
+                .file(&format!("{dir}/.linksave-conflict.json"))
+                .unwrap_or_else(|| panic!("manifest missing for {dir}")),
+        )
+        .unwrap();
+        assert_eq!(manifest["complete"], true, "manifest for {dir}: {manifest}");
+        assert_eq!(
+            manifest["files"]["resume.state"]["status"], "verified",
+            "manifest for {dir}: {manifest}"
+        );
+        let backed_up = harness.dav.file(&format!("{dir}/resume.state")).unwrap();
+        assert_eq!(
+            manifest["files"]["resume.state"]["sha256"],
+            hash::sha256_hex(&backed_up)
+        );
+    }
+}
+
+#[test]
+fn cloud_conflict_backup_marks_corrupt_source_incomplete() {
+    let harness = Harness::new("conflict-incomplete");
+    let unit = harness.unit();
+    harness.seed_local(&unit, &[("resume.state", b"local-v1".as_slice())]);
+    harness.seed_remote(
+        &unit,
+        &[("resume.state", b"cloud-old".as_slice())],
+        2,
+        "other-dev",
+    );
+    let remote_state = harness.remote_path(&unit, "resume.state");
+    harness.dav.insert_file(&remote_state, b"tampered!");
+
+    let result = harness.push(PushOptions {
+        force: true,
+        ..PushOptions::default()
+    });
+    assert_eq!(result.outcome.result(), ResultKind::Ok, "{}", result.stderr);
+    let dirs = harness.remote_conflict_dirs(&unit);
+    assert_eq!(dirs.len(), 1, "backups: {dirs:?}");
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &harness
+            .dav
+            .file(&format!("{}/.linksave-conflict.json", dirs[0]))
+            .expect("manifest must be written even for an incomplete backup"),
+    )
+    .unwrap();
+    assert_eq!(manifest["complete"], false, "{manifest}");
+    assert_eq!(manifest["files"]["resume.state"]["status"], "corrupt");
+    assert!(manifest["incomplete_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item.as_str().unwrap_or("").contains("resume.state")));
+    assert!(
+        !harness.dav.has_file(&format!("{}/resume.state", dirs[0])),
+        "corrupt bytes must not be stored as if they were verified"
+    );
+}
+
+#[test]
+fn normal_upload_preserves_verified_history_snapshot() {
+    let harness = Harness::new("normal-history");
+    let unit = harness.unit();
+    harness.seed_local(&unit, &[("resume.state", b"local-v1".as_slice())]);
+    let first = harness.push(PushOptions::default());
+    assert_eq!(first.outcome.result(), ResultKind::Ok, "{}", first.stderr);
+
+    harness.seed_local(&unit, &[("resume.state", b"local-v2".as_slice())]);
+    let second = harness.push(PushOptions::default());
+    assert_eq!(second.outcome.result(), ResultKind::Ok, "{}", second.stderr);
+    assert_eq!(second.outcome.version(), Some(2));
+    assert!(second.outcome.conflict_path().is_none());
+
+    let manifests: Vec<String> = harness
+        .dav
+        .file_names()
+        .into_iter()
+        .filter(|path| {
+            path.contains("/.linksave-history.") && path.ends_with("/.linksave-conflict.json")
+        })
+        .collect();
+    assert_eq!(manifests.len(), 1, "manifests: {manifests:?}");
+    let history_dir = manifests[0].trim_end_matches("/.linksave-conflict.json");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&harness.dav.file(&manifests[0]).unwrap()).unwrap();
+    assert_eq!(manifest["kind"], "linksave-history-snapshot");
+    assert_eq!(manifest["complete"], true);
+    assert_eq!(manifest["unit_version"], 1);
+    assert_eq!(manifest["files"]["resume.state"]["status"], "verified");
+    let old_meta = Meta::parse(
+        &harness
+            .dav
+            .file(&format!("{history_dir}/meta.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(old_meta.version, 1);
+    assert_eq!(
+        harness
+            .dav
+            .file(&format!("{history_dir}/resume.state"))
+            .unwrap(),
+        b"local-v1"
+    );
+    assert_eq!(
+        harness
+            .dav
+            .file(&harness.remote_path(&unit, "resume.state"))
+            .unwrap(),
+        b"local-v2"
     );
 }
 
@@ -1164,6 +1321,7 @@ fn sync_full_reuploads_whole_unit_when_pushing() {
         .put_paths()
         .into_iter()
         .skip(puts_before)
+        .filter(|path| !path.contains("/.linksave-history."))
         .collect();
     assert_eq!(puts.len(), 3, "resume + unchanged state + meta: {puts:?}");
     assert!(puts

@@ -45,6 +45,10 @@ func (s *Server) legacyUser() *auth.User {
 	return &auth.User{Username: name, DisplayName: name, Role: auth.RoleAdmin, Enabled: true}
 }
 
+func (s *Server) authenticationEnabled() bool {
+	return s.users != nil || strings.TrimSpace(s.username) != ""
+}
+
 func (s *Server) legacyBasicOK(r *http.Request) bool {
 	if s.username == "" {
 		return true
@@ -157,6 +161,18 @@ func (s *Server) objectStore(r *http.Request) (*storage.Store, *indexdb.Index) {
 		return nil, nil
 	}
 	return store, state.cfg.Index
+}
+
+func (s *Server) objectBackendState(r *http.Request) *webBackendState {
+	user := userFromRequest(r)
+	id := "local"
+	if user != nil && user.Role != auth.RoleAdmin {
+		id = user.LibraryID
+	}
+	s.webMu.RLock()
+	state := s.webBackends[id]
+	s.webMu.RUnlock()
+	return state
 }
 
 func (s *Server) requireObjectStore(w http.ResponseWriter, r *http.Request) (*storage.Store, *indexdb.Index, bool) {

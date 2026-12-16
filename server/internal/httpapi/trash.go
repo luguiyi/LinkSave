@@ -21,6 +21,33 @@ const trashRoot = ".linksave-trash"
 type trashRecord struct {
 	Original  string `json:"original"`
 	DeletedAt string `json:"deleted_at"`
+
+	GameName   string `json:"game_name,omitempty"`
+	Platform   string `json:"platform,omitempty"`
+	RomSHA256  string `json:"rom_sha256,omitempty"`
+	Unit       string `json:"unit,omitempty"`
+	Scope      string `json:"scope,omitempty"`
+	Version    uint64 `json:"version,omitempty"`
+	DeviceID   string `json:"device_id,omitempty"`
+	FileCount  int    `json:"file_count,omitempty"`
+	TotalBytes int64  `json:"total_bytes,omitempty"`
+	Reason     string `json:"reason,omitempty"`
+	Operator   string `json:"operator,omitempty"`
+	MetaSHA256 string `json:"meta_sha256,omitempty"`
+	Verified   bool   `json:"verified,omitempty"`
+
+	Children []trashChildRecord `json:"children,omitempty"`
+}
+
+type trashChildRecord struct {
+	Path       string `json:"path"`
+	Kind       string `json:"kind,omitempty"`
+	Scope      string `json:"scope,omitempty"`
+	Version    uint64 `json:"version,omitempty"`
+	DeviceID   string `json:"device_id,omitempty"`
+	MetaSHA256 string `json:"meta_sha256,omitempty"`
+	FileCount  int    `json:"file_count,omitempty"`
+	TotalBytes int64  `json:"total_bytes,omitempty"`
 }
 
 func newTrashBase() string {
@@ -35,6 +62,10 @@ func newTrashBase() string {
 }
 
 func (s *Server) moveToTrash(backend *webBackendState, rel string) (string, *storage.Error) {
+	return s.moveToTrashWithRecord(backend, rel, trashRecord{Original: rel})
+}
+
+func (s *Server) moveToTrashWithRecord(backend *webBackendState, rel string, record trashRecord) (string, *storage.Error) {
 	base := newTrashBase()
 	destination := path.Join(base, rel)
 	if _, err := backend.cfg.Backend.Mkdir(path.Dir(destination)); err != nil {
@@ -47,14 +78,13 @@ func (s *Server) moveToTrash(backend *webBackendState, rel string) (string, *sto
 	if !moved {
 		return "", &storage.Error{Status: 404, Code: "not_found", Message: "object not found"}
 	}
-	record, marshalErr := json.Marshal(trashRecord{
-		Original:  rel,
-		DeletedAt: time.Now().UTC().Format(time.RFC3339),
-	})
+	record.Original = rel
+	record.DeletedAt = time.Now().UTC().Format(time.RFC3339)
+	encoded, marshalErr := json.Marshal(record)
 	if marshalErr == nil {
 		// The sidecar is best-effort: the original path is also recoverable
 		// from the trash tree when this write fails.
-		_, _ = backend.cfg.Backend.Put(path.Join(base, "trash.json"), record)
+		_, _ = backend.cfg.Backend.Put(path.Join(base, "trash.json"), encoded)
 	}
 	return destination, nil
 }
@@ -193,11 +223,25 @@ func (s *Server) handleWebTrashList(w http.ResponseWriter, r *http.Request, back
 			_ = json.Unmarshal(raw, &record)
 		}
 		out = append(out, map[string]any{
-			"id":         id,
-			"path":       path.Join(trashRoot, id),
-			"original":   record.Original,
-			"deleted_at": record.DeletedAt,
-			"modified":   entry.Modified,
+			"id":          id,
+			"path":        path.Join(trashRoot, id),
+			"original":    record.Original,
+			"deleted_at":  record.DeletedAt,
+			"modified":    entry.Modified,
+			"game_name":   record.GameName,
+			"platform":    record.Platform,
+			"rom_sha256":  record.RomSHA256,
+			"unit":        record.Unit,
+			"scope":       record.Scope,
+			"version":     record.Version,
+			"device_id":   record.DeviceID,
+			"file_count":  record.FileCount,
+			"total_bytes": record.TotalBytes,
+			"reason":      record.Reason,
+			"operator":    record.Operator,
+			"meta_sha256": record.MetaSHA256,
+			"verified":    record.Verified,
+			"children":    record.Children,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{

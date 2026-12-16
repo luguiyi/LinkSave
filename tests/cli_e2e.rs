@@ -370,11 +370,21 @@ fn cli_push_full_reuploads_unchanged_files() {
     ]);
     assert_eq!(code, 0, "stderr: {stderr}");
     assert!(stderr.contains("全量模式"), "stderr: {stderr}");
-    let puts: Vec<String> = harness
+    let all_puts: Vec<String> = harness
         .dav
         .put_paths()
         .into_iter()
         .skip(puts_before)
+        .collect();
+    assert!(
+        all_puts
+            .iter()
+            .any(|path| path.contains("/.linksave-history.")),
+        "normal content change must snapshot the old version: {all_puts:?}"
+    );
+    let puts: Vec<String> = all_puts
+        .into_iter()
+        .filter(|path| !path.contains("/.linksave-history."))
         .collect();
     // Both whitelist files (as temp names) plus meta.json.
     assert_eq!(puts.len(), 3, "unexpected uploads: {puts:?}");

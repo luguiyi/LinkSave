@@ -8,6 +8,10 @@
 //! linksave push   --platform GBA --emulator mgba --game "合金弹头" [--rom ROM] [--force] [--full]
 //! linksave pull   --platform GBA --emulator mgba --game "合金弹头" [--rom ROM] [--force] [--full]
 //! linksave status --platform GBA --emulator mgba --game "合金弹头" [--rom ROM]
+//! linksave verify --platform GBA --emulator mgba --game "合金弹头" [--rom ROM] [--only state|sav] [--json]
+//! linksave history --platform GBA --emulator mgba --game "合金弹头" [--rom ROM] [--only state|sav] [--json]
+//! linksave restore --platform GBA --emulator mgba --game "合金弹头" --snapshot <目录名> [--only state|sav] [--json]
+//! linksave conflicts export --platform GBA --emulator mgba --game "合金弹头" --out <恢复包.tar> [--only state|sav] [--json]
 //! linksave resolve --platform GBA --emulator mgba --game "合金弹头" --rom ROM [--json]
 //! ```
 //!
@@ -39,7 +43,12 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const USAGE: &str = "\
 用法：
   linksave resolve --platform GBA --emulator mgba --game <游戏名> [--rom <ROM 路径>] [--json]
-  linksave status  --platform GBA --emulator mgba --game <游戏名> [--rom <ROM 路径>] [--offline] [--json] [--verbose]
+linksave status  --platform GBA --emulator mgba --game <游戏名> [--rom <ROM 路径>] [--offline] [--json] [--verbose]
+linksave verify  --platform GBA --emulator mgba --game <游戏名> [--rom <ROM 路径>] [--only <unit>] [--json] [--verbose]
+linksave history --platform GBA --emulator mgba --game <游戏名> [--rom <ROM 路径>] [--only <unit>] [--json] [--verbose]
+linksave restore --platform GBA --emulator mgba --game <游戏名> --snapshot <云端历史/冲突备份目录名> [--only <unit>] [--json] [--verbose]
+linksave restore ... --local   从本机冲突副本恢复：.conflict.*.sav 电池档或 .conflict.* 即时存档目录
+linksave conflicts export --platform GBA --emulator mgba --game <游戏名> --out <恢复包.tar> [--only <unit>] [--json] [--verbose]
   linksave sync    --platform GBA --emulator mgba --game <游戏名> [--rom <ROM 路径>] [--only <unit>] [--resolve upload|download|state=upload,sav=download] [--expect state=12,sav=7] [--full] [--json] [--verbose]
   linksave push    --platform GBA --emulator mgba --game <游戏名> [--rom <ROM 路径>] [--only <unit>] [--force] [--full] [--json] [--verbose]
   linksave pull    --platform GBA --emulator mgba --game <游戏名> [--rom <ROM 路径>] [--only <unit>] [--force] [--full] [--json] [--verbose]
@@ -87,7 +96,10 @@ pub const USAGE: &str = "\
   --rom <文件>     指定游戏 ROM 文件（按全文件 SHA-256 识别游戏）；省略时在 <root>/<games-root>/<平台>/ 下自动查找与 --game 同名的唯一 ROM
   --rom-sha256 <HEX>  直接给出 ROM 的 SHA-256（前端已有 identity 时跳过全文哈希）；与 --rom 互斥
   --json           stdout 输出 NDJSON（事件 + 一条 result），人类可读文本仍走 stderr
-  --offline        仅 status：只读本地缓存，不联网
+--offline        仅 status：只读本地缓存，不联网
+--snapshot <名称> restore：要恢复的云端 .linksave-history.* 或 .conflict.* 备份目录名
+--local          restore：恢复本机 .conflict.*.sav 或 .conflict.* 即时存档冲突副本（均先校验清单/字节）
+--out <文件>     conflicts export：输出本机冲突恢复包 .tar（供 Web“历史与恢复”上传查看/恢复为云端新版本）
   --verbose        输出详细步骤到 stderr，并写入日志文件（默认 <data-dir>/Logs/linksave.log）
   --resolve <方向>  sync 冲突时强制覆盖：upload=覆盖云端，download=覆盖本地；也可按单元指定 state=...,sav=...（覆盖前自动备份被覆盖方；bare 方向也作用于附加 unit）
   --only <单元>     sync/push/pull 只处理指定单元：state/sav 或 profile 声明的附加 unit
@@ -104,6 +116,14 @@ enum Command {
     Push,
     Pull,
     Status,
+    /// `verify`: re-download and hash every file in the cloud active units.
+    Verify,
+    /// `history`: list verified cloud history/conflict backups for a unit.
+    History,
+    /// `restore`: publish a verified cloud backup directory as a new version.
+    Restore,
+    /// `conflicts export`: package complete local `.conflict.*` copies as a TAR.
+    ConflictsExport,
     Resolve,
     /// `remote batch`: NDJSON cloud I/O for extension binaries.
     RemoteBatch,
@@ -152,6 +172,12 @@ struct ParsedArgs {
     rom_sha256: Option<String>,
     /// `--caller <id>`: private save-state lane identity.
     caller: Option<String>,
+    /// `--snapshot <name>`: cloud history/conflict backup directory for restore.
+    snapshot: Option<String>,
+    /// `--local`: restore a local battery-save `.conflict.*.sav` copy.
+    restore_local: bool,
+    /// `--out <file>`: output archive for `conflicts export`.
+    out: Option<PathBuf>,
     unit: Option<Unit>,
 
     /// `--json`: stdout is newline-delimited JSON (see `output`).
@@ -472,9 +498,14 @@ fn dispatch(
         Command::ProfileShow | Command::ProfileValidate => run_profile(parsed),
         Command::Resolve => run_resolve(parsed, &mut rep),
         Command::RemoteBatch => unreachable!("handled before the reporter"),
-        Command::Push | Command::Pull | Command::Status | Command::Sync => {
-            run_unit(parsed, action, &mut rep)
-        }
+        Command::Push
+        | Command::Pull
+        | Command::Status
+        | Command::Sync
+        | Command::Verify
+        | Command::History
+        | Command::Restore
+        | Command::ConflictsExport => run_unit(parsed, action, &mut rep),
         Command::Help | Command::Version => unreachable!("handled before dispatch"),
     };
     let code = outcome.exit_code();
@@ -488,6 +519,10 @@ fn action_for(command: Command) -> &'static str {
         Command::Push => "push",
         Command::Pull => "pull",
         Command::Status => "status",
+        Command::Verify => "verify",
+        Command::History => "history",
+        Command::Restore => "restore",
+        Command::ConflictsExport => "conflicts",
         Command::Resolve => "resolve",
         Command::RemoteBatch => "remote",
         Command::ConfigInit => "config",
@@ -1181,6 +1216,35 @@ fn run_unit(parsed: &ParsedArgs, action: &'static str, rep: &mut Reporter) -> Ou
             rep,
         ),
         Command::Status => sync::status(&ctx, &config, &unit, parsed.offline, rep),
+        Command::Verify => sync::verify(&ctx, &config, &unit, parsed.only.clone(), rep),
+        Command::History => sync::history(&ctx, &config, &unit, parsed.only.clone(), rep),
+        Command::Restore if parsed.restore_local => sync::restore_local(
+            &ctx,
+            &config,
+            &unit,
+            parsed.only.clone(),
+            parsed.snapshot.as_deref().unwrap_or(""),
+            rep,
+        ),
+        Command::Restore => sync::restore(
+            &ctx,
+            &config,
+            &unit,
+            parsed.only.clone(),
+            parsed.snapshot.as_deref().unwrap_or(""),
+            rep,
+        ),
+        Command::ConflictsExport => sync::export_local_conflicts(
+            &ctx,
+            &config,
+            &unit,
+            parsed.only.clone(),
+            parsed
+                .out
+                .as_deref()
+                .unwrap_or_else(|| std::path::Path::new("")),
+            rep,
+        ),
         Command::Sync => sync::sync(
             &ctx,
             &config,
@@ -1207,6 +1271,22 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
         "push" => Command::Push,
         "pull" => Command::Pull,
         "status" => Command::Status,
+        "verify" => Command::Verify,
+        "history" => Command::History,
+        "restore" => Command::Restore,
+        "conflicts" => {
+            let Some(sub) = iter.next() else {
+                return Err(LinkError::config("conflicts 需要子命令 export"));
+            };
+            match sub.as_str() {
+                "export" => Command::ConflictsExport,
+                other => {
+                    return Err(LinkError::config(format!(
+                        "未知的 conflicts 子命令 {other:?}（支持 export）"
+                    )));
+                }
+            }
+        }
         "resolve" => Command::Resolve,
         "remote" => {
             let Some(sub) = iter.next() else {
@@ -1268,7 +1348,7 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
         "version" | "--version" | "-V" => Command::Version,
         other => {
             return Err(LinkError::config(format!(
-                "未知命令 {other:?}（支持 sync/push/pull/status/net/config/profile）"
+                "未知命令 {other:?}（支持 sync/push/pull/status/verify/resolve/config/profile）"
             )));
         }
     };
@@ -1285,6 +1365,9 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
     let mut rom: Option<PathBuf> = None;
     let mut rom_sha256: Option<String> = None;
     let mut caller: Option<String> = None;
+    let mut snapshot: Option<String> = None;
+    let mut restore_local = false;
+    let mut out: Option<PathBuf> = None;
     let mut label: Option<String> = None;
     let mut platform: Option<String> = None;
     let mut emulator: Option<String> = None;
@@ -1349,6 +1432,9 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
             "--rom" => rom = Some(PathBuf::from(take_value(&mut iter, "--rom")?)),
             "--rom-sha256" => rom_sha256 = Some(take_value(&mut iter, "--rom-sha256")?),
             "--caller" => caller = Some(take_value(&mut iter, "--caller")?),
+            "--snapshot" => snapshot = Some(take_value(&mut iter, "--snapshot")?),
+            "--local" => restore_local = true,
+            "--out" => out = Some(PathBuf::from(take_value(&mut iter, "--out")?)),
             "--platform" => platform = Some(take_value(&mut iter, "--platform")?),
             "--emulator" => emulator = Some(take_value(&mut iter, "--emulator")?),
             "--core-build" => core_build = Some(take_value(&mut iter, "--core-build")?),
@@ -1451,6 +1537,9 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
                     rom: None,
                     rom_sha256: None,
                     caller: None,
+                    snapshot: None,
+                    restore_local: false,
+                    out: None,
                     unit: None,
 
                     config_patch: crate::config::ConfigPatch::default(),
@@ -1494,8 +1583,43 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
     if resolve.is_some() && command != Command::Sync {
         return Err(LinkError::config("--resolve 仅用于 sync"));
     }
-    if only.is_some() && !matches!(command, Command::Sync | Command::Push | Command::Pull) {
-        return Err(LinkError::config("--only 仅用于 sync/push/pull"));
+    if only.is_some()
+        && !matches!(
+            command,
+            Command::Sync
+                | Command::Push
+                | Command::Pull
+                | Command::Verify
+                | Command::History
+                | Command::Restore
+                | Command::ConflictsExport
+        )
+    {
+        return Err(LinkError::config(
+            "--only 仅用于 sync/push/pull/verify/history/restore",
+        ));
+    }
+    if snapshot.is_some() && command != Command::Restore {
+        return Err(LinkError::config("--snapshot 仅用于 restore"));
+    }
+    if restore_local && command != Command::Restore {
+        return Err(LinkError::config("--local 仅用于 restore"));
+    }
+    if out.is_some() && command != Command::ConflictsExport {
+        return Err(LinkError::config("--out 仅用于 conflicts export"));
+    }
+    if command == Command::ConflictsExport
+        && out
+            .as_deref()
+            .map(|path| path.as_os_str().is_empty())
+            .unwrap_or(true)
+    {
+        return Err(LinkError::config(
+            "conflicts export 需要 --out <恢复包.tar>",
+        ));
+    }
+    if command == Command::Restore && snapshot.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        return Err(LinkError::config("restore 需要 --snapshot <备份目录名>"));
     }
     if !expect.is_empty() && command != Command::Sync {
         return Err(LinkError::config("--expect 仅用于 sync"));
@@ -1503,11 +1627,19 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
     if (rom.is_some() || rom_sha256.is_some())
         && !matches!(
             command,
-            Command::Sync | Command::Push | Command::Pull | Command::Status | Command::Resolve
+            Command::Sync
+                | Command::Push
+                | Command::Pull
+                | Command::Status
+                | Command::Resolve
+                | Command::Verify
+                | Command::History
+                | Command::Restore
+                | Command::ConflictsExport
         )
     {
         return Err(LinkError::config(
-            "--rom/--rom-sha256 仅用于 sync/push/pull/status/resolve",
+            "--rom/--rom-sha256 仅用于 sync/push/pull/status/verify/resolve",
         ));
     }
 
@@ -1518,7 +1650,15 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
     }
 
     let unit = match command {
-        Command::Sync | Command::Push | Command::Pull | Command::Status | Command::Resolve => {
+        Command::Sync
+        | Command::Push
+        | Command::Pull
+        | Command::Status
+        | Command::Resolve
+        | Command::Verify
+        | Command::History
+        | Command::Restore
+        | Command::ConflictsExport => {
             let platform = platform
                 .as_deref()
                 .ok_or_else(|| LinkError::config("缺少 --platform 参数"))?;
@@ -1562,7 +1702,7 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
                 || label.is_some()
             {
                 return Err(LinkError::config(
-                    "--platform/--emulator/--core-build/--caller/--scope/--game 仅用于 sync/push/pull/status/resolve",
+            "--platform/--emulator/--core-build/--caller/--scope/--game 仅用于 sync/push/pull/status/verify/resolve",
                 ));
             }
             None
@@ -1592,6 +1732,9 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
         rom,
         rom_sha256,
         caller,
+        snapshot,
+        restore_local,
+        out,
         unit,
         config_patch,
         password_stdin,
@@ -1831,6 +1974,153 @@ mod tests {
             "g",
         ]);
         assert_eq!(parsed.resolve, None);
+    }
+
+    #[test]
+    fn parses_verify_with_optional_unit_filter() {
+        let parsed = parse_ok(&[
+            "verify",
+            "--platform",
+            "GBA",
+            "--emulator",
+            "mgba",
+            "--game",
+            "game",
+            "--only",
+            "sav",
+            "--json",
+        ]);
+        assert_eq!(parsed.command, Command::Verify);
+        assert_eq!(parsed.only, Some(Kind::Sav));
+        assert!(parsed.json);
+        assert!(parse(&[
+            "verify".to_string(),
+            "--platform".to_string(),
+            "GBA".to_string(),
+            "--emulator".to_string(),
+            "mgba".to_string(),
+            "--game".to_string(),
+            "game".to_string(),
+            "--offline".to_string(),
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn parses_history_and_restore_snapshot() {
+        let history = parse_ok(&[
+            "history",
+            "--platform",
+            "GBA",
+            "--emulator",
+            "mgba",
+            "--game",
+            "game",
+            "--only",
+            "sav",
+        ]);
+        assert_eq!(history.command, Command::History);
+        assert_eq!(history.only, Some(Kind::Sav));
+
+        let restore = parse_ok(&[
+            "restore",
+            "--platform",
+            "GBA",
+            "--emulator",
+            "mgba",
+            "--game",
+            "game",
+            "--snapshot",
+            ".linksave-history.2026-10-20_10-00-00-abc",
+        ]);
+        assert_eq!(restore.command, Command::Restore);
+        assert_eq!(
+            restore.snapshot.as_deref(),
+            Some(".linksave-history.2026-10-20_10-00-00-abc")
+        );
+        assert!(parse(&[
+            "restore".to_string(),
+            "--platform".to_string(),
+            "GBA".to_string(),
+            "--emulator".to_string(),
+            "mgba".to_string(),
+            "--game".to_string(),
+            "game".to_string(),
+        ])
+        .is_err());
+        assert!(parse(&[
+            "push".to_string(),
+            "--platform".to_string(),
+            "GBA".to_string(),
+            "--emulator".to_string(),
+            "mgba".to_string(),
+            "--game".to_string(),
+            "game".to_string(),
+            "--snapshot".to_string(),
+            ".conflict.x".to_string(),
+        ])
+        .is_err());
+        let local_restore = parse_ok(&[
+            "restore",
+            "--platform",
+            "GBA",
+            "--emulator",
+            "mgba",
+            "--game",
+            "game",
+            "--snapshot",
+            "/tmp/game.conflict.2026-10-20_10-00-00.sav",
+            "--local",
+        ]);
+        assert_eq!(local_restore.command, Command::Restore);
+        assert!(local_restore.restore_local);
+        let state_restore = parse_ok(&[
+            "restore",
+            "--platform",
+            "GBA",
+            "--emulator",
+            "mgba",
+            "--game",
+            "game",
+            "--snapshot",
+            "/tmp/game.conflict.2026-10-20_10-00-00",
+            "--local",
+            "--only",
+            "state",
+        ]);
+        assert!(state_restore.restore_local);
+        assert_eq!(state_restore.only, Some(Kind::State));
+        let packed = parse_ok(&[
+            "conflicts",
+            "export",
+            "--platform",
+            "GBA",
+            "--emulator",
+            "mgba",
+            "--game",
+            "game",
+            "--out",
+            "local-conflicts.tar",
+            "--only",
+            "sav",
+        ]);
+        assert_eq!(packed.command, Command::ConflictsExport);
+        assert_eq!(
+            packed.out.as_deref(),
+            Some(Path::new("local-conflicts.tar"))
+        );
+        assert_eq!(packed.only, Some(Kind::Sav));
+        assert!(parse(&[
+            "conflicts".to_string(),
+            "export".to_string(),
+            "--platform".to_string(),
+            "GBA".to_string(),
+            "--emulator".to_string(),
+            "mgba".to_string(),
+            "--game".to_string(),
+            "game".to_string(),
+        ])
+        .is_err());
     }
 
     #[test]
@@ -2296,6 +2586,9 @@ mod tests {
             rom,
             rom_sha256: None,
             caller: None,
+            snapshot: None,
+            restore_local: false,
+            out: None,
             unit: Some(Unit::new("GBA", "mgba", game).unwrap()),
             json: false,
             config_patch: crate::config::ConfigPatch::default(),

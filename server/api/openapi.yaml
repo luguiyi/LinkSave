@@ -70,7 +70,13 @@ paths:
           $ref: "#/components/responses/Conflict"
     put:
       summary: Create or replace an object
-      description: Parent directories must already exist. Writes use a temp file and rename; replacement is atomic on Unix and has a small window on Windows.
+      description: |
+        Parent directories must already exist. Ordinary writes use a temp file
+        and rename. Direct PUT to a payload file or meta.json inside an active
+        save unit is refused with `use_atomic_move`. LinkSave clients upload
+        `<name>.linksave-tmp.<token>` objects and commit them with /objects/move;
+        temporary objects are held in hidden staging and do not modify the
+        active unit.
       requestBody:
         required: true
         content:
@@ -114,7 +120,13 @@ paths:
           $ref: "#/components/responses/Unauthorized"
   /objects/move:
     post:
-      summary: Atomically rename one object
+      summary: Rename one object or commit a staged LinkSave unit
+      description: |
+        Ordinary paths use rename semantics. A MOVE from
+        `<name>.linksave-tmp.<token>` stages payload data and commits the whole
+        unit when `meta.json` is moved, verifying bytes and the recorded base
+        version. A stale base returns `409 stale_base` without modifying the
+        active unit.
       requestBody:
         required: true
         content:
