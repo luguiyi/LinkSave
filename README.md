@@ -7,8 +7,8 @@
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![Rust 1.96+](https://img.shields.io/badge/Rust-1.96%2B-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Go 1.22+](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
-[![CLI v0.0.8](https://img.shields.io/badge/CLI-v0.0.8-4D6BFE)](https://github.com/luguiyi/LinkSave/releases)
-[![server v0.3.8](https://img.shields.io/badge/server-v0.3.8-00ADD8)](https://github.com/luguiyi/LinkSave/releases)
+[![CLI v0.0.9](https://img.shields.io/badge/CLI-v0.0.9-4D6BFE)](https://github.com/luguiyi/LinkSave/releases)
+[![server v0.3.9](https://img.shields.io/badge/server-v0.3.9-00ADD8)](https://github.com/luguiyi/LinkSave/releases)
 
 LinkSave 是一个**前端无关的存档同步 CLI**。它把一组游戏存档在本地目录与远端之间做带版本仲裁的双向同步，并把冲突决定权交回调用方。远端默认是 **WebDAV**，也可以选择可选的 **HTTP 后端**（`linksave-server`）或 **S3 兼容对象存储**（`kind = "s3"`）。
 

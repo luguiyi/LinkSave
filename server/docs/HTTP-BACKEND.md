@@ -42,7 +42,7 @@ HTTP Basic；配置 `-users-db` 时也接受用户数据库认证。默认只监
 返回 `200`：
 
 ```json
-{"ok":true,"service":"linksave-server","api":1,"version":"0.3.8"}
+{"ok":true,"service":"linksave-server","api":1,"version":"0.3.9"}
 ```
 
 LinkSave 用它作为 `probe()`。

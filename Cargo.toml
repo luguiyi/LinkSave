@@ -1,6 +1,6 @@
 [package]
 name = "linksave"
-version = "0.0.8"
+version = "0.0.9"
 edition = "2021"
 rust-version = "1.96"
 license = "GPL-3.0-or-later"
@@ -39,4 +39,3 @@ lto = "fat"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
-

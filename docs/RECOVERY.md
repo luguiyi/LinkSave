@@ -86,7 +86,7 @@ linksave restore --platform GBA --emulator mgba --game "合金弹头" \
 
 | 组合/能力 | 现状 | 说明 |
 |---|---|---|
-| LinkSave CLI 0.0.8 + Server 0.3.8 旧布局 `layout:2` | 兼容 | 服务端新增字段/隐藏目录不影响旧客户端读取；旧客户端直接对象写入受活动单元保护，须走临时文件+MOVE |
+| LinkSave CLI 0.0.9 + Server 0.3.9 布局 `layout:2` | 兼容 | 服务端新增字段/隐藏目录不影响旧客户端读取；旧客户端直接对象写入受活动单元保护，须走临时文件+MOVE |
 | HTTP 后端对象上传统一临时 PUT/MOVE | 兼容并增强 | 服务端隐藏暂存临时对象，数据 MOVE 不触碰活动区，`meta.json` MOVE 才提交整单元；陈旧基线返回 `409 stale_base` |
 | 旧客户端直接 PUT 覆盖活动单元文件 | 被拒绝 | 返回 `409 use_atomic_move`；需升级或改用临时文件+MOVE/网页接口 |
 | 直连 WebDAV/S3 普通同步 | 有历史，无跨客户端 CAS | 内容变化前写 `.linksave-history.*` 并校验；两个客户端并发同步仍可能后写者覆盖先写者（协议无远端锁/条件写），应在同一单元避免并发强写 |

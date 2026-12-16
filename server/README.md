@@ -356,7 +356,7 @@ S3 字段、环境变量与 `config set` 参数见 [docs/CONFIG.md](../docs/CONF
 
 ## 版本
 
-服务端二进制有独立的 `Version`（`internal/httpapi.Version`，当前 `0.3.8`）和发布节奏。它**不会**修改 LinkSave CLI 的 `schema` / `protocol`，也不会修改 V2 云端 `layout` 或 `meta.json` schema。
+服务端二进制有独立的 `Version`（`internal/httpapi.Version`，当前 `0.3.9`）和发布节奏。它**不会**修改 LinkSave CLI 的 `schema` / `protocol`，也不会修改 V2 云端 `layout` 或 `meta.json` schema。
 
 ## 文档
 
