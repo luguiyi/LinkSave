@@ -169,6 +169,40 @@ func TestObjectAPIPrefixedNewStateUnitSharedToken(t *testing.T) {
 	}
 }
 
+func TestObjectAPIAdoptsLegacySeparateTokensForSingleFileUpload(t *testing.T) {
+	store, err := storage.New(t.TempDir(), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unit := "GBA/" + testSHA + "/sav"
+	if _, err := store.Mkdir(unit); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(New(Config{Store: store}))
+	defer server.Close()
+	payload := "legacy-sram"
+	dataTemp := unit + "/Demo.sav.linksave-tmp.old-data"
+	if resp := objectTestPut(t, server.URL, dataTemp, payload); resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("legacy data temp PUT status=%d", resp.StatusCode)
+	}
+	if resp, value := objectTestMove(t, server.URL, dataTemp, unit+"/Demo.sav"); resp.StatusCode != http.StatusOK {
+		t.Fatalf("legacy data MOVE status=%d value=%+v", resp.StatusCode, value)
+	}
+	metaTemp := unit + "/meta.json.linksave-tmp.new-meta"
+	if resp := objectTestPut(t, server.URL, metaTemp, string(objectTestMeta(1, "legacy-cli", payload))); resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("legacy meta temp PUT status=%d", resp.StatusCode)
+	}
+	if resp, value := objectTestMove(t, server.URL, metaTemp, unit+"/meta.json"); resp.StatusCode != http.StatusOK {
+		t.Fatalf("legacy meta MOVE status=%d value=%+v", resp.StatusCode, value)
+	}
+	if status, data := objectTestGet(t, server.URL, unit+"/Demo.sav"); status != http.StatusOK || string(data) != payload {
+		t.Fatalf("legacy active payload status=%d data=%q", status, data)
+	}
+	if status, _ := objectTestGet(t, server.URL, unit+"/meta.json"); status != http.StatusOK {
+		t.Fatalf("legacy active meta status=%d", status)
+	}
+}
+
 func TestObjectAPITempMoveCommitsWholeUnitAndRejectsStaleBase(t *testing.T) {
 	store, err := storage.New(t.TempDir(), 1<<20)
 	if err != nil {

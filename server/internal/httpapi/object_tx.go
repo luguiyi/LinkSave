@@ -78,6 +78,40 @@ func (s *Server) getObjectTx(key string) *objectUploadTx {
 	return s.objectTxs[key]
 }
 
+// adoptPendingUploadTx keeps older LinkSave CLI builds working. CLI 0.0.8
+// used a different temporary token for the payload and meta.json of single-file
+// uploads (sav and single-file state), so the meta MOVE has no transaction under
+// its own token. If exactly one payload transaction for the same backend, unit
+// and base manifest is waiting, re-key it to the meta token and let the normal
+// verified commit path consume and clean it up. Multiple candidates are
+// ambiguous and are deliberately not merged.
+func (s *Server) adoptPendingUploadTx(key, stateID, unitDir, baseHash string) *objectUploadTx {
+	s.objectTxMu.Lock()
+	defer s.objectTxMu.Unlock()
+	if existing := s.objectTxs[key]; existing != nil {
+		return existing
+	}
+	prefix := stateID + "\x00" + unitDir + "\x00"
+	var candidateKey string
+	var candidate *objectUploadTx
+	for otherKey, tx := range s.objectTxs {
+		if otherKey == key || !strings.HasPrefix(otherKey, prefix) || tx.UnitDir != unitDir || tx.BaseMetaHash != baseHash {
+			continue
+		}
+		if candidate != nil {
+			return nil
+		}
+		candidateKey = otherKey
+		candidate = tx
+	}
+	if candidate == nil {
+		return nil
+	}
+	delete(s.objectTxs, candidateKey)
+	s.objectTxs[key] = candidate
+	return candidate
+}
+
 func (s *Server) addObjectTxFile(key, name string) {
 	s.objectTxMu.Lock()
 	defer s.objectTxMu.Unlock()
@@ -263,6 +297,9 @@ func (s *Server) tryAtomicObjectMove(w http.ResponseWriter, state *webBackendSta
 		return true
 	}
 	tx := s.getObjectTx(key)
+	if tx == nil {
+		tx = s.adoptPendingUploadTx(key, state.cfg.ID, unitDir, baseHash)
+	}
 	baseMismatch := false
 	if tx != nil && tx.BaseMetaHash != baseHash {
 		baseMismatch = true
