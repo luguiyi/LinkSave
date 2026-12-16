@@ -3,6 +3,12 @@
 [中文](README.md) | [English](README.en.md)
 
 [![CI](https://github.com/luguiyi/LinkSave/actions/workflows/ci.yml/badge.svg)](https://github.com/luguiyi/LinkSave/actions/workflows/ci.yml)
+[![Powered by dsh](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white)](https://github.com/deepseek-ai/deepseek-harness)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
+[![Rust 1.96+](https://img.shields.io/badge/Rust-1.96%2B-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Go 1.22+](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![CLI v0.0.8](https://img.shields.io/badge/CLI-v0.0.8-4D6BFE)](https://github.com/luguiyi/LinkSave/releases)
+[![server v0.3.8](https://img.shields.io/badge/server-v0.3.8-00ADD8)](https://github.com/luguiyi/LinkSave/releases)
 
 LinkSave is a **frontend-agnostic save-sync CLI**. It keeps a game's save files in sync, in both directions, between a local directory and a remote, with version arbitration. The remote is WebDAV by default; an optional HTTP backend (`linksave-server`) and S3-compatible object storage (`kind = "s3"`) are also available. When local and remote have both changed, the conflict is handed back to the caller instead of being guessed.
 
