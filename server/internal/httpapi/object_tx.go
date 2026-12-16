@@ -47,6 +47,27 @@ func hiddenObjectTempPath(unitDir, base string) string {
 	return path.Join(objectTempRoot, hex.EncodeToString(sum[:])+".bin")
 }
 
+// looksLikeSaveUnitDir recognizes LinkSave's layout-2 unit directories, with or
+// without a leading library prefix: <prefix>/<platform>/<rom-sha256>/sav and
+// <prefix>/<platform>/<rom-sha256>/state[/<scope>]. Temporary object uploads in
+// any other directory are ordinary generic object writes and must not be
+// hijacked by the save-unit transaction protocol.
+func looksLikeSaveUnitDir(dir string) bool {
+	parts := strings.Split(strings.Trim(dir, "/"), "/")
+	for i, part := range parts {
+		if len(part) != 64 || !validHexDigest(part) || i+1 >= len(parts) {
+			continue
+		}
+		switch parts[i+1] {
+		case "sav":
+			return i+2 == len(parts)
+		case "state":
+			return i+2 == len(parts) || (i+3 == len(parts) && parts[i+2] != "")
+		}
+	}
+	return false
+}
+
 func (s *Server) objectTxKey(stateID, unitDir, token string) string {
 	return stateID + "\x00" + unitDir + "\x00" + token
 }
@@ -124,6 +145,9 @@ func isProtectedActiveObjectPut(store *storage.Store, rel string) bool {
 	if parent == "." || parent == "/" {
 		return false
 	}
+	if !looksLikeSaveUnitDir(parent) {
+		return false
+	}
 	_, err := store.Get(path.Join(parent, catalog.MetaName))
 	return err == nil
 }
@@ -149,6 +173,9 @@ func (s *Server) tryAtomicObjectMove(w http.ResponseWriter, state *webBackendSta
 		return false
 	}
 	unitDir := path.Dir(to)
+	if !looksLikeSaveUnitDir(unitDir) {
+		return false
+	}
 	backend := state.cfg.Backend
 	tempPath := hiddenObjectTempPath(unitDir, sourceBase)
 	key := s.objectTxKey(state.cfg.ID, unitDir, token)

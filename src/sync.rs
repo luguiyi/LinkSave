@@ -1937,14 +1937,18 @@ fn run_restore(
     }
 
     // Upload payload files first, then meta.json last through the normal
-    // verified atomic helper (the HTTP backend stages the whole unit).
+    // verified atomic helper (the HTTP backend stages the whole unit). All
+    // files of one publish must share the same temporary-upload token so the
+    // server can associate staged payloads with the final meta commit.
+    let upload_token = util::unique_suffix();
     for (name, bytes) in &backup_files {
-        put_verified_atomic(client, rep, &unit_path, name.as_str(), bytes)?;
+        put_verified_atomic(client, rep, &unit_path, &upload_token, name.as_str(), bytes)?;
     }
     put_verified_atomic(
         client,
         rep,
         &unit_path,
+        &upload_token,
         meta::META_NAME,
         &restored_meta.to_bytes()?,
     )?;
@@ -4361,10 +4365,10 @@ fn put_verified_atomic(
     client: &dyn Storage,
     rep: &mut Reporter,
     unit_path: &[&str],
+    token: &str,
     name: &str,
     bytes: &[u8],
 ) -> Result<()> {
-    let token = util::unique_suffix();
     let tmp_name = format!("{name}.linksave-tmp.{token}");
     let tmp_rel = with_name(unit_path, tmp_name.as_str());
     let file_rel = with_name(unit_path, name);
@@ -4471,7 +4475,8 @@ fn execute_file_upload(
             format!("{} 在扫描后发生了变化：{}", local.display(), err.message()),
         )
     })?;
-    put_verified_atomic(client, rep, &unit_path, &cloud_name, &bytes)?;
+    let upload_token = util::unique_suffix();
+    put_verified_atomic(client, rep, &unit_path, &upload_token, &cloud_name, &bytes)?;
     rep.info(format!("已上传 {cloud_name}"));
 
     // Commit point: meta.json last, so a failure leaves the old meta pointing
@@ -4481,6 +4486,7 @@ fn execute_file_upload(
         client,
         rep,
         &unit_path,
+        &upload_token,
         meta::META_NAME,
         &new_meta.to_bytes()?,
     )?;

@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"testing"
 
+	"github.com/luguiyi/linksave-server/internal/catalog"
 	"github.com/luguiyi/linksave-server/internal/storage"
 )
 
@@ -89,6 +90,82 @@ func TestObjectAPIRefusesDirectWritesToActiveUnit(t *testing.T) {
 	status, data = objectTestGet(t, server.URL, unit+"/meta.json")
 	if status != http.StatusOK || sha256Hex(data) != sha256Hex(objectTestMeta(7, "old", "old7")) {
 		t.Fatalf("active meta changed: status=%d meta=%s", status, data)
+	}
+}
+
+func TestObjectAPIGenericTempPutAndMoveAreNotIntercepted(t *testing.T) {
+	store, err := storage.New(t.TempDir(), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Mkdir("GBA/abc"); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(New(Config{Store: store}))
+	defer server.Close()
+	tempPath := "GBA/abc/hello.txt.linksave-tmp.tok"
+	finalPath := "GBA/abc/hello.txt"
+	if resp := objectTestPut(t, server.URL, tempPath, "hello"); resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("generic temp PUT status=%d", resp.StatusCode)
+	}
+	if status, data := objectTestGet(t, server.URL, tempPath); status != http.StatusOK || string(data) != "hello" {
+		t.Fatalf("generic temp GET status=%d data=%q", status, data)
+	}
+	resp, _ := objectTestMove(t, server.URL, tempPath, finalPath)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("generic MOVE status=%d", resp.StatusCode)
+	}
+	if status, data := objectTestGet(t, server.URL, finalPath); status != http.StatusOK || string(data) != "hello" {
+		t.Fatalf("generic final GET status=%d data=%q", status, data)
+	}
+	if status, _ := objectTestGet(t, server.URL, tempPath); status != http.StatusNotFound {
+		t.Fatalf("generic temp source should be moved, got status=%d", status)
+	}
+}
+
+func TestObjectAPIPrefixedNewStateUnitSharedToken(t *testing.T) {
+	store, err := storage.New(t.TempDir(), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unit := "ns/GBA/" + testSHA + "/state/private-generic-x"
+	if _, err := store.Mkdir("ns/GBA/" + testSHA + "/state"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Mkdir(unit); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(New(Config{Store: store}))
+	defer server.Close()
+	payload := []byte("STATE-BYTES")
+	metaFiles := map[string]catalog.MetaFile{"resume.state": {SHA256: sha256Hex(payload), Size: int64(len(payload))}}
+	rawMeta, _ := json.Marshal(map[string]any{
+		"schema": 2, "kind": "state", "core": "mgba",
+		"unit":    map[string]any{"platform": "GBA", "rom_sha256": testSHA, "game": "Demo"},
+		"version": 1, "device_id": "dev", "updated_at": "2026-12-16T14:00:00Z",
+		"files": metaFiles, "ring": map[string]any{"count": 0, "max": 10},
+		"aggregate_hash": aggregateManifest(metaFiles),
+	})
+	token := "shared1"
+	dataTemp := unit + "/resume.state.linksave-tmp." + token
+	if resp := objectTestPut(t, server.URL, dataTemp, string(payload)); resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("data temp PUT status=%d", resp.StatusCode)
+	}
+	if resp, value := objectTestMove(t, server.URL, dataTemp, unit+"/resume.state"); resp.StatusCode != http.StatusOK {
+		t.Fatalf("data MOVE status=%d value=%+v", resp.StatusCode, value)
+	}
+	metaTemp := unit + "/meta.json.linksave-tmp." + token
+	if resp := objectTestPut(t, server.URL, metaTemp, string(rawMeta)); resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("meta temp PUT status=%d", resp.StatusCode)
+	}
+	if resp, value := objectTestMove(t, server.URL, metaTemp, unit+"/meta.json"); resp.StatusCode != http.StatusOK {
+		t.Fatalf("meta MOVE status=%d value=%+v", resp.StatusCode, value)
+	}
+	if status, data := objectTestGet(t, server.URL, unit+"/resume.state"); status != http.StatusOK || !bytes.Equal(data, payload) {
+		t.Fatalf("active state status=%d data=%q", status, data)
+	}
+	if status, _ := objectTestGet(t, server.URL, unit+"/meta.json"); status != http.StatusOK {
+		t.Fatalf("active meta status=%d", status)
 	}
 }
 

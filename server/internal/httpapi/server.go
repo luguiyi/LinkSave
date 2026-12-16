@@ -455,7 +455,7 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request, rel string) {
 	target := rel
 	isTemp := false
 	if base := path.Base(rel); safeRelativePath(rel) {
-		if _, _, ok := splitObjectTempName(base); ok {
+		if _, _, ok := splitObjectTempName(base); ok && looksLikeSaveUnitDir(path.Dir(rel)) {
 			target = hiddenObjectTempPath(path.Dir(rel), base)
 			isTemp = true
 			if _, mkErr := store.Mkdir(path.Dir(target)); mkErr != nil {
@@ -486,7 +486,7 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request, rel string
 	}
 	if safeRelativePath(rel) {
 		if base := path.Base(rel); base != "" {
-			if _, _, isTemp := splitObjectTempName(base); isTemp {
+			if _, _, isTemp := splitObjectTempName(base); isTemp && looksLikeSaveUnitDir(path.Dir(rel)) {
 				deleted, err := store.RemoveTree(hiddenObjectTempPath(path.Dir(rel), base))
 				if err != nil {
 					writeStoreError(w, err)

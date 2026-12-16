@@ -788,6 +788,12 @@ func stageAndCommitUnit(backend WebBackend, destDir string, files map[string][]b
 			if len(entries) > 0 {
 				return "", &storage.Error{Status: http.StatusConflict, Code: "conflict", Message: "target unit already exists"}
 			}
+			// The HTTP client creates the unit directory before staging files.
+			// Remove the verified-empty placeholder so the staged directory can
+			// be published with a non-overwriting MoveTree.
+			if _, removeErr := backend.RemoveTree(destDir); removeErr != nil {
+				return "", removeErr
+			}
 		}
 	}
 
