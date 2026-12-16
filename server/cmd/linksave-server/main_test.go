@@ -103,3 +103,30 @@ func TestLoadWebBackendsRejectsReservedAndUnsupportedKinds(t *testing.T) {
 		}
 	}
 }
+
+func TestListenSecurityPolicy(t *testing.T) {
+	loopback := []string{"127.0.0.1:8788", "[::1]:8788", "localhost:8788", "127.0.0.2:1"}
+	for _, addr := range loopback {
+		if !isLoopbackListen(addr) {
+			t.Fatalf("%s should be recognized as loopback", addr)
+		}
+		if err := validateListenSecurity(addr, false, false); err != nil {
+			t.Fatalf("loopback %s should be allowed without auth: %v", addr, err)
+		}
+	}
+	exposed := []string{"0.0.0.0:8788", ":8788", "192.168.1.10:8788", "[::]:8788"}
+	for _, addr := range exposed {
+		if isLoopbackListen(addr) {
+			t.Fatalf("%s must not be treated as loopback", addr)
+		}
+		if err := validateListenSecurity(addr, false, false); err == nil {
+			t.Fatalf("unauthenticated %s must be refused", addr)
+		}
+		if err := validateListenSecurity(addr, true, false); err != nil {
+			t.Fatalf("authenticated %s should be allowed: %v", addr, err)
+		}
+		if err := validateListenSecurity(addr, false, true); err != nil {
+			t.Fatalf("explicit anonymous %s should be allowed: %v", addr, err)
+		}
+	}
+}

@@ -12,7 +12,7 @@
 
 - API 版本：`v1`（独立于 LinkSave CLI 的 `protocol: 1`）
 - API 根：`http://host:port/v1`
-- 认证：单管理员模式配置 `-username` 后使用 HTTP Basic；多用户模式配置 `-users-db` 后 Web 使用会话登录、CLI 使用 Basic；都不配置则匿名访问
+- 认证：单管理员模式配置 `-username` 后使用 HTTP Basic；多用户模式配置 `-users-db` 后 Web 使用会话登录、CLI 使用 Basic；都不配置时只允许本机回环匿名访问
 - OpenAPI：[api/openapi.yaml](api/openapi.yaml)
 - 存储布局：以普通文件保存 LinkSave 的 V2 布局（`layout: 2`、`meta.json` schema 2）
 
@@ -24,7 +24,7 @@
 | GET | `/v1/objects?path=...` | 原始对象字节 |
 | GET | `/v1/objects?path=...&stat=1` | 单个 `Entry` |
 | GET | `/v1/objects?path=...&list=1` | 目录列表 |
-| PUT | `/v1/objects?path=...` | 创建/替换对象（原子写） |
+| PUT | `/v1/objects?path=...` | 创建对象；活动存档单元的文件必须走临时文件 + MOVE 整单元提交 |
 | DELETE | `/v1/objects?path=...` | 删除文件或空目录 |
 | POST | `/v1/objects/mkdir?path=...` | 创建目录及父目录 |
 | POST | `/v1/objects/move` | 重命名，可覆盖目标 |
@@ -141,11 +141,13 @@ linksave-server \
 - 密码优先从 `password_env` 指定的环境变量读取；网页表单新增的连接使用服务端配置文件中的 `password`，不会下发浏览器。配置文件中的密码应视为敏感数据。
 - 每个库有独立 SQLite 索引（默认 `linksave-server-<id>.sqlite`，与主索引同目录）和独立回收站；`read_only: true` 时页面隐藏写操作，服务端也会拒绝写请求。
 - Web 管理页是**存储库总览 + 分库页面**，没有全局“切换后端”下拉；本地库和所有 WebDAV 库同时显示。
-- 库卡片的“同步存档”弹窗选择目标库和具体单元后，把 `meta.json` 与载荷文件复制到目标；判断“已有”时比较文件集合、大小和 SHA-256，不比较 `meta.json` 的 version/updated_at。内容完全相同自动跳过；内容不同会显示目标版本、更新时间和文件差异，用户勾选覆盖后先把目标旧单元移入目标库 `.linksave-trash/` 再复制。目标库必须已有 `layout.json` 且不能是只读库；源库可以是只读的。同步不会删除源文件。
-- 同步选项接口返回 `target_version`、`target_updated_at`、`identical`、`different` 和 `diffs`；POST 的每个 item 可带 `"overwrite": true`，未带覆盖标记时服务端拒绝覆盖不同内容的目标单元。
+- 库卡片的“同步存档”弹窗选择目标库和具体单元后，先验证源文件集合、长度与实际字节 SHA-256，再写入目标库隐藏暂存区并回读校验；全部通过后才把旧单元移入目标库 `.linksave-trash/` 并切换到新版本。任一步中断或失败时旧版本保持可直接读取。内容完全相同自动跳过；内容不同会显示目标版本、更新时间和文件差异，用户勾选覆盖后才允许替换。目标库必须已有 `layout.json` 且不能是只读库；源库可以是只读的。同步不会删除源文件。
+- 同步选项接口返回每个单元的 `source_revision`、`target_revision`、`target_version`、`target_updated_at`、`identical`、`different` 和 `diffs`。POST 的每个 item 必须带回预览得到的 `source_revision` 与 `target_revision`（目标不存在时为空串）并显式设置 `"overwrite": true` 才可覆盖；确认前源或目标任一方变化会返回 `409 stale_confirmation`，不会移动或写入目标。存在失败项时返回 HTTP `207`、顶层 `ok=false` 和逐项 `failed`，不再返回误导性的 `200/ok=true`。
 - HTTP API v1（`/v1/objects`）仍只操作本地 `-root`，与 WebDAV 管理互不影响。
 - 网页上传只接受 LinkSave 存档：电池存档为 `.sav`；即时存档为单文件 `.state` 或 linkSlot 环状 zip（`resume.state` + 时间戳 `.state`/`.png`）。服务端会校验路径/文件名/meta/schema，并重新生成 `meta.json`、递增 version、计算哈希；不会上传任意 WebDAV 文件。
 - 删除/替换会先移到隐藏回收站；LinkSave 客户端看不到回收站。但删除不是 tombstone：仍有本地存档的设备下次同步可能重新推送，页面会明确提示。
+- 游戏详情的每个单元新增“历史与恢复”弹窗：可查看不可变历史快照、固定/取消固定、把历史版本或通过校验的云端冲突备份恢复为新版本，并可按“仅保留最新+固定版本”清理未固定旧快照；不完整冲突备份不可恢复，即时存档核心/格式与当前单元不兼容的快照会标注并禁用恢复。
+- 整库灾备可调用 `GET /v1/web/libraries/{id}/export` 导出活动存档、历史快照、云端冲突备份与布局 ZIP，再用 `POST .../import` 导入空存储库（上限 1 GiB，导入后逐单元校验，失败回滚）。回收站、事务/临时目录不在归档内；建议把导出文件存到与该存储库不同的磁盘或账号。
 - 凭据只在服务端使用，不下发浏览器；单管理员模式使用服务端自己的 Basic 认证，多用户模式使用登录会话。生产环境请配置认证并使用 HTTPS。
 
 ### S3 兼容对象存储库（`kind = "s3"`）
@@ -185,11 +187,11 @@ linksave-server \
 
 认证方式：
 
-- 单管理员模式（未配置 `-users-db`）：配置了 `-username` 后，页面和 API 共用 HTTP Basic；未配置时页面匿名可访问（仅适合本机/可信网络）。
+- 单管理员模式（未配置 `-users-db`）：配置了 `-username` 后，页面和 API 共用 HTTP Basic；未配置时只在回环地址允许匿名，非回环监听必须使用认证，或显式传入 `-allow-anonymous`（仅适合受控环境）。
 - 多用户模式（配置 `-users-db`）：Web 页面使用登录会话，CLI/API 使用 Basic；管理员 Web 可管理所有库，普通用户只能访问自己的本地库。
 - 删除/创建/停用等写请求必须携带页面自动发送的 `X-LinkSave-Web: 1`，避免跨站请求借凭据误操作。删除不可撤销，请先确认云端已有备份。
 
-> 服务端默认监听 `0.0.0.0:8788`（局域网可访问）。未配置 `-username` 时没有任何认证，任何能访问该端口的人都能读取、修改或删除存档；请务必配置账号，或显式改成 `-listen 127.0.0.1:8788`。
+> 服务端默认监听 `127.0.0.1:8788`（仅本机访问）。需要局域网/容器访问时显式设置 `-listen 0.0.0.0:8788`，同时必须配置 `-username`/`-password` 或 `-users-db`；否则服务拒绝启动。只有在确实要做匿名服务时才显式传入 `-allow-anonymous`（或 `LINKSAVE_SERVER_ALLOW_ANONYMOUS=true`），启动日志会打印匿名可读写警告。
 
 LinkSave 客户端的 `remote_root`（例如 `/linksave`）是客户端命名空间：服务端会在 `-root`、其一层和二层子目录中寻找 `layout.json` 自动定位云端根；一个服务端 `-root` 建议只放一个 LinkSave 云端，存在多个时会选字典序第一个并显示警告。
 
@@ -225,13 +227,13 @@ export LINKSAVE_SERVER_PASSWORD='change-me'
 ./bin/linksave-server -listen 127.0.0.1:8788 -root ./data -username alice
 ```
 
-上面显式写了 `-listen 127.0.0.1:8788`，只允许本机访问。省略 `-listen` 时默认是 **`0.0.0.0:8788`**，局域网可直接访问；这时务必配置 `-username`/`-password`。
+上面显式写了 `-listen 127.0.0.1:8788`，只允许本机访问。省略 `-listen` 时默认也是 `127.0.0.1:8788`；需要对外监听时必须同时配置认证，或显式选择匿名模式。
 
 参数与环境变量：
 
 | 参数 | 环境变量 | 默认值 |
 |---|---|---|
-| `-listen` | `LINKSAVE_SERVER_LISTEN` | `0.0.0.0:8788` |
+| `-listen` | `LINKSAVE_SERVER_LISTEN` | `127.0.0.1:8788` |
 | `-root` | `LINKSAVE_SERVER_ROOT` | `./linksave-data` |
 | `-username` | `LINKSAVE_SERVER_USERNAME` | 空（关闭认证） |
 | `-password` | `LINKSAVE_SERVER_PASSWORD` | 空 |
@@ -243,6 +245,7 @@ export LINKSAVE_SERVER_PASSWORD='change-me'
 | `-backends` | `LINKSAVE_SERVER_BACKENDS` | 空；`-libraries` 的兼容别名 |
 | `-users-db` | `LINKSAVE_SERVER_USERS_DB` | 空；设置后启用多用户 Web 登录 |
 | `-users-root` | `LINKSAVE_SERVER_USERS_ROOT` | 空；默认 `<users-db 目录>/users` |
+| `-allow-anonymous` | `LINKSAVE_SERVER_ALLOW_ANONYMOUS` | `false`；显式允许非回环匿名读写 |
 
 `-tls-cert` 和 `-tls-key` 必须同时提供。公网或不可信局域网部署建议放在 TLS 终止代理之后，或直接使用这两个参数；若使用私有 CA，LinkSave 侧配置 `ca_cert`。
 

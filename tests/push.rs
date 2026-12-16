@@ -241,6 +241,7 @@ fn push_after_local_change_uploads_only_changed_files() {
         .put_paths()
         .into_iter()
         .skip(puts_before)
+        .filter(|path| !path.contains("/.linksave-history."))
         .collect();
     assert_eq!(puts.len(), 2, "unexpected uploads: {puts:?}");
     assert!(
@@ -320,6 +321,7 @@ fn push_mixed_add_modify_delete_transfers_only_the_diff() {
         .put_paths()
         .into_iter()
         .skip(puts_before)
+        .filter(|path| !path.contains("/.linksave-history."))
         .collect();
     assert_eq!(puts.len(), 4, "unexpected uploads: {puts:?}");
     for name in ["resume.state", stamp3_state.as_str(), stamp3_png.as_str()] {
@@ -373,6 +375,7 @@ fn push_deletion_only_uploads_meta_and_deletes_old_files() {
         .put_paths()
         .into_iter()
         .skip(puts_before)
+        .filter(|path| !path.contains("/.linksave-history."))
         .collect();
     assert_eq!(puts.len(), 1, "unexpected uploads: {puts:?}");
     assert!(puts[0].contains("/meta.json.linksave-tmp."), "{puts:?}");
@@ -441,6 +444,7 @@ fn push_full_reuploads_every_whitelist_file() {
         .put_paths()
         .into_iter()
         .skip(puts_before)
+        .filter(|path| !path.contains("/.linksave-history."))
         .collect();
     // Four whitelist files plus meta.json, even though three were unchanged.
     assert_eq!(puts.len(), 5, "unexpected uploads: {puts:?}");

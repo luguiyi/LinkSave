@@ -45,13 +45,13 @@ func newWebServer(t *testing.T, user, pass string) (*httptest.Server, *storage.S
 		"unit":{"platform":"GBA","rom_sha256":"`+testSHA+`","game":"合金弹头"},
 		"version":3,"device_id":"rg34xx-test","updated_at":"2026-12-09T10:00:00Z",
 		"ring":{"count":0,"max":10},
-		"files":{"resume.state":{"sha256":"`+strings.Repeat("c", 64)+`","size":5}}}`))
+		"files":{"resume.state":{"sha256":"`+sha256Hex([]byte("hello"))+`","size":5}}}`))
 	seed("GBA/"+testSHA+"/state/resume.state", []byte("hello"))
 	seed("GBA/"+testSHA+"/sav/meta.json", []byte(`{
 		"schema":2,"kind":"sav",
 		"unit":{"platform":"GBA","rom_sha256":"`+testSHA+`","game":"合金弹头"},
 		"version":2,"device_id":"rg34xx-test","updated_at":"2026-12-09T09:00:00Z",
-		"files":{"合金弹头.sav":{"sha256":"`+strings.Repeat("d", 64)+`","size":4}}}`))
+		"files":{"合金弹头.sav":{"sha256":"`+sha256Hex([]byte("sram"))+`","size":4}}}`))
 	seed("GBA/"+testSHA+"/sav/合金弹头.sav", []byte("sram"))
 
 	index, err := indexdb.Open(

@@ -4,9 +4,11 @@
 //! Push order: scan+hash -> GET meta -> detection matrix -> file-level plan
 //! (`plan_upload`) -> PUT only the changed data files (tmp + MOVE when
 //! supported) -> PUT `meta.json` last -> best-effort delete of cloud files that
-//! are no longer in the new meta -> cache update. A forced overwrite
-//! (`push --force` / `sync --resolve upload`) first backs the cloud copy up to
-//! `<unit>/.conflict.<stamp>/`; `--full` re-sends every whitelist file even
+//! are no longer in the new meta -> cache update. Every normal upload that
+//! changes content first saves a verified history snapshot under
+//! `<unit>/.linksave-history.<stamp>-<id>/`; a forced overwrite
+//! (`push --force` / `sync --resolve upload`) backs the cloud copy up to
+//! `<unit>/.conflict.<stamp>-<id>/`; `--full` re-sends every whitelist file even
 //! when the detection matrix says "up to date" (repair path for a cloud copy
 //! changed outside linkSlot).
 //!
@@ -704,17 +706,60 @@ fn plan_download(hashed: &[(String, u64, String)], cloud: &Meta, full: bool) -> 
 // Transfer phases
 // ---------------------------------------------------------------------------
 
-/// Back up the cloud copy of a unit before an overwrite: MKCOL
-/// `<unit>/.conflict.<stamp>/`, PUT the old `meta.json` into it and copy every
-/// old data file the meta lists. Missing old files are warned about and
-/// skipped. Returns the backup directory URL for `LINKSLOT_CONFLICT`.
+/// Back up the cloud copy of a unit before an overwrite: MKCOL a uniquely named
+/// `<unit>/.conflict.<stamp>-<id>/`, copy the old `meta.json`, fetch and verify
+/// every listed payload file, and write the backup copy back with a read-back
+/// verification. A manifest records whether the backup is complete; missing or
+/// corrupt source files are reported as incomplete instead of being mistaken
+/// for a recoverable snapshot. Returns the backup directory URL for
+/// `LINKSLOT_CONFLICT`.
 fn backup_cloud_unit(
     client: &dyn Storage,
     rep: &mut Reporter,
     unit_path: &[&str],
     old_meta: &Meta,
 ) -> Result<String> {
-    let dir_name = format!("{}{}", store::CONFLICT_MARKER, util::stamp_now());
+    backup_cloud_snapshot(
+        client,
+        rep,
+        unit_path,
+        old_meta,
+        store::CONFLICT_MARKER,
+        "linksave-conflict-backup",
+        true,
+    )
+}
+
+/// Save the current cloud version as an immutable history snapshot before a
+/// normal upload replaces its files. This is independent of the conflict copy
+/// used by forced overwrites and uses the same verified manifest format.
+fn backup_cloud_history(
+    client: &dyn Storage,
+    rep: &mut Reporter,
+    unit_path: &[&str],
+    old_meta: &Meta,
+) -> Result<String> {
+    backup_cloud_snapshot(
+        client,
+        rep,
+        unit_path,
+        old_meta,
+        ".linksave-history.",
+        "linksave-history-snapshot",
+        false,
+    )
+}
+
+fn backup_cloud_snapshot(
+    client: &dyn Storage,
+    rep: &mut Reporter,
+    unit_path: &[&str],
+    old_meta: &Meta,
+    marker: &str,
+    manifest_kind: &str,
+    conflict_report: bool,
+) -> Result<String> {
+    let dir_name = format!("{}{}-{}", marker, util::stamp_now(), util::unique_suffix());
     let dir_name = dir_name.as_str();
     let backup = with_name(unit_path, dir_name);
     client.mkcol(rep, &backup)?;
@@ -723,17 +768,106 @@ fn backup_cloud_unit(
     client.put(rep, &backup_meta, &old_meta.to_bytes()?)?;
     rep.info(format!("已备份云端旧 meta.json（v{}）", old_meta.version));
 
-    for name in old_meta.files.keys() {
+    let mut file_records = serde_json::Map::new();
+    let mut incomplete = Vec::new();
+    for (name, expected) in &old_meta.files {
         let source = with_name(unit_path, name.as_str());
         let Some(bytes) = client.get(rep, &source)? else {
-            rep.warn(format!("云端旧文件 {name} 已缺失，备份时跳过"));
+            rep.warn(format!("云端旧文件 {name} 已缺失，备份标记为不完整并跳过"));
+            incomplete.push(format!("{name}（缺失）"));
+            file_records.insert(
+                name.clone(),
+                serde_json::json!({
+                    "sha256": expected.sha256,
+                    "size": expected.size,
+                    "status": "missing",
+                }),
+            );
             continue;
         };
+        if let Err(err) = hash::verify_bytes(&bytes, expected.size, &expected.sha256) {
+            rep.warn(format!(
+                "云端旧文件 {name} 与旧清单不符，备份标记为不完整并跳过：{}",
+                err.message()
+            ));
+            incomplete.push(format!("{name}（内容损坏）"));
+            file_records.insert(
+                name.clone(),
+                serde_json::json!({
+                    "sha256": expected.sha256,
+                    "size": expected.size,
+                    "actual_sha256": hash::sha256_hex(&bytes),
+                    "status": "corrupt",
+                }),
+            );
+            continue;
+        }
         let target = with_name(&backup, name.as_str());
         client.put(rep, &target, &bytes)?;
+        // A WebDAV/S3 adapter can acknowledge a PUT while storing different
+        // bytes (or dropping the object). Read it back before claiming that the
+        // backup is recoverable.
+        let Some(read_back) = client.get(rep, &target)? else {
+            return Err(LinkError::new(
+                ErrorKind::Verify,
+                format!("云端旧文件 {name} 备份后回读缺失，已中止覆盖"),
+            ));
+        };
+        if let Err(err) = hash::verify_bytes(&read_back, expected.size, &expected.sha256) {
+            return Err(LinkError::new(
+                ErrorKind::Verify,
+                format!(
+                    "云端旧文件 {name} 备份回读校验失败，已中止覆盖：{}",
+                    err.message()
+                ),
+            ));
+        }
+        file_records.insert(
+            name.clone(),
+            serde_json::json!({
+                "sha256": expected.sha256,
+                "size": expected.size,
+                "status": "verified",
+            }),
+        );
+    }
+    let complete = incomplete.is_empty();
+    let manifest = serde_json::json!({
+        "schema": 1,
+        "kind": manifest_kind,
+        "unit_version": old_meta.version,
+        "device_id": old_meta.device_id,
+        "created_at": util::now_iso8601(),
+        "complete": complete,
+        "incomplete_files": incomplete,
+        "files": file_records,
+    });
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|err| LinkError::new(ErrorKind::Fs, format!("生成备份清单失败：{err}")))?;
+    let manifest_name = ".linksave-conflict.json";
+    let manifest_path = with_name(&backup, manifest_name);
+    client.put(rep, &manifest_path, &manifest_bytes)?;
+    let read_back = client.get(rep, &manifest_path)?;
+    if read_back.as_deref() != Some(manifest_bytes.as_slice()) {
+        return Err(LinkError::new(
+            ErrorKind::Verify,
+            "冲突备份清单回读校验失败，已中止覆盖",
+        ));
     }
     let url = client.location(&backup);
-    rep.warn(format!("已备份云端旧版本到 {url}"));
+    if complete && conflict_report {
+        rep.warn(format!("已备份并校验云端旧版本到 {url}"));
+    } else if complete {
+        rep.info(format!(
+            "已保存可恢复历史快照（v{}）到 {url}",
+            old_meta.version
+        ));
+    } else {
+        rep.warn(format!(
+            "已备份云端旧版本到 {url}，但备份不完整：{}",
+            incomplete.join("、")
+        ));
+    }
     Ok(url)
 }
 
@@ -815,6 +949,24 @@ fn execute_upload(
         if let Some(old_meta) = previous {
             let url = backup_cloud_unit(client, rep, &unit_path, old_meta)?;
             conflict_path = Some(PathBuf::from(url));
+        }
+    } else if let Some(old_meta) = previous {
+        // Normal uploads also preserve the complete old version as a verified
+        // immutable history snapshot before replacing its files. A `--full`
+        // repair upload of identical content does not create a new history
+        // version.
+        let local_names: HashSet<&str> = hashed.iter().map(|(name, _, _)| name.as_str()).collect();
+        let content_changed = hashed.iter().any(|(name, size, digest)| {
+            old_meta
+                .files
+                .get(name)
+                .is_none_or(|file| file.size != *size || !hash::digest_eq(&file.sha256, digest))
+        }) || old_meta
+            .files
+            .keys()
+            .any(|name| !local_names.contains(name.as_str()));
+        if content_changed {
+            backup_cloud_history(client, rep, &unit_path, old_meta)?;
         }
     }
 
@@ -1172,6 +1324,889 @@ pub fn status(
         Ok(outcome) => outcome,
         Err(err) => Outcome::error("status", &err, None, None),
     }
+}
+
+/// Read-only cloud verification: download every file listed by the active
+/// state/battery meta and check its actual size and SHA-256. No local files,
+/// caches, meta.json or cloud objects are modified.
+pub fn verify(
+    ctx: &Ctx,
+    config: &Config,
+    unit: &Unit,
+    only: Option<Kind>,
+    rep: &mut Reporter,
+) -> Outcome {
+    match run_verify(ctx, config, unit, only, rep) {
+        Ok(outcome) => outcome,
+        Err(err) => Outcome::error("verify", &err, None, None),
+    }
+}
+
+fn run_verify(
+    ctx: &Ctx,
+    config: &Config,
+    unit: &Unit,
+    only: Option<Kind>,
+    rep: &mut Reporter,
+) -> Result<Outcome> {
+    let _lock = UnitLock::acquire(&ctx.root)?;
+    let storage = crate::storage::open(config, rep)?;
+    let client = storage.as_ref();
+    let kinds = match only {
+        Some(kind) => vec![kind],
+        None => vec![Kind::State, Kind::Sav],
+    };
+    let mut checked_units = 0usize;
+    let mut checked_files = 0usize;
+    let mut issues: Vec<serde_json::Value> = Vec::new();
+    for kind in kinds {
+        if kind == Kind::State && unit.state_format.is_none() {
+            issues.push(serde_json::json!({
+                "unit": "state",
+                "code": "core_required",
+                "detail": "即时存档缺少共享核心构建或私有调用方标识，无法校验该 lane",
+            }));
+            continue;
+        }
+        let spec = UnitSpec::for_kind(kind.clone(), unit, &ctx.root);
+        let segments = match &kind {
+            Kind::Sav => sav_unit_path(unit)?,
+            Kind::State | Kind::Other(_) => unit_segments(&spec, unit)?,
+        };
+        let unit_path = as_refs(&segments);
+        let core = spec.scope.core();
+        let Some(meta) = fetch_cloud_meta(client, rep, unit, &unit_path, &kind, core)? else {
+            continue;
+        };
+        checked_units += 1;
+        for (name, expected) in &meta.files {
+            let rel = with_name(&unit_path, name.as_str());
+            let Some(bytes) = client.get(rep, &rel)? else {
+                issues.push(serde_json::json!({
+                    "unit": kind.as_str(),
+                    "file": name,
+                    "code": "missing",
+                    "detail": "meta.json 列出的文件在云端不存在",
+                }));
+                continue;
+            };
+            checked_files += 1;
+            if let Err(err) = hash::verify_bytes(&bytes, expected.size, &expected.sha256) {
+                issues.push(serde_json::json!({
+                    "unit": kind.as_str(),
+                    "file": name,
+                    "code": "integrity_mismatch",
+                    "detail": err.message(),
+                }));
+            }
+        }
+    }
+    let healthy = issues.is_empty();
+    let data = serde_json::json!({
+        "healthy": healthy,
+        "checked_units": checked_units,
+        "checked_files": checked_files,
+        "issue_count": issues.len(),
+        "issues": issues,
+    });
+    if healthy {
+        rep.info(format!(
+            "云端活动存档校验通过（{} 个单元，{} 个文件）",
+            checked_units, checked_files
+        ));
+        Ok(Outcome::ok("verify", None, "云端活动存档校验通过").with_data(data))
+    } else {
+        let err = LinkError::new(
+            ErrorKind::Verify,
+            format!("发现 {} 个云端存档完整性问题", issues.len()),
+        );
+        Ok(Outcome::error("verify", &err, None, None).with_data(data))
+    }
+}
+
+const HISTORY_DIR_PREFIX: &str = ".linksave-history.";
+
+fn verify_error(message: impl Into<String>) -> LinkError {
+    LinkError::new(ErrorKind::Verify, message.into())
+}
+
+fn snapshot_kind_label(name: &str) -> &'static str {
+    if name.starts_with(HISTORY_DIR_PREFIX) {
+        "history"
+    } else {
+        "conflict"
+    }
+}
+
+fn valid_snapshot_dir_name(name: &str) -> bool {
+    (name.starts_with(HISTORY_DIR_PREFIX) || name.starts_with(store::CONFLICT_MARKER))
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+}
+
+fn local_conflict_entries(
+    root: &std::path::Path,
+    config: &Config,
+    unit: &Unit,
+    kind: &Kind,
+) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    let prefix = format!("{}{}", unit.game, store::CONFLICT_MARKER);
+    let (parent, sav_file) = match kind {
+        Kind::Sav => {
+            let spec = UnitSpec::for_kind(kind.clone(), unit, root);
+            let Some(target) = spec.local.as_file() else {
+                return out;
+            };
+            let Some(parent) = target.parent().map(Path::to_path_buf) else {
+                return out;
+            };
+            (parent, true)
+        }
+        Kind::State => {
+            if crate::layout::is_single_state() {
+                return out;
+            }
+            let Ok(env) = UnitEnv::new(root, unit, config) else {
+                return out;
+            };
+            (env.parent, false)
+        }
+        Kind::Other(_) => return out,
+    };
+    let Ok(items) = std::fs::read_dir(&parent) else {
+        return out;
+    };
+    for item in items.flatten() {
+        let name = item.file_name().to_string_lossy().to_string();
+        if !name.starts_with(&prefix) {
+            continue;
+        }
+        let path = item.path();
+        if sav_file {
+            if !path.is_file() {
+                continue;
+            }
+        } else if !path.is_dir() {
+            continue;
+        }
+        let manifest_path = if sav_file {
+            parent.join(format!(".linksave-conflict.{name}.json"))
+        } else {
+            path.join(store::LOCAL_CONFLICT_MANIFEST)
+        };
+        let manifest = std::fs::read(&manifest_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+        let complete = manifest
+            .as_ref()
+            .and_then(|value| value["complete"].as_bool())
+            .unwrap_or(false);
+        out.push(serde_json::json!({
+            "unit": kind.as_str(),
+            "name": path.display().to_string(),
+            "kind": "local_conflict",
+            "source": "local",
+            "created_at": manifest.as_ref().and_then(|value| value["created_at"].as_str()),
+            "complete": complete,
+            "recoverable": complete,
+            "restore_supported": matches!(kind, Kind::Sav | Kind::State),
+            "incomplete_files": manifest.as_ref().and_then(|value| value.get("incomplete_files").cloned()),
+        }));
+    }
+    out
+}
+
+fn tar_octal(field: &mut [u8], value: u64) {
+    let text = format!("{:0width$o}\0", value, width = field.len() - 1);
+    field.copy_from_slice(text.as_bytes());
+}
+
+fn tar_append(out: &mut Vec<u8>, name: &str, data: &[u8]) -> Result<()> {
+    if name.is_empty() || name.len() > 100 || !name.is_ascii() {
+        return Err(LinkError::config(format!("恢复包内部路径不合法：{name}")));
+    }
+    let mut header = [0u8; 512];
+    header[..name.len()].copy_from_slice(name.as_bytes());
+    tar_octal(&mut header[100..108], 0o644);
+    tar_octal(&mut header[108..116], 0);
+    tar_octal(&mut header[116..124], 0);
+    tar_octal(&mut header[124..136], data.len() as u64);
+    tar_octal(&mut header[136..148], 0);
+    header[148..156].fill(b' ');
+    header[156] = b'0';
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+    let checksum: u32 = header.iter().map(|byte| *byte as u32).sum();
+    let checksum_text = format!("{:06o}\0 ", checksum);
+    header[148..156].copy_from_slice(checksum_text.as_bytes());
+    out.extend_from_slice(&header);
+    out.extend_from_slice(data);
+    let padding = (512 - data.len() % 512) % 512;
+    out.resize(out.len() + padding, 0);
+    Ok(())
+}
+
+/// Export complete, verified local conflict copies for this game as a portable
+/// TAR recovery pack. The pack can be uploaded to LinkSave Server's
+/// `/v1/web/libraries/{id}/local-conflicts/inspect` or `/restore`.
+pub fn export_local_conflicts(
+    ctx: &Ctx,
+    config: &Config,
+    unit: &Unit,
+    only: Option<Kind>,
+    out_path: &Path,
+    rep: &mut Reporter,
+) -> Outcome {
+    match run_export_local_conflicts(ctx, config, unit, only, out_path, rep) {
+        Ok(outcome) => outcome,
+        Err(err) => Outcome::error("conflicts", &err, None, None),
+    }
+}
+
+fn run_export_local_conflicts(
+    ctx: &Ctx,
+    config: &Config,
+    unit: &Unit,
+    only: Option<Kind>,
+    out_path: &Path,
+    rep: &mut Reporter,
+) -> Result<Outcome> {
+    if out_path.as_os_str().is_empty() {
+        return Err(LinkError::config(
+            "conflicts export 需要 --out <恢复包.tar>",
+        ));
+    }
+    let _lock = UnitLock::acquire(&ctx.root)?;
+    let prefix = format!("{}{}", unit.game, store::CONFLICT_MARKER);
+    let kinds = match only {
+        Some(kind) => vec![kind],
+        None => vec![Kind::State, Kind::Sav],
+    };
+    let mut tar: Vec<u8> = Vec::new();
+    let mut entries: Vec<serde_json::Value> = Vec::new();
+    for kind in kinds {
+        let (parent, sav_file) = match kind {
+            Kind::Sav => {
+                let spec = UnitSpec::sav(unit, &ctx.root);
+                let Some(target) = spec.local.as_file() else {
+                    continue;
+                };
+                let Some(parent) = target.parent().map(Path::to_path_buf) else {
+                    continue;
+                };
+                (parent, true)
+            }
+            Kind::State => {
+                if crate::layout::is_single_state() {
+                    continue;
+                }
+                let env = UnitEnv::new(&ctx.root, unit, config)?;
+                (env.parent, false)
+            }
+            Kind::Other(_) => continue,
+        };
+        let Ok(items) = std::fs::read_dir(&parent) else {
+            continue;
+        };
+        let mut names: Vec<String> = items
+            .flatten()
+            .map(|item| item.file_name().to_string_lossy().to_string())
+            .filter(|name| name.starts_with(&prefix))
+            .collect();
+        names.sort();
+        for name in names {
+            let path = parent.join(&name);
+            let manifest_path = if sav_file {
+                if !path.is_file() {
+                    continue;
+                }
+                parent.join(format!(".linksave-conflict.{name}.json"))
+            } else {
+                if !path.is_dir() {
+                    continue;
+                }
+                path.join(store::LOCAL_CONFLICT_MANIFEST)
+            };
+            let Ok(manifest_raw) = std::fs::read(&manifest_path) else {
+                rep.warn(format!("跳过缺少校验清单的本机冲突副本 {name}"));
+                continue;
+            };
+            let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&manifest_raw) else {
+                rep.warn(format!("跳过校验清单格式无效的本机冲突副本 {name}"));
+                continue;
+            };
+            if manifest["complete"].as_bool() != Some(true) {
+                rep.warn(format!("跳过标记为不完整的本机冲突副本 {name}"));
+                continue;
+            }
+            let Some(files_map) = manifest["files"].as_object() else {
+                continue;
+            };
+            let entry_index = entries.len();
+            let mut file_records: Vec<serde_json::Value> = Vec::new();
+            let mut payloads: Vec<(String, Vec<u8>)> = Vec::new();
+            let mut intact = true;
+            for (original_name, record) in files_map {
+                if original_name.is_empty()
+                    || original_name.contains('/')
+                    || original_name.contains('\\')
+                    || original_name.starts_with('.')
+                {
+                    intact = false;
+                    break;
+                }
+                if record["status"].as_str() != Some("verified") {
+                    intact = false;
+                    break;
+                }
+                let (Some(sha), Some(size)) = (record["sha256"].as_str(), record["size"].as_u64())
+                else {
+                    intact = false;
+                    break;
+                };
+                let source = if sav_file {
+                    path.clone()
+                } else {
+                    path.join(original_name)
+                };
+                let Ok(bytes) = std::fs::read(&source) else {
+                    intact = false;
+                    break;
+                };
+                if hash::verify_bytes(&bytes, size, sha).is_err() {
+                    intact = false;
+                    break;
+                }
+                let archive_path = format!("files/e{entry_index}/f{}", payloads.len());
+                file_records.push(serde_json::json!({
+                    "name": original_name,
+                    "sha256": sha,
+                    "size": size,
+                    "archive_path": archive_path,
+                }));
+                payloads.push((archive_path, bytes));
+            }
+            if !intact || file_records.is_empty() {
+                rep.warn(format!("跳过校验失败的本机冲突副本 {name}"));
+                continue;
+            }
+            let entry_id = format!("e{entry_index}");
+            for (archive_path, bytes) in payloads {
+                tar_append(&mut tar, &archive_path, &bytes)?;
+            }
+            entries.push(serde_json::json!({
+                "id": entry_id,
+                "unit": kind.as_str(),
+                "name": name,
+                "created_at": manifest["created_at"].clone(),
+                "files": file_records,
+            }));
+        }
+    }
+    if entries.is_empty() {
+        return Err(verify_error(
+            "未找到完整且校验通过的本机冲突副本，无法导出恢复包",
+        ));
+    }
+    let manifest = serde_json::json!({
+        "schema": 1,
+        "kind": "linksave-local-conflicts-pack",
+        "created_at": util::now_iso8601(),
+        "platform": unit.platform,
+        "emulator": unit.emulator,
+        "game": unit.game,
+        "rom_sha256": unit.rom_sha256,
+        "entries": entries,
+    });
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|err| LinkError::config(format!("恢复包清单生成失败：{err}")))?;
+    let mut archive = Vec::new();
+    tar_append(&mut archive, "manifest.json", &manifest_bytes)?;
+    archive.extend_from_slice(&tar);
+    archive.resize(archive.len() + 1024, 0);
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|err| fs_error(format!("无法创建输出目录 {}", parent.display()), err))?;
+        }
+    }
+    store::atomic_write(out_path, &archive)?;
+    let count = manifest["entries"].as_array().map(Vec::len).unwrap_or(0);
+    rep.info(format!(
+        "已导出 {count} 个本机冲突副本到 {}（{} 字节）",
+        out_path.display(),
+        archive.len()
+    ));
+    Ok(
+        Outcome::ok("conflicts", None, "本机冲突恢复包导出成功").with_data(serde_json::json!({
+            "output": out_path.display().to_string(),
+            "entries": count,
+            "bytes": archive.len(),
+        })),
+    )
+}
+
+/// List verified cloud history snapshots and conflict backups for a unit.
+pub fn history(
+    ctx: &Ctx,
+    config: &Config,
+    unit: &Unit,
+    only: Option<Kind>,
+    rep: &mut Reporter,
+) -> Outcome {
+    match run_history(ctx, config, unit, only, rep) {
+        Ok(outcome) => outcome,
+        Err(err) => Outcome::error("history", &err, None, None),
+    }
+}
+
+fn run_history(
+    ctx: &Ctx,
+    config: &Config,
+    unit: &Unit,
+    only: Option<Kind>,
+    rep: &mut Reporter,
+) -> Result<Outcome> {
+    let _lock = UnitLock::acquire(&ctx.root)?;
+    let storage = crate::storage::open(config, rep)?;
+    let client = storage.as_ref();
+    let kinds = match only {
+        Some(kind) => vec![kind],
+        None => vec![Kind::State, Kind::Sav],
+    };
+    let mut entries: Vec<serde_json::Value> = Vec::new();
+    for kind in kinds {
+        if kind == Kind::State && unit.state_format.is_none() {
+            continue;
+        }
+        let spec = UnitSpec::for_kind(kind.clone(), unit, &ctx.root);
+        let segments = match &kind {
+            Kind::Sav => sav_unit_path(unit)?,
+            Kind::State | Kind::Other(_) => unit_segments(&spec, unit)?,
+        };
+        let unit_path = as_refs(&segments);
+        if let Some(listing) = client.list(rep, &unit_path)? {
+            for entry in listing {
+                if !valid_snapshot_dir_name(&entry.name) {
+                    continue;
+                }
+                let backup = with_name(&unit_path, entry.name.as_str());
+                let manifest_path = with_name(&backup, ".linksave-conflict.json");
+                let manifest = client
+                    .get(rep, &manifest_path)?
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+                let complete = manifest
+                    .as_ref()
+                    .and_then(|value| value["complete"].as_bool())
+                    .unwrap_or(false);
+                let version = manifest
+                    .as_ref()
+                    .and_then(|value| value["unit_version"].as_u64());
+                entries.push(serde_json::json!({
+                    "unit": kind.as_str(),
+                    "name": entry.name,
+                    "kind": snapshot_kind_label(&entry.name),
+                    "source": "cloud",
+                    "restore_supported": true,
+                    "version": version,
+                    "device_id": manifest.as_ref().and_then(|value| value["device_id"].as_str()),
+                    "created_at": manifest.as_ref().and_then(|value| value["created_at"].as_str()),
+                    "complete": complete,
+                    "recoverable": complete,
+                    "incomplete_files": manifest.as_ref().and_then(|value| value.get("incomplete_files").cloned()),
+                }));
+            }
+        }
+        entries.extend(local_conflict_entries(&ctx.root, config, unit, &kind));
+    }
+    rep.info(format!("找到 {} 个云端历史/冲突备份", entries.len()));
+    Ok(Outcome::ok("history", None, "云端历史/冲突备份列表")
+        .with_data(serde_json::json!({ "entries": entries })))
+}
+
+/// Restore a cloud history snapshot or conflict backup as a new current
+/// version. The backup bytes are fully verified before any active file is
+/// replaced, and the backup directory is left in place.
+pub fn restore(
+    ctx: &Ctx,
+    config: &Config,
+    unit: &Unit,
+    only: Option<Kind>,
+    snapshot_name: &str,
+    rep: &mut Reporter,
+) -> Outcome {
+    match run_restore(ctx, config, unit, only, snapshot_name, rep) {
+        Ok(outcome) => outcome,
+        Err(err) => Outcome::error("restore", &err, None, None),
+    }
+}
+
+fn run_restore(
+    ctx: &Ctx,
+    config: &Config,
+    unit: &Unit,
+    only: Option<Kind>,
+    snapshot_name: &str,
+    rep: &mut Reporter,
+) -> Result<Outcome> {
+    let snapshot_name = snapshot_name.trim();
+    if !valid_snapshot_dir_name(snapshot_name) {
+        return Err(verify_error(
+            "无效的 --snapshot 名称（需要 .linksave-history.* 或 .conflict.*）",
+        ));
+    }
+    let _lock = UnitLock::acquire(&ctx.root)?;
+    let storage = crate::storage::open(config, rep)?;
+    let client = storage.as_ref();
+    let candidates = match only {
+        Some(kind) => vec![kind],
+        None => vec![Kind::State, Kind::Sav],
+    };
+    let mut selected: Option<(Kind, UnitSpec, Vec<String>)> = None;
+    for kind in candidates {
+        if kind == Kind::State && unit.state_format.is_none() {
+            continue;
+        }
+        let spec = UnitSpec::for_kind(kind.clone(), unit, &ctx.root);
+        let segments = match &kind {
+            Kind::Sav => sav_unit_path(unit)?,
+            Kind::State | Kind::Other(_) => unit_segments(&spec, unit)?,
+        };
+        let refs = as_refs(&segments);
+        let backup = with_name(&refs, snapshot_name);
+        let meta_path = with_name(&backup, meta::META_NAME);
+        if client.get(rep, &meta_path)?.is_some() {
+            selected = Some((kind, spec, segments));
+            break;
+        }
+    }
+    let Some((kind, spec, segments)) = selected else {
+        return Err(verify_error(format!(
+            "云端没有找到备份目录 {snapshot_name}"
+        )));
+    };
+    let unit_path = as_refs(&segments);
+    let backup = with_name(&unit_path, snapshot_name);
+    let manifest_path = with_name(&backup, ".linksave-conflict.json");
+    let manifest_bytes = client
+        .get(rep, &manifest_path)?
+        .ok_or_else(|| verify_error("备份目录缺少 .linksave-conflict.json，无法确认完整性"))?;
+    let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes)
+        .map_err(|err| verify_error(format!("备份清单格式无效：{err}")))?;
+    if manifest["complete"].as_bool() != Some(true) {
+        return Err(verify_error(
+            "备份清单标记为不完整，拒绝恢复；请查看 manifest 的 incomplete_files",
+        ));
+    }
+    let backup_meta_path = with_name(&backup, meta::META_NAME);
+    let backup_meta_bytes = client
+        .get(rep, &backup_meta_path)?
+        .ok_or_else(|| verify_error("备份目录缺少旧 meta.json"))?;
+    let backup_meta = Meta::parse(&backup_meta_bytes)?;
+    let core = spec.scope.core();
+    backup_meta.validate_kind(unit, &kind, core)?;
+    let mut backup_files: Vec<(String, Vec<u8>)> = Vec::new();
+    for (name, expected) in &backup_meta.files {
+        let rel = with_name(&backup, name.as_str());
+        let bytes = client
+            .get(rep, &rel)?
+            .ok_or_else(|| verify_error(format!("备份缺少文件 {name}")))?;
+        hash::verify_bytes(&bytes, expected.size, &expected.sha256).map_err(|err| {
+            LinkError::new(
+                ErrorKind::Verify,
+                format!("备份文件 {name} 校验失败：{}", err.message()),
+            )
+        })?;
+        backup_files.push((name.clone(), bytes));
+    }
+    let current = fetch_cloud_meta(client, rep, unit, &unit_path, &kind, core)?;
+    require_layout(client, rep)?;
+    let next_version = current.as_ref().map(|meta| meta.version + 1).unwrap_or(1);
+    let mut restored_meta = backup_meta;
+    restored_meta.version = next_version;
+    restored_meta.previous_version = current.as_ref().map(|meta| meta.version);
+    restored_meta.device_id = "cli-restore".to_string();
+    restored_meta.updated_at = util::now_iso8601();
+
+    // Preserve the pre-restore current version before publishing the selected
+    // backup as the new current version.
+    if let Some(current_meta) = &current {
+        backup_cloud_history(client, rep, &unit_path, current_meta)?;
+    }
+
+    // Upload payload files first, then meta.json last through the normal
+    // verified atomic helper (the HTTP backend stages the whole unit). All
+    // files of one publish must share the same temporary-upload token so the
+    // server can associate staged payloads with the final meta commit.
+    let upload_token = util::unique_suffix();
+    for (name, bytes) in &backup_files {
+        put_verified_atomic(client, rep, &unit_path, &upload_token, name.as_str(), bytes)?;
+    }
+    put_verified_atomic(
+        client,
+        rep,
+        &unit_path,
+        &upload_token,
+        meta::META_NAME,
+        &restored_meta.to_bytes()?,
+    )?;
+    let remote = remote_ref(config);
+    cache::save(
+        &ctx.root,
+        &spec,
+        unit,
+        &Cache::from_meta(&restored_meta, unit, remote),
+    )?;
+    rep.info(format!(
+        "已将 {} 恢复为目标库新版本 v{}（保留旧版 v{}）",
+        snapshot_name,
+        next_version,
+        restored_meta.previous_version.unwrap_or(0)
+    ));
+    Ok(
+        Outcome::ok("restore", Some(next_version), "恢复成功").with_data(serde_json::json!({
+            "unit": kind.as_str(),
+            "snapshot": snapshot_name,
+            "version": next_version,
+            "previous_version": restored_meta.previous_version,
+        })),
+    )
+}
+
+/// Restore a verified local battery-save conflict copy back to the active local
+/// save path. The current local save is backed up first. State-directory
+/// conflict copies are intentionally not handled by this local path.
+pub fn restore_local(
+    ctx: &Ctx,
+    config: &Config,
+    unit: &Unit,
+    only: Option<Kind>,
+    snapshot_path: &str,
+    rep: &mut Reporter,
+) -> Outcome {
+    match run_restore_local(ctx, config, unit, only, snapshot_path, rep) {
+        Ok(outcome) => outcome,
+        Err(err) => Outcome::error("restore", &err, None, None),
+    }
+}
+
+fn run_restore_local(
+    ctx: &Ctx,
+    config: &Config,
+    unit: &Unit,
+    only: Option<Kind>,
+    snapshot_path: &str,
+    rep: &mut Reporter,
+) -> Result<Outcome> {
+    let _lock = UnitLock::acquire(&ctx.root)?;
+    let path = PathBuf::from(snapshot_path);
+    if path.is_dir() {
+        if only == Some(Kind::Sav) {
+            return Err(verify_error(
+                "--local --only sav 需要一个本机 .conflict.*.sav 文件",
+            ));
+        }
+        return restore_local_state(ctx, config, unit, &path, rep);
+    }
+    if !path.is_file() {
+        return Err(verify_error("本机冲突副本文件不存在"));
+    }
+    if only == Some(Kind::State) {
+        return Err(verify_error(
+            "--local --only state 需要一个本机 .conflict.* 即时存档目录",
+        ));
+    }
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let prefix = format!("{}{}", unit.game, store::CONFLICT_MARKER);
+    if !file_name.starts_with(&prefix) {
+        return Err(verify_error("所选文件不是该游戏的本机电池存档冲突副本"));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| verify_error("冲突副本缺少父目录"))?;
+    let manifest_path = parent.join(format!(".linksave-conflict.{file_name}.json"));
+    let manifest_raw = std::fs::read(&manifest_path).map_err(|err| {
+        verify_error(format!(
+            "本机冲突副本缺少校验清单 {}：{err}",
+            manifest_path.display()
+        ))
+    })?;
+    let manifest: serde_json::Value = serde_json::from_slice(&manifest_raw)
+        .map_err(|err| verify_error(format!("本机冲突副本清单格式无效：{err}")))?;
+    if manifest["complete"].as_bool() != Some(true) {
+        return Err(verify_error("本机冲突副本清单标记为不完整，拒绝恢复"));
+    }
+    let record = &manifest["files"][&file_name];
+    let expected_sha = record["sha256"]
+        .as_str()
+        .ok_or_else(|| verify_error("本机冲突副本清单缺少 SHA-256"))?;
+    let expected_size = record["size"]
+        .as_u64()
+        .ok_or_else(|| verify_error("本机冲突副本清单缺少文件大小"))?;
+    let bytes =
+        std::fs::read(&path).map_err(|err| verify_error(format!("无法读取本机冲突副本：{err}")))?;
+    hash::verify_bytes(&bytes, expected_size, expected_sha).map_err(|err| {
+        LinkError::new(
+            ErrorKind::Verify,
+            format!("本机冲突副本校验失败：{}", err.message()),
+        )
+    })?;
+    let spec = UnitSpec::sav(unit, &ctx.root);
+    let target = spec
+        .local
+        .as_file()
+        .ok_or_else(|| verify_error("无法确定电池存档目标路径"))?;
+    if target.is_file() {
+        store::backup_local_file(target, &unit.game, "sav")?;
+    }
+    if let Some(dir) = target.parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|err| fs_error(format!("无法创建目录 {}", dir.display()), err))?;
+    }
+    store::atomic_write(target, &bytes)?;
+    rep.info(format!(
+        "已从本机冲突副本 {file_name} 恢复电池存档（当前本地档已另存冲突副本；下次同步会按本地修改处理）"
+    ));
+    Ok(
+        Outcome::ok("restore", None, "已从本机冲突副本恢复电池存档").with_data(serde_json::json!({
+            "unit": "sav",
+            "source": "local_conflict",
+            "snapshot": file_name,
+            "target": target.display().to_string(),
+        })),
+    )
+}
+
+fn restore_local_state(
+    ctx: &Ctx,
+    config: &Config,
+    unit: &Unit,
+    path: &Path,
+    rep: &mut Reporter,
+) -> Result<Outcome> {
+    let env = UnitEnv::new(&ctx.root, unit, config)?;
+    let dir_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let prefix = format!("{}{}", unit.game, store::CONFLICT_MARKER);
+    if !dir_name.starts_with(&prefix) {
+        return Err(verify_error("所选目录不是该游戏的即时存档冲突副本"));
+    }
+    let manifest_raw = std::fs::read(path.join(store::LOCAL_CONFLICT_MANIFEST))
+        .map_err(|err| verify_error(format!("本机冲突副本缺少校验清单：{err}")))?;
+    let manifest: serde_json::Value = serde_json::from_slice(&manifest_raw)
+        .map_err(|err| verify_error(format!("本机冲突副本清单格式无效：{err}")))?;
+    if manifest["complete"].as_bool() != Some(true) {
+        return Err(verify_error("本机冲突副本清单标记为不完整，拒绝恢复"));
+    }
+    let files = manifest["files"]
+        .as_object()
+        .ok_or_else(|| verify_error("本机冲突副本清单缺少文件表"))?;
+    let mut restored: Vec<(String, Vec<u8>)> = Vec::new();
+    for (name, record) in files {
+        if name.is_empty() || name.contains('/') || name.contains('\\') || name.starts_with('.') {
+            return Err(verify_error(format!(
+                "冲突副本文件表包含非法文件名：{name}"
+            )));
+        }
+        if record["status"].as_str() != Some("verified") {
+            return Err(verify_error(format!(
+                "冲突副本条目 {name} 未标记为 verified"
+            )));
+        }
+        let expected_sha = record["sha256"]
+            .as_str()
+            .ok_or_else(|| verify_error(format!("冲突副本条目 {name} 缺少 SHA-256")))?;
+        let expected_size = record["size"]
+            .as_u64()
+            .ok_or_else(|| verify_error(format!("冲突副本条目 {name} 缺少大小")))?;
+        let bytes = std::fs::read(path.join(name))
+            .map_err(|err| verify_error(format!("无法读取冲突副本文件 {name}：{err}")))?;
+        hash::verify_bytes(&bytes, expected_size, expected_sha).map_err(|err| {
+            LinkError::new(
+                ErrorKind::Verify,
+                format!("冲突副本文件 {name} 校验失败：{}", err.message()),
+            )
+        })?;
+        restored.push((name.clone(), bytes));
+    }
+    if restored.is_empty() {
+        return Err(verify_error("本机冲突副本清单没有任何已验证文件"));
+    }
+    // Preserve the current active local whitelist before replacing it.
+    let mut current_names: Vec<String> = Vec::new();
+    if let Ok(items) = std::fs::read_dir(&env.unit_dir) {
+        for item in items.flatten() {
+            let name = item.file_name().to_string_lossy().to_string();
+            if !name.starts_with('.') && item.path().is_file() {
+                current_names.push(name);
+            }
+        }
+    }
+    current_names.sort();
+    if !current_names.is_empty() {
+        store::conflict_copy(&env.unit_dir, &env.parent, &unit.game, &current_names)?;
+    }
+    // Stage verified bytes in a same-volume temporary directory first.
+    let temp_dir = env
+        .parent
+        .join(format!(".linksave-restore-tmp-{}", util::unique_suffix()));
+    std::fs::create_dir_all(&temp_dir)
+        .map_err(|err| fs_error(format!("无法创建恢复暂存目录 {}", temp_dir.display()), err))?;
+    let stage_result = (|| -> Result<()> {
+        for (name, bytes) in &restored {
+            let staged = temp_dir.join(name);
+            std::fs::write(&staged, bytes)
+                .map_err(|err| fs_error(format!("无法写入暂存文件 {}", staged.display()), err))?;
+            let readback = std::fs::read(&staged)
+                .map_err(|err| fs_error(format!("无法读取暂存文件 {}", staged.display()), err))?;
+            if readback != *bytes {
+                return Err(verify_error(format!("暂存文件 {name} 回读校验失败")));
+            }
+        }
+        Ok(())
+    })();
+    if let Err(err) = stage_result {
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        return Err(err);
+    }
+    std::fs::create_dir_all(&env.unit_dir)
+        .map_err(|err| fs_error(format!("无法创建单元目录 {}", env.unit_dir.display()), err))?;
+    let restored_names: HashSet<&str> = restored.iter().map(|(name, _)| name.as_str()).collect();
+    for (name, _) in &restored {
+        let destination = env.unit_dir.join(name);
+        if destination.exists() {
+            std::fs::remove_file(&destination)
+                .map_err(|err| fs_error(format!("无法替换 {}", destination.display()), err))?;
+        }
+        std::fs::rename(temp_dir.join(name), &destination)
+            .map_err(|err| fs_error(format!("无法落位 {}", destination.display()), err))?;
+    }
+    for name in &current_names {
+        if !restored_names.contains(name.as_str()) {
+            let _ = std::fs::remove_file(env.unit_dir.join(name));
+        }
+    }
+    store::sync_dir(&env.unit_dir);
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    rep.info(format!(
+        "已从本机即时存档冲突副本 {dir_name} 恢复（当前本地单元已另存冲突副本；下次同步会按本地修改处理）"
+    ));
+    Ok(
+        Outcome::ok("restore", None, "已从本机冲突副本恢复即时存档").with_data(serde_json::json!({
+            "unit": "state",
+            "source": "local_conflict",
+            "snapshot": dir_name,
+            "target": env.unit_dir.display().to_string(),
+            "files": restored.len(),
+        })),
+    )
 }
 
 /// Offline `status`: cache + local files, no network, no writes.
@@ -3330,10 +4365,10 @@ fn put_verified_atomic(
     client: &dyn Storage,
     rep: &mut Reporter,
     unit_path: &[&str],
+    token: &str,
     name: &str,
     bytes: &[u8],
 ) -> Result<()> {
-    let token = util::unique_suffix();
     let tmp_name = format!("{name}.linksave-tmp.{token}");
     let tmp_rel = with_name(unit_path, tmp_name.as_str());
     let file_rel = with_name(unit_path, name);
@@ -3421,6 +4456,10 @@ fn execute_file_upload(
             let url = backup_cloud_unit(client, rep, &unit_path, old_meta)?;
             conflict_path = Some(PathBuf::from(url));
         }
+    } else if !unchanged {
+        if let Some(old_meta) = previous {
+            backup_cloud_history(client, rep, &unit_path, old_meta)?;
+        }
     }
 
     ensure_layout(client, rep)?;
@@ -3436,7 +4475,8 @@ fn execute_file_upload(
             format!("{} 在扫描后发生了变化：{}", local.display(), err.message()),
         )
     })?;
-    put_verified_atomic(client, rep, &unit_path, &cloud_name, &bytes)?;
+    let upload_token = util::unique_suffix();
+    put_verified_atomic(client, rep, &unit_path, &upload_token, &cloud_name, &bytes)?;
     rep.info(format!("已上传 {cloud_name}"));
 
     // Commit point: meta.json last, so a failure leaves the old meta pointing
@@ -3446,6 +4486,7 @@ fn execute_file_upload(
         client,
         rep,
         &unit_path,
+        &upload_token,
         meta::META_NAME,
         &new_meta.to_bytes()?,
     )?;

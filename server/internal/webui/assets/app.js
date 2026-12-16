@@ -356,6 +356,26 @@
       refs: null,
       returnFocus: null
     },
+    recovery: {
+      open: false,
+      loading: false,
+      busy: false,
+      platform: '',
+      sha: '',
+      unit: '',
+      scope: '',
+      gameName: '',
+      revision: '',
+      version: 0,
+      snapshots: [],
+      conflicts: [],
+      localPackFile: null,
+      localPackName: '',
+      localPackEntries: [],
+      overlay: null,
+      refs: null,
+      returnFocus: null
+    },
     confirm: {
       open: false,
       busy: false,
@@ -1109,6 +1129,16 @@
       }
       return payload;
     },
+    async verifyLibrary(id) {
+      return requestJSON(`/v1/web/libraries/${encodeURIComponent(id)}/verify`);
+    },
+    async importLibrary(id, file) {
+      return requestJSON(`/v1/web/libraries/${encodeURIComponent(id)}/import`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/zip' },
+        body: file
+      });
+    },
     async getLibrarySync(sourceId, targetId) {
       const query = targetId ? { target: targetId } : {};
       return requestJSON(`/v1/web/libraries/${encodeURIComponent(sourceId)}/sync`, { query });
@@ -1184,6 +1214,73 @@
         throw apiError('回收站列表格式不正确。', { code: 'invalid_response' });
       }
       return payload;
+    },
+    async restoreTrash(name, expectedTargetRevision) {
+      return requestJSON(`${libraryBase()}/trash/restore`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name,
+          expected_target_revision: expectedTargetRevision || ''
+        })
+      });
+    },
+    async getHistory(platform, sha, unit, scope) {
+      const query = { platform, sha, unit };
+      if (typeof scope === 'string' && scope !== '') {
+        query.scope = scope;
+      }
+      return requestJSON(`${libraryBase()}/history`, { query });
+    },
+    async restoreHistory(payload) {
+      return requestJSON(`${libraryBase()}/history/restore`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+    },
+    async pinHistory(payload) {
+      return requestJSON(`${libraryBase()}/history/pin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+    },
+    async pruneHistory(payload) {
+      return requestJSON(`${libraryBase()}/history/prune`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+    },
+    async getConflicts() {
+      const payload = await requestJSON(`${libraryBase()}/conflicts`);
+      if (!Array.isArray(payload.entries)) {
+        throw apiError('冲突备份列表格式不正确。', { code: 'invalid_response' });
+      }
+      return payload.entries;
+    },
+    async restoreConflict(payload) {
+      return requestJSON(`${libraryBase()}/conflicts/restore`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+    },
+    async inspectLocalConflicts(file) {
+      return requestJSON(`${libraryBase()}/local-conflicts/inspect`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-tar' },
+        body: file
+      });
+    },
+    async restoreLocalConflict(file, payload) {
+      return requestJSON(`${libraryBase()}/local-conflicts/restore`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-tar' },
+        query: payload,
+        body: file
+      });
     },
     async purgeTrash(name) {
       return requestJSON(`${libraryBase()}/trash`, {
@@ -1682,7 +1779,26 @@
               text: '同步存档'
             })
             : null,
-          h('a', { class: 'btn btn-ghost', href: `${base}/trash`, text: '回收站' })
+          h('a', { class: 'btn btn-ghost', href: `${base}/trash`, text: '回收站' }),
+          h('button', {
+            class: 'btn btn-ghost',
+            type: 'button',
+            'data-action': 'verify-library',
+            'data-id': id,
+            text: '校验完整性'
+          }),
+          h('a', {
+            class: 'btn btn-ghost',
+            href: `/v1/web/libraries/${encodeURIComponent(id)}/export`,
+            text: '导出备份'
+          }),
+          h('button', {
+            class: 'btn btn-ghost',
+            type: 'button',
+            'data-action': 'import-library',
+            'data-id': id,
+            text: '导入备份'
+          })
         )
       );
     });
@@ -3268,6 +3384,363 @@
     );
   }
 
+  function resetRecoveryState() {
+    state.recovery.open = false;
+    state.recovery.loading = false;
+    state.recovery.busy = false;
+    state.recovery.platform = '';
+    state.recovery.sha = '';
+    state.recovery.unit = '';
+    state.recovery.scope = '';
+    state.recovery.gameName = '';
+    state.recovery.revision = '';
+    state.recovery.version = 0;
+    state.recovery.snapshots = [];
+    state.recovery.conflicts = [];
+    state.recovery.localPackFile = null;
+    state.recovery.localPackName = '';
+    state.recovery.localPackEntries = [];
+    state.recovery.overlay = null;
+    state.recovery.refs = null;
+    state.recovery.returnFocus = null;
+  }
+
+  function closeRecovery() {
+    if (!state.recovery.open) {
+      return;
+    }
+    const returnFocus = state.recovery.returnFocus;
+    if (state.recovery.overlay) {
+      removeOverlay(state.recovery.overlay);
+    }
+    resetRecoveryState();
+    syncModalRoot();
+    if (returnFocus && returnFocus.isConnected) {
+      returnFocus.focus();
+    }
+  }
+
+  function openRecoveryModal(actionTarget) {
+    const game = state.detail.game;
+    const units = gameUnits(game);
+    const index = Number(actionTarget.getAttribute('data-unit-index'));
+    const unit = Number.isInteger(index) && index >= 0 && index < units.length ? units[index] : null;
+    if (!game || !unit) {
+      return;
+    }
+    if (state.recovery.open) {
+      closeRecovery();
+    }
+    const scope = unit.scope || '';
+    const scopeSuffix = scope ? `（${scopeText(scope)}）` : '';
+    const closeButton = h('button', {
+      class: 'modal-close',
+      type: 'button',
+      'data-modal-action': 'close-recovery',
+      'aria-label': '关闭历史与恢复',
+      text: '×'
+    });
+    const body = h('div', { class: 'modal-body' });
+    const panel = h('div', {
+      class: 'modal-panel recovery-panel',
+      role: 'dialog',
+      'aria-modal': 'true',
+      'aria-labelledby': 'recovery-title',
+      tabindex: '-1'
+    },
+      h('div', { class: 'modal-header' },
+        h('div', { class: 'modal-heading' },
+          h('h2', { class: 'modal-title', id: 'recovery-title', text: '历史版本与冲突备份' }),
+          h('p', { class: 'modal-subtitle', text: `${displayGameName(game)} · ${unitLabel(unit.unit)}${scopeSuffix}` })
+        ),
+        closeButton
+      ),
+      body,
+      h('div', { class: 'modal-footer' },
+        h('p', { class: 'modal-footer-note', text: '恢复会发布为新的当前版本并保留当前版本；固定版本不会被清理；不完整备份不能恢复。' })
+      )
+    );
+    const overlay = h('div', {
+      class: 'modal-backdrop recovery-backdrop',
+      'data-modal-layer': 'recovery'
+    }, panel);
+    state.recovery.open = true;
+    state.recovery.loading = true;
+    state.recovery.platform = rawPlatform(game);
+    state.recovery.sha = rawSha(game) || state.detail.sha || '';
+    state.recovery.unit = unit.unit || '';
+    state.recovery.scope = scope;
+    state.recovery.gameName = displayGameName(game);
+    state.recovery.overlay = overlay;
+    state.recovery.refs = { overlay, panel, body, closeButton };
+    state.recovery.returnFocus = actionTarget;
+    dom.modalRoot.hidden = false;
+    dom.modalRoot.appendChild(overlay);
+    syncModalRoot();
+    closeButton.focus();
+    loadRecoveryData();
+  }
+
+  function renderRecoveryBody() {
+    const refs = state.recovery.refs;
+    if (!refs || !state.recovery.open) {
+      return;
+    }
+    if (state.recovery.loading) {
+      refs.body.replaceChildren(h('p', { class: 'boot-state', role: 'status', text: '正在读取历史版本与冲突备份…' }));
+      return;
+    }
+    const readOnly = backendReadOnly();
+    const historyRows = state.recovery.snapshots.map((snapshot) => {
+      const id = snapshot.id || '';
+      const pinned = Boolean(snapshot.pinned);
+      return h('div', { class: 'trash-item' },
+        h('div', { class: 'trash-item-main' },
+          h('code', { class: 'trash-path', text: `v${snapshot.version || '?'}${snapshot.reason ? ` · ${snapshot.reason}` : ''}` }),
+          h('p', {
+            class: 'trash-meta',
+            text: `${formatDateTime(snapshot.created_at || '')} · ${formatBytes(snapshot.total_bytes || 0)}${snapshot.device_id ? ` · ${snapshot.device_id}` : ''}${pinned ? ' · 已固定' : ''}${snapshot.compatibility === 'incompatible' ? ' · 不兼容当前核心/格式' : (snapshot.compatibility === 'unknown' ? ' · 兼容性未知' : (snapshot.compatibility === 'compatible' ? ' · 兼容' : ''))}`
+          })
+        ),
+        h('div', { class: 'trash-item-actions' },
+          !readOnly ? h('button', {
+            class: 'btn btn-sm', type: 'button', 'data-recovery-action': 'pin-history',
+            'data-snapshot': id, 'data-pinned': String(pinned),
+            text: pinned ? '取消固定' : '固定'
+          }) : null,
+          h('button', {
+            class: 'btn btn-sm', type: 'button', 'data-recovery-action': 'restore-history',
+            'data-snapshot': id, 'data-version': String(snapshot.version || ''),
+            disabled: readOnly || !snapshot.verified || snapshot.compatibility === 'incompatible',
+            text: '恢复为新版本'
+          })
+        )
+      );
+    });
+    const conflictRows = state.recovery.conflicts.map((entry) => h('div', { class: 'trash-item' },
+      h('div', { class: 'trash-item-main' },
+        h('code', { class: 'trash-path', text: entry.backup_name || '冲突备份' }),
+        h('p', {
+          class: 'trash-meta',
+          text: `${formatDateTime(entry.created_at || '')} · ${entry.complete && entry.recoverable ? '完整且校验通过' : `不可恢复：${entry.verification || '不完整'}`}${entry.unit_version ? ` · 旧 v${entry.unit_version}` : ''}`
+        })
+      ),
+      h('div', { class: 'trash-item-actions' },
+        h('button', {
+          class: 'btn btn-sm', type: 'button', 'data-recovery-action': 'restore-conflict',
+          'data-backup': entry.backup_name || '',
+          disabled: readOnly || !entry.recoverable,
+          text: '恢复为新版本'
+        })
+      )
+    ));
+    const localEntries = asArray(state.recovery.localPackEntries).filter((entry) => entry
+      && entry.unit === state.recovery.unit);
+    const localPackRows = localEntries.map((entry) => h('div', { class: 'trash-item' },
+      h('div', { class: 'trash-item-main' },
+        h('code', { class: 'trash-path', text: entry.name || '本机冲突副本' }),
+        h('p', {
+          class: 'trash-meta',
+          text: `${formatDateTime(entry.created_at || '')} · ${asArray(entry.files).length} 个文件 · 来源：本机恢复包 ${state.recovery.localPackName || ''}`
+        })
+      ),
+      h('div', { class: 'trash-item-actions' },
+        h('button', {
+          class: 'btn btn-sm', type: 'button', 'data-recovery-action': 'restore-local-pack',
+          'data-entry': entry.id || '',
+          disabled: readOnly || !entry.id,
+          text: '恢复为云端新版本'
+        })
+      )
+    ));
+    const children = [
+      h('h3', { class: 'subhead', text: `历史版本（当前 v${state.recovery.version || '?'}）` }),
+      historyRows.length
+        ? h('div', { class: 'trash-list' }, historyRows)
+        : h('p', { class: 'detail-empty', text: '还没有可恢复的历史快照。' }),
+      state.recovery.snapshots.length && !readOnly
+        ? h('div', { class: 'modal-actions sync-footer-actions' },
+          h('button', {
+            class: 'btn btn-sm', type: 'button', 'data-recovery-action': 'prune-history',
+            text: '清理未固定的旧快照（仅保留最新）'
+          }))
+        : null,
+      h('h3', { class: 'subhead', text: '云端冲突备份' }),
+      conflictRows.length
+        ? h('div', { class: 'trash-list' }, conflictRows)
+        : h('p', { class: 'detail-empty', text: '该单元没有云端冲突备份。' }),
+      h('h3', { class: 'subhead', text: '本机冲突恢复包（可选导入）' }),
+      h('p', {
+        class: 'trash-meta',
+        text: 'Web 无法直接读取设备本地磁盘；请先在设备运行 linksave conflicts export --out 恢复包.tar，再在此上传查看。恢复只发布为云端新版本，设备随后通过正常同步拉回。'
+      }),
+      h('div', { class: 'modal-actions sync-footer-actions' },
+        h('button', {
+          class: 'btn btn-sm', type: 'button', 'data-recovery-action': 'pick-local-pack',
+          disabled: readOnly,
+          text: state.recovery.localPackName ? `更换恢复包（当前：${state.recovery.localPackName}）` : '选择本机恢复包（.tar）'
+        })
+      ),
+      localEntries.length
+        ? h('div', { class: 'trash-list' }, localPackRows)
+        : (state.recovery.localPackName
+          ? h('p', { class: 'detail-empty', text: '该恢复包中没有当前单元（sav/state）的冲突副本。' })
+          : null)
+    ];
+    refs.body.replaceChildren(fragment(...children));
+  }
+
+  async function loadRecoveryData() {
+    if (!state.recovery.open) {
+      return;
+    }
+    state.recovery.loading = true;
+    renderRecoveryBody();
+    try {
+      const [history, conflicts] = await Promise.all([
+        api.getHistory(state.recovery.platform, state.recovery.sha, state.recovery.unit, state.recovery.scope),
+        api.getConflicts()
+      ]);
+      if (!state.recovery.open) {
+        return;
+      }
+      state.recovery.revision = history.revision || '';
+      state.recovery.version = history.version || 0;
+      state.recovery.snapshots = asArray(history.snapshots);
+      state.recovery.conflicts = asArray(conflicts).filter((entry) => entry
+        && entry.platform === state.recovery.platform
+        && String(entry.rom_sha256 || '').toLowerCase() === state.recovery.sha.toLowerCase()
+        && entry.unit === state.recovery.unit && (entry.scope || '') === state.recovery.scope);
+      state.recovery.loading = false;
+      renderRecoveryBody();
+    } catch (error) {
+      if (!state.recovery.open) {
+        return;
+      }
+      state.recovery.loading = false;
+      const info = describeError(error);
+      state.recovery.refs.body.replaceChildren(h('p', { class: 'unit-error-box', text: info.message }));
+    }
+  }
+
+  async function handleRecoveryAction(actionTarget) {
+    if (!state.recovery.open || state.recovery.busy) {
+      return;
+    }
+    if (backendReadOnly()) {
+      showToast('当前存储库为只读模式。', 'info');
+      return;
+    }
+    const action = actionTarget.getAttribute('data-recovery-action') || '';
+    const base = {
+      platform: state.recovery.platform,
+      sha: state.recovery.sha,
+      unit: state.recovery.unit,
+      scope: state.recovery.scope
+    };
+    try {
+      if (action === 'restore-history') {
+        const snapshotId = actionTarget.getAttribute('data-snapshot') || '';
+        const version = actionTarget.getAttribute('data-version') || '?';
+        if (!snapshotId || !window.confirm(`将 v${version} 恢复为新的当前版本？当前 v${state.recovery.version} 会保留。`)) {
+          return;
+        }
+        state.recovery.busy = true;
+        await api.restoreHistory({
+          ...base, snapshot_id: snapshotId, expected_target_revision: state.recovery.revision
+        });
+        showToast(`已恢复为新的当前版本，旧当前版本已保留。`, 'success');
+      } else if (action === 'pin-history') {
+        const snapshotId = actionTarget.getAttribute('data-snapshot') || '';
+        const pinned = actionTarget.getAttribute('data-pinned') === 'true';
+        state.recovery.busy = true;
+        await api.pinHistory({ ...base, snapshot_id: snapshotId, pinned: !pinned });
+        showToast(pinned ? '已取消固定。' : '已固定该历史版本。', 'success');
+      } else if (action === 'prune-history') {
+        if (!window.confirm('清理未固定的旧快照？最新已验证版本和固定版本会保留。')) {
+          return;
+        }
+        state.recovery.busy = true;
+        const result = await api.pruneHistory({
+          ...base, keep_last: 1, max_age_days: 0, max_bytes: 0, dry_run: false
+        });
+        showToast(`已清理 ${asArray(result.removed).length} 个历史快照。`, 'success');
+      } else if (action === 'restore-conflict') {
+        const backupName = actionTarget.getAttribute('data-backup') || '';
+        if (!backupName || !window.confirm(`从冲突备份 ${backupName} 恢复为新的当前版本？当前版本会保留。`)) {
+          return;
+        }
+        state.recovery.busy = true;
+        await api.restoreConflict({
+          ...base, backup_name: backupName, expected_target_revision: state.recovery.revision
+        });
+        showToast('已从冲突备份恢复为新的当前版本。', 'success');
+      } else if (action === 'pick-local-pack') {
+        const input = document.createElement('input');
+        input.type = 'file';
+        input.accept = '.tar,application/x-tar';
+        input.hidden = true;
+        input.addEventListener('change', async () => {
+          const file = input.files && input.files[0];
+          input.remove();
+          if (!file || !state.recovery.open) {
+            return;
+          }
+          state.recovery.busy = true;
+          showToast('正在校验本机冲突恢复包…', 'info');
+          try {
+            const result = await api.inspectLocalConflicts(file);
+            if (!state.recovery.open) {
+              return;
+            }
+            state.recovery.localPackFile = file;
+            state.recovery.localPackName = file.name || 'local-conflicts.tar';
+            state.recovery.localPackEntries = asArray(result.entries);
+            showToast('恢复包校验通过，请选择要恢复为本机来源的云端新版本。', 'success');
+            renderRecoveryBody();
+          } catch (error) {
+            const info = describeError(error);
+            showToast(`恢复包校验失败：${info.message}`, 'error');
+          } finally {
+            state.recovery.busy = false;
+          }
+        });
+        document.body.appendChild(input);
+        input.click();
+        return;
+      } else if (action === 'restore-local-pack') {
+        const entryId = actionTarget.getAttribute('data-entry') || '';
+        const file = state.recovery.localPackFile;
+        const entry = asArray(state.recovery.localPackEntries).find((item) => item && item.id === entryId);
+        if (!file || !entry) {
+          showToast('请先选择并校验本机冲突恢复包。', 'info');
+          return;
+        }
+        if (!window.confirm(`从本机恢复包条目 ${entry.name || entryId} 恢复为云端新版本？当前版本会保留，设备之后通过正常同步拉取。`)) {
+          return;
+        }
+        state.recovery.busy = true;
+        await api.restoreLocalConflict(file, {
+          ...base, entry_id: entryId, expected_target_revision: state.recovery.revision
+        });
+        state.recovery.localPackFile = null;
+        state.recovery.localPackName = '';
+        state.recovery.localPackEntries = [];
+        showToast('已从本机恢复包恢复为云端新版本。', 'success');
+      } else {
+        return;
+      }
+      state.recovery.busy = false;
+      await loadDetailContent({ manual: false });
+      await loadRecoveryData();
+    } catch (error) {
+      state.recovery.busy = false;
+      const info = describeError(error);
+      showToast(`操作失败：${info.message}`, 'error');
+      await loadRecoveryData();
+    }
+  }
+
   function renderTrashPage() {
     const entries = asArray(state.trash.entries);
     const readOnly = backendReadOnly();
@@ -3286,12 +3759,19 @@
         ? entry.original
         : '未知路径';
       const deletedAt = entry.deleted_at || entry.modified || '';
+      const restorable = Boolean(entry.verified) && Boolean(entry.unit || (Array.isArray(entry.children) && entry.children.length));
+      const details = [
+        entry.game_name ? entry.game_name : '',
+        entry.unit ? unitLabel(entry.unit) : (Array.isArray(entry.children) && entry.children.length ? `${entry.children.length} 个单元` : ''),
+        entry.version ? `v${entry.version}` : '',
+        deletedAt ? `删除于 ${formatDateTime(deletedAt)}` : '删除时间未知'
+      ].filter(Boolean).join(' · ');
       return h('div', { class: 'trash-item' },
         h('div', { class: 'trash-item-main' },
           h('code', { class: 'trash-path', text: original }),
           h('p', {
             class: 'trash-meta',
-            text: deletedAt ? `删除于 ${formatDateTime(deletedAt)}` : '删除时间未知'
+            text: details
           })
         ),
         h('div', { class: 'trash-item-actions' },
@@ -3300,6 +3780,15 @@
             href: trashDownloadHref(entry.id),
             text: '下载'
           }),
+          !readOnly && restorable
+            ? h('button', {
+              class: 'btn btn-sm',
+              type: 'button',
+              'data-action': 'restore-trash',
+              'data-name': entry.id,
+              text: '恢复为新版本'
+            })
+            : null,
           readOnly
             ? h('span', { class: 'badge badge-neutral', text: '只读' })
             : h('button', {
@@ -3333,6 +3822,49 @@
         h('p', { class: 'boot-state', role: 'status', text: '正在加载回收站…' })
       )
     );
+  }
+
+  async function restoreTrashEntry(actionTarget) {
+    if (backendReadOnly()) {
+      showToast('当前存储库为只读模式。', 'info');
+      return;
+    }
+    const name = actionTarget.getAttribute('data-name') || '';
+    const entry = asArray(state.trash.entries).find((item) => item && item.id === name);
+    if (!entry) {
+      return;
+    }
+    let expected = '';
+    if (entry.unit && entry.platform && entry.rom_sha256) {
+      try {
+        const history = await api.getHistory(entry.platform, entry.rom_sha256, entry.unit, entry.scope || '');
+        expected = history.revision || '';
+      } catch (error) {
+        if (!error || error.status !== 404) {
+          const info = describeError(error);
+          showToast(`读取当前版本失败：${info.message}`, 'error');
+          return;
+        }
+      }
+    }
+    const label = entry.game_name || entry.original || '该条目';
+    const message = entry.unit
+      ? `将“${label}”的${unitLabel(entry.unit)}恢复为新的存档版本？当前版本会保留。`
+      : `将整款游戏“${label}”恢复到原路径？`;
+    if (!window.confirm(message)) {
+      return;
+    }
+    try {
+      await api.restoreTrash(name, expected);
+      showToast(entry.unit ? '已恢复为新的存档版本，旧当前版本已保留。' : '整款游戏已恢复。', 'success');
+      await router.show({ scroll: false });
+    } catch (error) {
+      const info = describeError(error);
+      showToast(`恢复失败：${info.message}`, 'error');
+      if (error && error.code === 'stale_confirmation') {
+        await router.show({ scroll: false });
+      }
+    }
   }
 
   function renderAboutPage(overview, options) {
@@ -3672,6 +4204,16 @@
         text: '上传/替换'
       })
       : null;
+    const historyButton = rawUnit !== '' && typeof data.path === 'string' && data.path !== ''
+      ? h('button', {
+        class: 'btn btn-sm',
+        type: 'button',
+        'data-modal-action': 'open-recovery',
+        'data-unit-index': String(index),
+        'aria-label': `查看「${displayName || '该游戏'}」${unitLabel(rawUnit)}的历史版本与冲突备份`,
+        text: '历史与恢复'
+      })
+      : null;
     return h('section', { class: 'unit-panel', 'aria-labelledby': titleId },
       h('div', { class: 'unit-panel-header' },
         h('h4', { class: 'unit-title', id: titleId },
@@ -3683,6 +4225,7 @@
             versionBadge(data.version),
             h('span', { class: 'badge badge-neutral', text: `作用域 ${scopeText(data.scope)}` })
           ),
+          historyButton,
           uploadButton,
           deleteButton
         )
@@ -3924,8 +4467,8 @@
           h('span', { class: 'danger-note-icon', 'aria-hidden': 'true', text: '!' }),
           h('span', {
             text: isUnit
-              ? '只删除这个存档单元，其它单元会保留；删除后先进入回收站。'
-              : '会删除云端该游戏的全部存档；删除后先进入回收站。请确认这确实是你要删除的游戏。'
+              ? '只删除云端这个存档单元，其它单元会保留；删除后先进入回收站。其它设备上的本地存档不会被删除，仍保留该存档的设备下次普通同步时可能再次上传它。'
+              : '会删除云端该游戏的全部存档；删除后先进入回收站。请确认这确实是你要删除的游戏。其它设备上的本地存档不会被删除，仍保留该存档的设备下次普通同步时可能再次上传它。'
           })
         ),
         summary,
@@ -3940,7 +4483,7 @@
         )
       ),
       h('div', { class: 'modal-footer' },
-        h('p', { class: 'modal-footer-note', text: '删除后先进入回收站，可在回收站永久删除。' }),
+        h('p', { class: 'modal-footer-note', text: '这里只删除云端副本；删除后先进入回收站，可在回收站恢复为新版本。如需所有设备都删除，请同时清理各设备的本地存档。' }),
         h('div', { class: 'modal-actions' }, cancelButton, confirmButton)
       )
     );
@@ -4525,11 +5068,13 @@
           unit: unit.unit || '',
           scope: unit.scope || '',
           version: unit.version,
+          sourceRevision: unit.source_revision || '',
           bytes: unit.bytes,
           files: unit.files,
           conflict: Boolean(unit.conflict),
           targetExists: Boolean(unit.target_exists),
           targetVersion: unit.target_version,
+          targetRevision: unit.target_revision || '',
           targetUpdatedAt: unit.target_updated_at || '',
           targetBytes: unit.target_bytes,
           targetFiles: unit.target_files,
@@ -4903,7 +5448,9 @@
           sha: unit.sha,
           unit: unit.unit,
           scope: unit.scope,
-          overwrite: Boolean(unit.overwrite)
+          overwrite: Boolean(unit.overwrite),
+          source_revision: unit.sourceRevision,
+          target_revision: unit.targetRevision
         }))
       });
       if (!state.sync.open || state.sync.token !== token) {
@@ -4914,7 +5461,7 @@
       if (Number(result.failed) > 0) {
         state.sync.lastResult = result;
         renderSyncBody();
-        showToast(`同步完成：复制 ${result.copied || 0}，跳过 ${result.skipped || 0}，失败 ${result.failed || 0}。`, 'error');
+        showToast(`同步未完成：新增 ${result.copied || 0}，覆盖 ${result.overwritten || 0}，跳过 ${result.skipped || 0}，失败 ${result.failed || 0}。`, 'error');
         return;
       }
       closeSync({ restoreFocus: false });
@@ -4929,6 +5476,11 @@
       }
       state.sync.busy = false;
       state.sync.lastResult = null;
+      if (error && error.code === 'stale_confirmation') {
+        showToast('源存档或目标存档已变化，正在刷新差异，请重新确认。', 'error');
+        await loadSyncOptions();
+        return;
+      }
       renderSyncBody();
       showToast(`同步失败：${describeError(error).message}`, 'error');
     }
@@ -5589,6 +6141,57 @@
         openGameDetail(platform, sha, actionTarget);
         return;
       }
+      if (action === 'verify-library') {
+        const id = actionTarget.getAttribute('data-id') || '';
+        if (!id) {
+          return;
+        }
+        showToast('正在按实际字节校验该存储库…', 'info');
+        try {
+          const result = await api.verifyLibrary(id);
+          if (result.healthy) {
+            showToast(`校验通过：${result.active_units} 个活动单元、${result.history_snapshots} 个历史快照。`, 'success');
+          } else {
+            showToast(`发现 ${result.issue_count} 个完整性问题，请在游戏详情的“历史与恢复”中查看并修复。`, 'error');
+          }
+        } catch (error) {
+          const info = describeError(error);
+          showToast(`校验失败：${info.message}`, 'error');
+        }
+        return;
+      }
+      if (action === 'import-library') {
+        const id = actionTarget.getAttribute('data-id') || '';
+        if (!id) {
+          return;
+        }
+        const input = document.createElement('input');
+        input.type = 'file';
+        input.accept = '.zip,application/zip';
+        input.hidden = true;
+        input.addEventListener('change', async () => {
+          const file = input.files && input.files[0];
+          input.remove();
+          if (!file) {
+            return;
+          }
+          if (!window.confirm(`将备份归档“${file.name}”导入该存储库？目标库必须为空，导入会校验活动单元并在失败时回滚。`)) {
+            return;
+          }
+          showToast('正在导入并校验备份归档…', 'info');
+          try {
+            const result = await api.importLibrary(id, file);
+            showToast(`导入完成：${result.games} 款游戏、${result.units} 个单元、${result.files} 个文件。`, 'success');
+            await router.show({ scroll: false });
+          } catch (error) {
+            const info = describeError(error);
+            showToast(`导入失败：${info.message}`, 'error');
+          }
+        });
+        document.body.appendChild(input);
+        input.click();
+        return;
+      }
       if (action === 'purge-trash') {
         if (backendReadOnly()) {
           showToast('当前存储库为只读模式。', 'info');
@@ -5609,6 +6212,10 @@
           const info = describeError(error);
           showToast(`清理失败：${info.message}`, 'error');
         }
+        return;
+      }
+      if (action === 'restore-trash') {
+        await restoreTrashEntry(actionTarget);
         return;
       }
       if (action === 'open-delete') {
@@ -5676,11 +6283,18 @@
     if (target.classList.contains('modal-backdrop')) {
       if (state.confirm.open && target === state.confirm.overlay) {
         closeConfirm();
+      } else if (state.recovery.open && target === state.recovery.overlay) {
+        closeRecovery();
       } else if (state.detail.open && target === state.detail.overlay) {
         closeDetail();
       } else if (state.sync.open && target === state.sync.overlay) {
         closeSync();
       }
+      return;
+    }
+    const recoveryTarget = target.closest('[data-recovery-action]');
+    if (recoveryTarget && dom.modalRoot.contains(recoveryTarget)) {
+      handleRecoveryAction(recoveryTarget);
       return;
     }
     const actionTarget = findModalAction(target);
@@ -5690,6 +6304,14 @@
     const action = actionTarget.getAttribute('data-modal-action');
     if (action === 'close-detail') {
       closeDetail();
+      return;
+    }
+    if (action === 'close-recovery') {
+      closeRecovery();
+      return;
+    }
+    if (action === 'open-recovery') {
+      openRecoveryModal(actionTarget);
       return;
     }
     if (action === 'close-confirm') {
@@ -5802,6 +6424,11 @@
 
   function handleGlobalKeydown(event) {
     if (event.key === 'Escape') {
+      if (state.recovery.open) {
+        event.preventDefault();
+        closeRecovery();
+        return;
+      }
       if (state.confirm.open) {
         if (!state.confirm.busy) {
           event.preventDefault();

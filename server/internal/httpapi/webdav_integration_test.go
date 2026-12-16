@@ -65,7 +65,14 @@ func (f *davFixture) children(rel string) []string {
 		if candidate == rel || candidate == "" {
 			return
 		}
-		rest := strings.TrimPrefix(candidate, rel+"/")
+		rest := candidate
+		if rel != "" {
+			prefix := rel + "/"
+			if !strings.HasPrefix(candidate, prefix) {
+				return
+			}
+			rest = strings.TrimPrefix(candidate, prefix)
+		}
 		if rest == "" || strings.Contains(rest, "/") {
 			return
 		}

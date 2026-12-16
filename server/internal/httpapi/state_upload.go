@@ -458,37 +458,11 @@ func (s *Server) handleWebStateUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var trashed string
-	if target != nil {
-		trashPath, trashErr := s.moveToTrash(backend, target.Path)
-		if trashErr != nil {
-			writeStoreError(w, trashErr)
-			return
-		}
-		trashed = trashPath
-	}
-	success := false
-	defer func() {
-		if success || trashed == "" {
-			return
-		}
-		s.restoreTrash(backend, trashed, targetPath)
-	}()
-	if _, mkErr := backend.cfg.Backend.Mkdir(targetPath); mkErr != nil {
-		writeStoreError(w, mkErr)
+	trashed, commitErr := stageAndCommitUnit(backend.cfg.Backend, targetPath, files, metaBytes, target != nil, "web_upload")
+	if commitErr != nil {
+		writeStoreError(w, commitErr)
 		return
 	}
-	for _, name := range sortedFileNames(files) {
-		if _, putErr := backend.cfg.Backend.Put(path.Join(targetPath, name), files[name]); putErr != nil {
-			writeStoreError(w, putErr)
-			return
-		}
-	}
-	if _, putErr := backend.cfg.Backend.Put(path.Join(targetPath, metaJSONName), metaBytes); putErr != nil {
-		writeStoreError(w, putErr)
-		return
-	}
-	success = true
 	s.markBackendIndexDirty(backend)
 	resp := map[string]any{
 		"ok":      true,

@@ -103,7 +103,12 @@ func TestWebUsersAndLibraryACL(t *testing.T) {
 	defer server.Close()
 
 	adminCookie := loginCookie(t, server.URL, "admin", "admin-pass")
-	resp := sessionRequest(t, http.MethodGet, server.URL+"/v1/web/libraries", adminCookie, nil)
+	resp := sessionRequest(t, http.MethodGet, server.URL+"/v1/web/libraries/local/overview", adminCookie, nil)
+	overview := decodeJSON(t, resp)
+	if overview["auth"] != true {
+		t.Fatalf("multi-user overview must report authentication enabled: %+v", overview)
+	}
+	resp = sessionRequest(t, http.MethodGet, server.URL+"/v1/web/libraries", adminCookie, nil)
 	value := decodeJSON(t, resp)
 	libraries := value["libraries"].([]any)
 	if len(libraries) != 3 {

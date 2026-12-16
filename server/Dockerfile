@@ -13,3 +13,8 @@ USER linksave
 EXPOSE 8788
 VOLUME ["/data"]
 ENTRYPOINT ["/usr/local/bin/linksave-server", "-listen", "0.0.0.0:8788", "-root", "/data", "-index", "/data/linksave-server.sqlite"]
+
+# The container listens on 0.0.0.0 so a published port works, and therefore
+# refuses to start until LINKSAVE_SERVER_USERNAME/PASSWORD or
+# LINKSAVE_SERVER_USERS_DB is supplied (or anonymous access is explicitly
+# enabled with LINKSAVE_SERVER_ALLOW_ANONYMOUS=true).

@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -26,20 +27,25 @@ import (
 )
 
 func main() {
+	allowAnonymousDefault, boolErr := strconv.ParseBool(envOr("LINKSAVE_SERVER_ALLOW_ANONYMOUS", "false"))
+	if boolErr != nil {
+		log.Fatalf("invalid LINKSAVE_SERVER_ALLOW_ANONYMOUS: %v", boolErr)
+	}
 	var (
-		listen        = envOr("LINKSAVE_SERVER_LISTEN", "0.0.0.0:8788")
-		root          = envOr("LINKSAVE_SERVER_ROOT", "./linksave-data")
-		username      = envOr("LINKSAVE_SERVER_USERNAME", "")
-		password      = envOr("LINKSAVE_SERVER_PASSWORD", "")
-		maxBodyS      = envOr("LINKSAVE_SERVER_MAX_BODY", "67108864")
-		cert          = envOr("LINKSAVE_SERVER_CERT", "")
-		key           = envOr("LINKSAVE_SERVER_KEY", "")
-		indexPath     = envOr("LINKSAVE_SERVER_INDEX", "")
-		librariesPath = envOr("LINKSAVE_SERVER_LIBRARIES", "")
-		backendsPath  = envOr("LINKSAVE_SERVER_BACKENDS", "")
-		usersDB       = envOr("LINKSAVE_SERVER_USERS_DB", "")
-		usersRoot     = envOr("LINKSAVE_SERVER_USERS_ROOT", "")
-		showVer       = false
+		listen         = envOr("LINKSAVE_SERVER_LISTEN", "127.0.0.1:8788")
+		root           = envOr("LINKSAVE_SERVER_ROOT", "./linksave-data")
+		username       = envOr("LINKSAVE_SERVER_USERNAME", "")
+		password       = envOr("LINKSAVE_SERVER_PASSWORD", "")
+		maxBodyS       = envOr("LINKSAVE_SERVER_MAX_BODY", "67108864")
+		cert           = envOr("LINKSAVE_SERVER_CERT", "")
+		key            = envOr("LINKSAVE_SERVER_KEY", "")
+		indexPath      = envOr("LINKSAVE_SERVER_INDEX", "")
+		librariesPath  = envOr("LINKSAVE_SERVER_LIBRARIES", "")
+		backendsPath   = envOr("LINKSAVE_SERVER_BACKENDS", "")
+		usersDB        = envOr("LINKSAVE_SERVER_USERS_DB", "")
+		usersRoot      = envOr("LINKSAVE_SERVER_USERS_ROOT", "")
+		allowAnonymous = allowAnonymousDefault
+		showVer        = false
 	)
 	flag.StringVar(&listen, "listen", listen, "listen address, e.g. 0.0.0.0:8788")
 	flag.StringVar(&root, "root", root, "local storage root directory")
@@ -53,6 +59,7 @@ func main() {
 	flag.StringVar(&backendsPath, "backends", backendsPath, "deprecated alias for -libraries")
 	flag.StringVar(&usersDB, "users-db", usersDB, "users/sessions SQLite file (enables multi-user web login)")
 	flag.StringVar(&usersRoot, "users-root", usersRoot, "root directory for normal-user local libraries")
+	flag.BoolVar(&allowAnonymous, "allow-anonymous", allowAnonymous, "explicitly allow unauthenticated access on a non-loopback listen address")
 	flag.BoolVar(&showVer, "version", false, "print the server version and exit")
 	flag.Parse()
 
@@ -160,8 +167,18 @@ func main() {
 		}
 		logger.Printf("multi-user mode: %d user(s), users root %s", len(users), usersRoot)
 	}
-	if userStore == nil && strings.TrimSpace(username) == "" {
-		logger.Printf("warning: -username is empty; authentication is disabled (listen=%s)", listen)
+	authEnabled := userStore != nil || strings.TrimSpace(username) != ""
+	if !authEnabled {
+		if listenErr := validateListenSecurity(listen, false, allowAnonymous); listenErr != nil {
+			log.Fatal(listenErr)
+		}
+		if allowAnonymous {
+			logger.Printf("warning: explicit anonymous mode; archive read/write is allowed without authentication (listen=%s)", listen)
+		} else {
+			logger.Printf("warning: authentication is disabled; archive access is limited to loopback (listen=%s)", listen)
+		}
+	} else if allowAnonymous {
+		logger.Printf("warning: -allow-anonymous is set but authentication is enabled; anonymous access is not enabled")
 	}
 
 	var webBackends []httpapi.WebBackendConfig
@@ -228,7 +245,7 @@ func main() {
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Printf("listening on %s root=%s tls=%t auth=%t", listen, store.Root(), cert != "", username != "")
+		logger.Printf("listening on %s root=%s tls=%t auth=%t", listen, store.Root(), cert != "", authEnabled)
 		if cert != "" {
 			errCh <- server.ListenAndServeTLS(cert, key)
 			return
@@ -258,6 +275,28 @@ func envOr(name, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+// isLoopbackListen reports whether addr can only be reached through the local
+// loopback interface. Wildcard (:8788) and empty hosts are not loopback.
+func isLoopbackListen(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return false
+	}
+	host = strings.Trim(host, "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func validateListenSecurity(listen string, authEnabled, allowAnonymous bool) error {
+	if authEnabled || isLoopbackListen(listen) || allowAnonymous {
+		return nil
+	}
+	return fmt.Errorf("refusing unauthenticated listen on %s: configure -username/-password or -users-db, bind a loopback address, or explicitly pass -allow-anonymous", listen)
 }
 
 type backendsFile struct {

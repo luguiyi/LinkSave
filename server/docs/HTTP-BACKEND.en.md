@@ -37,10 +37,11 @@ GET https://sync.example.com/v1/objects?path=linksave%2FGBA%2F...%2Fresume.state
 
 ## Authentication
 
-HTTP Basic. If `-username` is empty the server disables authentication; the
-default listen address is `0.0.0.0:8788`, so anonymous mode is only suitable
-for a trusted LAN. LinkSave sends the configured `username`/`password`; it never
-logs credentials.
+HTTP Basic (or user-database authentication when `-users-db` is configured).
+The default listen address is `127.0.0.1:8788`. An unauthenticated non-loopback
+listener is refused unless `-allow-anonymous` (or
+`LINKSAVE_SERVER_ALLOW_ANONYMOUS=true`) is explicitly enabled. LinkSave sends
+the configured `username`/`password`; it never logs credentials.
 
 ## Endpoints
 
@@ -78,6 +79,16 @@ Raw body. Parent directories must exist; the server writes via a temp file and
 rename (atomic replace on Unix; Windows has a small window when replacing an
 existing target). `201` created, `204` replaced, `409` missing parent, `413` too large.
 
+**Active unit protection**: a direct PUT that would replace a payload file or
+`meta.json` inside a unit whose manifest already exists returns
+`409 use_atomic_move`. The LinkSave client keeps its original wire protocol:
+PUT `<name>.linksave-tmp.<token>` and then MOVE to the target name. The server
+keeps those temporary objects in hidden staging. Payload MOVEs do not modify
+the active unit; only the MOVE of `meta.json` validates and publishes the whole
+unit. An interrupted upload leaves the old version readable. If two clients
+start from the same old version, the second manifest commit returns
+`409 stale_base` without damaging the first client's data and manifest.
+
 ### `DELETE /v1/objects?path=PATH`
 
 `204` deleted, `404` missing. Directories must be empty.
@@ -94,8 +105,10 @@ Creates the directory and parents. `201` created, `204` already exists.
 
 `200` moved, `404` source missing, `409` destination parent missing or
 destination exists with `overwrite=false`. The client sends `overwrite=true` for
-LinkSave's upload temp-file commit; on `405/501/409` LinkSave falls back to a
-direct PUT (same as WebDAV).
+LinkSave's upload temp-file commit. A MOVE from `.linksave-tmp.<token>` uses
+the atomic unit staging protocol above. If the recorded base changed, the
+server returns `409 stale_base`; a client must not fall back to overwriting the
+active manifest directly. Other moves keep the ordinary semantics.
 
 ## Web console
 
@@ -118,8 +131,8 @@ JSON. The indexes are derived and rebuild automatically.
 | POST | `/v1/web/logout` | destroy the browser session |
 | GET | `/v1/web/libraries` | libraries visible to the current user, with stats/status |
 | GET | `/v1/web/libraries/{id}/overview` | counters, platform breakdown, recent updates, server info |
-| GET | `/v1/web/libraries/{id}/sync` | sync targets, source saves and target-conflict flags |
-| POST | `/v1/web/libraries/{id}/sync` | copy/overwrite selected saves; overwritten target units go to trash first |
+| GET | `/v1/web/libraries/{id}/sync` | sync targets, source saves, conflict flags and `source_revision`/`target_revision` |
+| POST | `/v1/web/libraries/{id}/sync` | verify and stage selected saves; items must carry preview revisions; stale confirmations return `409 stale_confirmation`, failed items return `207`/`ok=false` |
 | GET | `/v1/web/libraries/{id}/games` | games grouped by platform + ROM SHA-256 |
 | GET | `/v1/web/libraries/{id}/game?platform=GBA&sha=...` | one game; units include raw `meta.json` |
 | GET | `/v1/web/libraries/{id}/download?path=...` | download one file as an attachment |
@@ -128,7 +141,20 @@ JSON. The indexes are derived and rebuild automatically.
 | POST | `/v1/web/libraries/{id}/state?platform=GBA&sha=...&scope=...` | upload/replace a state (`.state` or ring zip) |
 | GET | `/v1/web/libraries/{id}/trash` | list trash entries |
 | GET | `/v1/web/libraries/{id}/trash/download?name=...` | download a trash entry as a zip |
+| POST | `/v1/web/libraries/{id}/trash/restore` | verify a trash backup and restore it as a new version (or move a deleted game back when absent) |
 | DELETE | `/v1/web/libraries/{id}/trash?name=...` | permanently purge a trash entry |
+| GET | `/v1/web/libraries/{id}/history?platform=...&sha=...&unit=...&scope=...` | list immutable history snapshots for one unit |
+| POST | `/v1/web/libraries/{id}/history/restore` | publish a history snapshot as a new version, preserving the current version and checking target revision |
+| POST | `/v1/web/libraries/{id}/history/pin` | pin or unpin a history snapshot; pinned snapshots are never pruned |
+| POST | `/v1/web/libraries/{id}/history/prune` | prune by `keep_last`, `max_age_days` and `max_bytes`, with `dry_run`; pinned snapshots and the newest verified copy are always protected |
+| GET | `/v1/web/libraries/{id}/verify` | recompute hashes/manifests from actual bytes for active units and history snapshots, returning health and issues without modifying data |
+| GET | `/v1/web/libraries/{id}/conflicts` | list `.conflict.*` cloud conflict backups kept inside active units with completeness/recoverability |
+| POST | `/v1/web/libraries/{id}/conflicts/restore` | publish a complete, byte-verified conflict backup as a new current version while preserving the pre-restore version |
+| GET | `/v1/web/libraries/{id}/export` | export active saves, history snapshots, conflict backups and layout as a ZIP (excluding trash and transaction/temp/audit directories) |
+| POST | `/v1/web/libraries/{id}/import` | import that archive into an empty library (1 GiB limit); verifies every active unit and history snapshot after writing and rolls back on failure; never overwrites existing games |
+| GET | `/v1/web/libraries/{id}/audit?limit=...` | read recent write-operation audit events (default 100, max 1000, newest first; no credentials) |
+| POST | `/v1/web/libraries/{id}/local-conflicts/inspect` | upload a `.tar` recovery pack produced by CLI `conflicts export`; verifies format, paths, file sizes and SHA-256 and returns entry metadata without writing data |
+| POST | `/v1/web/libraries/{id}/local-conflicts/restore?entry_id=&platform=&sha=&unit=&scope=&expected_target_revision=` | re-verify the pack and publish the selected local conflict copy as a new version using the existing cloud meta as template; keeps the old current version and hidden history dirs; the target unit must exist and stale revisions return `409 stale_confirmation` |
 | DELETE | `/v1/web/libraries/{id}/unit?platform=GBA&sha=...&unit=state&scope=...` | move a unit to trash |
 | DELETE | `/v1/web/libraries/{id}/game?platform=GBA&sha=...` | move a whole game to trash |
 | GET | `/v1/web/users` | list users (admin) |
@@ -179,9 +205,26 @@ Uploads are restricted to LinkSave files:
 - Creating a missing state unit requires `template=<existing state unit path>`;
   the server copies `core`, `state_format` and `ring.max` and never invents a
   new state lane.
-- The server recomputes file hashes and `aggregate_hash`, increments `version`
-  and writes `meta.json` last. Old units/versions move to the hidden
-  `.linksave-trash/` directory at the backend root.
+- The server recomputes file hashes and `aggregate_hash`, writes and verifies
+  the complete unit in hidden staging, then switches the active unit through a
+  journaled transaction. `version` is incremented and old units/versions move
+  to the hidden `.linksave-trash/` directory. A failure or interruption leaves
+  the old unit directly readable.
+- Before each successful server-side replacement the old complete unit is also
+  stored as an immutable snapshot under `.linksave-server/history/`.
+  `/history/restore` publishes selected historical content as a new target
+  version, keeps the pre-restore version, and undo is another new version.
+- Every history entry reports `compatibility` (`compatible`/`incompatible`/
+  `unknown`) by comparing the snapshot's `core`/`state_format` with the current
+  unit; restore enforces the same check. Save states and battery saves remain
+  independent units and are not promised as paired snapshots.
+- Cross-library imports allocate `target current version + 1` (or 1 for a new
+  target) instead of copying the source version number, and record source
+  library/version/meta digest/import time in `meta.json`'s `imported_from`.
+- Trash records carry game/platform/ROM/unit/scope/version/device/file/byte/
+  reason/digest metadata. `/trash/restore` verifies stored bytes first, restores
+  a unit as a new version when the target exists, and restores a whole game
+  only when that game is currently absent.
 - Trash never participates in LinkSave sync, but deletion is not a tombstone:
   a device that still has a local save may push it back.
 
@@ -192,7 +235,8 @@ Uploads are restricted to LinkSave files:
 ```
 
 Stable error codes: `bad_path`, `not_found`, `library_not_found`, `conflict`, `auth`,
-`body_too_large`, `io`, `bad_request`, `method_not_allowed`.
+`body_too_large`, `io`, `bad_request`, `method_not_allowed`, plus
+`stale_confirmation`, `stale_base`, `use_atomic_move` and `integrity_mismatch`.
 
 LinkSave maps `401/403` to `auth`, `404/410` to a missing object, `408` to
 `timeout`, and other failures to `server`.

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path"
 	"path/filepath"
 	"strings"
@@ -24,7 +25,7 @@ func seedSyncSource(t *testing.T, store *storage.Store, sha string) {
 	if _, err := store.Put("layout.json", []byte(`{"layout":2,"app":"linksave","units":["state","sav"]}`)); err != nil {
 		t.Fatal(err)
 	}
-	meta := []byte(`{"schema":2,"kind":"sav","unit":{"platform":"GBA","rom_sha256":"` + sha + `","game":"同步游戏"},"version":1,"device_id":"dev","updated_at":"2026-12-14T10:00:00Z","files":{"同步游戏.sav":{"sha256":"` + strings.Repeat("a", 64) + `","size":4}}}`)
+	meta := []byte(`{"schema":2,"kind":"sav","unit":{"platform":"GBA","rom_sha256":"` + sha + `","game":"同步游戏"},"version":1,"device_id":"dev","updated_at":"2026-12-14T10:00:00Z","files":{"同步游戏.sav":{"sha256":"` + sha256Hex([]byte("sram")) + `","size":4}}}`)
 	if _, err := store.Put("GBA/"+sha+"/sav/meta.json", meta); err != nil {
 		t.Fatal(err)
 	}
@@ -73,6 +74,60 @@ func findTrashPayload(t *testing.T, store *storage.Store, rel string) ([]byte, b
 	return nil, false
 }
 
+func syncSelectionFromPreview(t *testing.T, baseURL, sourceID, targetID, platform, sha, unitKind, scope string, overwrite bool) map[string]any {
+	t.Helper()
+	endpoint := baseURL + "/v1/web/libraries/" + sourceID + "/sync?target=" + url.QueryEscape(targetID)
+	resp := request(t, http.MethodGet, endpoint, nil, "", "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("sync preview status=%d", resp.StatusCode)
+	}
+	options := decodeJSON(t, resp)
+	for _, gameValue := range options["games"].([]any) {
+		game := gameValue.(map[string]any)
+		if game["platform"] != platform || !strings.EqualFold(fmt.Sprint(game["sha"]), sha) {
+			continue
+		}
+		for _, unitValue := range game["units"].([]any) {
+			unit := unitValue.(map[string]any)
+			unitScope, _ := unit["scope"].(string)
+			if unit["unit"] != unitKind || unitScope != scope {
+				continue
+			}
+			sourceRevision, _ := unit["source_revision"].(string)
+			targetRevision, _ := unit["target_revision"].(string)
+			return map[string]any{
+				"platform":        platform,
+				"sha":             sha,
+				"unit":            unitKind,
+				"scope":           scope,
+				"overwrite":       overwrite,
+				"source_revision": sourceRevision,
+				"target_revision": targetRevision,
+			}
+		}
+	}
+	t.Fatalf("sync preview did not contain %s/%s/%s(%s)", platform, sha, unitKind, scope)
+	return nil
+}
+
+func postWebSync(t *testing.T, baseURL, sourceID string, form map[string]any) (*http.Response, map[string]any) {
+	t.Helper()
+	body, err := json.Marshal(form)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodPost, baseURL+"/v1/web/libraries/"+sourceID+"/sync", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set(webCSRFHeader, "1")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp, decodeJSON(t, resp)
+}
+
 func TestWebLibrarySyncCopiesAndSkipsExisting(t *testing.T) {
 	sourceStore, err := storage.New(t.TempDir(), 1<<20)
 	if err != nil {
@@ -108,19 +163,11 @@ func TestWebLibrarySyncCopiesAndSkipsExisting(t *testing.T) {
 		t.Fatalf("sync units = %+v", units)
 	}
 
-	body, _ := json.Marshal(map[string]any{
+	form := map[string]any{
 		"target": "b",
-		"items": []map[string]string{
-			{"platform": "GBA", "sha": testSHA, "unit": "sav"},
-		},
-	})
-	req, _ := http.NewRequest(http.MethodPost, server.URL+"/v1/web/libraries/a/sync", bytes.NewReader(body))
-	req.Header.Set(webCSRFHeader, "1")
-	r, err = http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
+		"items":  []any{syncSelectionFromPreview(t, server.URL, "a", "b", "GBA", testSHA, "sav", "", false)},
 	}
-	value = decodeJSON(t, r)
+	r, value = postWebSync(t, server.URL, "a", form)
 	if r.StatusCode != http.StatusOK {
 		t.Fatalf("sync status=%d value=%+v", r.StatusCode, value)
 	}
@@ -142,13 +189,8 @@ func TestWebLibrarySyncCopiesAndSkipsExisting(t *testing.T) {
 		t.Fatalf("existing target unit must be skipped: %+v", units)
 	}
 
-	req, _ = http.NewRequest(http.MethodPost, server.URL+"/v1/web/libraries/a/sync", bytes.NewReader(body))
-	req.Header.Set(webCSRFHeader, "1")
-	r, err = http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	value = decodeJSON(t, r)
+	form["items"] = []any{syncSelectionFromPreview(t, server.URL, "a", "b", "GBA", testSHA, "sav", "", false)}
+	r, value = postWebSync(t, server.URL, "a", form)
 	result = value["result"].(map[string]any)
 	if result["copied"] != float64(0) || result["skipped"] != float64(1) {
 		t.Fatalf("second sync result = %+v", result)
@@ -176,17 +218,11 @@ func TestWebLibrarySyncRejectsReadOnlyTarget(t *testing.T) {
 	server := httptest.NewServer(handler)
 	defer server.Close()
 
-	body, _ := json.Marshal(map[string]any{
+	form := map[string]any{
 		"target": "b",
-		"items":  []map[string]string{{"platform": "GBA", "sha": testSHA, "unit": "sav"}},
-	})
-	req, _ := http.NewRequest(http.MethodPost, server.URL+"/v1/web/libraries/a/sync", bytes.NewReader(body))
-	req.Header.Set(webCSRFHeader, "1")
-	r, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
+		"items":  []any{syncSelectionFromPreview(t, server.URL, "a", "b", "GBA", testSHA, "sav", "", false)},
 	}
-	value := decodeJSON(t, r)
+	r, value := postWebSync(t, server.URL, "a", form)
 	if r.StatusCode != http.StatusConflict || value["error"] != "read_only" {
 		t.Fatalf("read-only sync status=%d value=%+v", r.StatusCode, value)
 	}
@@ -220,17 +256,11 @@ func TestWebLibrarySyncRejectsTargetWithoutLayout(t *testing.T) {
 	if r.StatusCode != http.StatusOK || value["target_ready"] != false {
 		t.Fatalf("layout-less target options status=%d value=%+v", r.StatusCode, value)
 	}
-	body, _ := json.Marshal(map[string]any{
+	form := map[string]any{
 		"target": "b",
-		"items":  []map[string]string{{"platform": "GBA", "sha": testSHA, "unit": "sav"}},
-	})
-	req, _ := http.NewRequest(http.MethodPost, server.URL+"/v1/web/libraries/a/sync", bytes.NewReader(body))
-	req.Header.Set(webCSRFHeader, "1")
-	r, err = http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
+		"items":  []any{syncSelectionFromPreview(t, server.URL, "a", "b", "GBA", testSHA, "sav", "", false)},
 	}
-	value = decodeJSON(t, r)
+	r, value = postWebSync(t, server.URL, "a", form)
 	if r.StatusCode != http.StatusConflict || value["error"] != "conflict" {
 		t.Fatalf("layout-less target sync status=%d value=%+v", r.StatusCode, value)
 	}
@@ -265,17 +295,11 @@ func TestWebLibrarySyncCopiesToWebDAV(t *testing.T) {
 	server := httptest.NewServer(handler)
 	defer server.Close()
 
-	body, _ := json.Marshal(map[string]any{
+	form := map[string]any{
 		"target": "dav",
-		"items":  []map[string]string{{"platform": "GBA", "sha": testSHA, "unit": "sav"}},
-	})
-	req, _ := http.NewRequest(http.MethodPost, server.URL+"/v1/web/libraries/a/sync", bytes.NewReader(body))
-	req.Header.Set(webCSRFHeader, "1")
-	r, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
+		"items":  []any{syncSelectionFromPreview(t, server.URL, "a", "dav", "GBA", testSHA, "sav", "", false)},
 	}
-	value := decodeJSON(t, r)
+	r, value := postWebSync(t, server.URL, "a", form)
 	if r.StatusCode != http.StatusOK || value["result"].(map[string]any)["copied"] != float64(1) {
 		t.Fatalf("webdav sync status=%d value=%+v", r.StatusCode, value)
 	}
@@ -297,7 +321,7 @@ func TestWebLibrarySyncComparesContentAndOverwritesWithTrash(t *testing.T) {
 		t.Fatal(err)
 	}
 	seedSyncSource(t, sourceStore, testSHA)
-	seedSyncTargetUnit(t, targetStore, testSHA, "1", strings.Repeat("b", 64), "old0", "2026-12-13T10:00:00Z")
+	seedSyncTargetUnit(t, targetStore, testSHA, "1", sha256Hex([]byte("old0")), "old0", "2026-12-13T10:00:00Z")
 	handler := New(Config{
 		Store: sourceStore,
 		WebBackends: []WebBackendConfig{
@@ -323,19 +347,11 @@ func TestWebLibrarySyncComparesContentAndOverwritesWithTrash(t *testing.T) {
 		t.Fatalf("diffs = %+v", diffs)
 	}
 
-	body, _ := json.Marshal(map[string]any{
+	form := map[string]any{
 		"target": "b",
-		"items": []map[string]any{{
-			"platform": "GBA", "sha": testSHA, "unit": "sav",
-		}},
-	})
-	req, _ := http.NewRequest(http.MethodPost, server.URL+"/v1/web/libraries/a/sync", bytes.NewReader(body))
-	req.Header.Set(webCSRFHeader, "1")
-	r, err = http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
+		"items":  []any{syncSelectionFromPreview(t, server.URL, "a", "b", "GBA", testSHA, "sav", "", false)},
 	}
-	value = decodeJSON(t, r)
+	r, value = postWebSync(t, server.URL, "a", form)
 	result := value["result"].(map[string]any)
 	if result["skipped"] != float64(1) || result["overwritten"] != float64(0) {
 		t.Fatalf("no-overwrite result = %+v", result)
@@ -345,19 +361,8 @@ func TestWebLibrarySyncComparesContentAndOverwritesWithTrash(t *testing.T) {
 		t.Fatalf("target must remain unchanged without overwrite: %q %v", oldPayload, getErr)
 	}
 
-	body, _ = json.Marshal(map[string]any{
-		"target": "b",
-		"items": []map[string]any{{
-			"platform": "GBA", "sha": testSHA, "unit": "sav", "overwrite": true,
-		}},
-	})
-	req, _ = http.NewRequest(http.MethodPost, server.URL+"/v1/web/libraries/a/sync", bytes.NewReader(body))
-	req.Header.Set(webCSRFHeader, "1")
-	r, err = http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	value = decodeJSON(t, r)
+	form["items"] = []any{syncSelectionFromPreview(t, server.URL, "a", "b", "GBA", testSHA, "sav", "", true)}
+	r, value = postWebSync(t, server.URL, "a", form)
 	result = value["result"].(map[string]any)
 	if result["overwritten"] != float64(1) || result["failed"] != float64(0) {
 		t.Fatalf("overwrite result = %+v", result)
@@ -382,7 +387,7 @@ func TestWebLibrarySyncSkipsIdenticalFilesDespiteMetaVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	seedSyncSource(t, sourceStore, testSHA)
-	seedSyncTargetUnit(t, targetStore, testSHA, "1", strings.Repeat("a", 64), "sram", "2026-12-13T10:00:00Z")
+	seedSyncTargetUnit(t, targetStore, testSHA, "1", sha256Hex([]byte("sram")), "sram", "2026-12-13T10:00:00Z")
 	handler := New(Config{
 		Store: sourceStore,
 		WebBackends: []WebBackendConfig{
@@ -400,19 +405,11 @@ func TestWebLibrarySyncSkipsIdenticalFilesDespiteMetaVersion(t *testing.T) {
 		t.Fatalf("identical comparison = %+v", unit)
 	}
 
-	body, _ := json.Marshal(map[string]any{
+	form := map[string]any{
 		"target": "b",
-		"items": []map[string]any{{
-			"platform": "GBA", "sha": testSHA, "unit": "sav", "overwrite": true,
-		}},
-	})
-	req, _ := http.NewRequest(http.MethodPost, server.URL+"/v1/web/libraries/a/sync", bytes.NewReader(body))
-	req.Header.Set(webCSRFHeader, "1")
-	r, err = http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
+		"items":  []any{syncSelectionFromPreview(t, server.URL, "a", "b", "GBA", testSHA, "sav", "", true)},
 	}
-	value = decodeJSON(t, r)
+	r, value = postWebSync(t, server.URL, "a", form)
 	result := value["result"].(map[string]any)
 	if result["skipped"] != float64(1) || result["overwritten"] != float64(0) {
 		t.Fatalf("identical sync result = %+v", result)

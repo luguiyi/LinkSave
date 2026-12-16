@@ -24,6 +24,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::{fs_error, ErrorKind, LinkError, Result};
+use crate::hash;
 use crate::paths;
 use crate::util;
 
@@ -32,6 +33,7 @@ pub const BACKUP_PREFIX: &str = ".linksave-backup-";
 /// Journal file inside a backup directory (never a whitelist file name).
 pub const JOURNAL_NAME: &str = ".linksave-journal";
 pub const CONFLICT_MARKER: &str = ".conflict.";
+pub const LOCAL_CONFLICT_MANIFEST: &str = ".linksave-conflict.json";
 pub const LOCK_STALE_SECS: u64 = 600;
 pub const SAV_WORK_PREFIX: &str = "sav-";
 /// Downloaded battery file before its atomic rename into `Saves/`.
@@ -387,13 +389,57 @@ fn conflict_copy_stamped(
     std::fs::create_dir(&target)
         .map_err(|err| fs_error(format!("无法创建冲突副本 {}", target.display()), err))?;
     let result = (|| -> Result<()> {
+        let mut file_records = serde_json::Map::new();
+        let mut incomplete = Vec::new();
         for name in names {
             let from = unit_dir.join(name);
             if !from.is_file() {
+                file_records.insert(
+                    name.clone(),
+                    serde_json::json!({
+                        "size": 0,
+                        "status": "missing",
+                    }),
+                );
+                incomplete.push(format!("{name}（缺失）"));
                 continue;
             }
-            copy_file_sync(&from, &target.join(name))?;
+            let destination = target.join(name);
+            let source_sha = hash::sha256_file(&from)?;
+            let size = std::fs::metadata(&from)
+                .map_err(|err| fs_error(format!("无法读取 {}", from.display()), err))?
+                .len();
+            copy_file_sync(&from, &destination)?;
+            let copy_sha = hash::sha256_file(&destination)?;
+            if !hash::digest_eq(&source_sha, &copy_sha)
+                || destination.metadata().map(|m| m.len()).ok() != Some(size)
+            {
+                return Err(LinkError::new(
+                    ErrorKind::Verify,
+                    format!("本地冲突副本 {name} 复制后校验失败"),
+                ));
+            }
+            file_records.insert(
+                name.clone(),
+                serde_json::json!({
+                    "sha256": source_sha,
+                    "size": size,
+                    "status": "verified",
+                }),
+            );
         }
+        let manifest = serde_json::json!({
+            "schema": 1,
+            "kind": "linksave-local-conflict-backup",
+            "created_at": util::now_iso8601(),
+            "complete": incomplete.is_empty(),
+            "incomplete_files": incomplete,
+            "files": file_records,
+        });
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|err| {
+            LinkError::new(ErrorKind::Fs, format!("生成本地冲突副本清单失败：{err}"))
+        })?;
+        atomic_write(&target.join(LOCAL_CONFLICT_MANIFEST), &manifest_bytes)?;
         Ok(())
     })();
     if let Err(err) = result {
@@ -584,7 +630,49 @@ pub fn backup_local_sav(target: &Path, game: &str) -> Result<PathBuf> {
 /// Copy the current local file to its conflict name before it is replaced.
 pub fn backup_local_file(target: &Path, game: &str, ext: &str) -> Result<PathBuf> {
     let backup = conflict_path(target, game, ext);
+    let source_sha = hash::sha256_file(target)?;
+    let size = std::fs::metadata(target)
+        .map_err(|err| fs_error(format!("无法读取 {}", target.display()), err))?
+        .len();
     copy_file_sync(target, &backup)?;
+    let copy_sha = hash::sha256_file(&backup)?;
+    if !hash::digest_eq(&source_sha, &copy_sha)
+        || backup.metadata().map(|m| m.len()).ok() != Some(size)
+    {
+        let _ = std::fs::remove_file(&backup);
+        return Err(LinkError::new(
+            ErrorKind::Verify,
+            format!("本地冲突副本 {} 复制后校验失败", backup.display()),
+        ));
+    }
+    let backup_name = backup
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let manifest = serde_json::json!({
+        "schema": 1,
+        "kind": "linksave-local-conflict-file",
+        "created_at": util::now_iso8601(),
+        "source_name": target.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default(),
+        "complete": true,
+        "files": {
+            backup_name.clone(): {
+                "sha256": source_sha,
+                "size": size,
+                "status": "verified",
+            }
+        },
+    });
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|err| LinkError::new(ErrorKind::Fs, format!("生成本地冲突副本清单失败：{err}")))?;
+    let manifest_path = backup
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!(".linksave-conflict.{backup_name}.json"));
+    if let Err(err) = atomic_write(&manifest_path, &manifest_bytes) {
+        let _ = std::fs::remove_file(&backup);
+        return Err(err);
+    }
     Ok(backup)
 }
 
@@ -896,6 +984,16 @@ mod tests {
             .to_string_lossy()
             .starts_with("合金弹头.conflict."));
         assert_eq!(std::fs::read(first.join("resume.state")).unwrap(), b"r");
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(first.join(LOCAL_CONFLICT_MANIFEST)).unwrap())
+                .unwrap();
+        assert_eq!(manifest["schema"], 1);
+        assert_eq!(manifest["complete"], true);
+        assert_eq!(manifest["files"]["resume.state"]["status"], "verified");
+        assert_eq!(
+            manifest["files"]["resume.state"]["sha256"],
+            hash::sha256_hex(b"r")
+        );
         assert!(!first
             .join("resume-refused-2026-10-20_10-00-00.state")
             .exists());
@@ -1018,6 +1116,20 @@ mod tests {
         assert!(name.starts_with("合金弹头.conflict."), "{name}");
         assert!(name.ends_with(".sav"), "{name}");
         assert_eq!(std::fs::read(&first).unwrap(), b"old-sram");
+        let manifest_path = saves.join(format!(
+            ".linksave-conflict.{}.json",
+            first.file_name().unwrap().to_string_lossy()
+        ));
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+        assert_eq!(manifest["schema"], 1);
+        assert_eq!(manifest["kind"], "linksave-local-conflict-file");
+        assert_eq!(manifest["complete"], true);
+        assert_eq!(manifest["files"][&name]["status"], "verified");
+        assert_eq!(
+            manifest["files"][&name]["sha256"],
+            hash::sha256_hex(b"old-sram")
+        );
         // The original is untouched by the backup step.
         assert_eq!(std::fs::read(&target).unwrap(), b"old-sram");
 
@@ -1051,6 +1163,26 @@ mod tests {
         }
         let name = uniquified.expect("the suffix branch was never taken");
         assert!(name.ends_with(".sav"), "{name}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_conflict_copy_marks_missing_sources_incomplete() {
+        let root = temp_root("conflict-incomplete");
+        let unit = root.join("unit");
+        let parent = root.join("parent");
+        std::fs::create_dir_all(&unit).unwrap();
+        std::fs::write(unit.join("resume.state"), b"present").unwrap();
+        let names = vec!["resume.state".to_string(), "missing.state".to_string()];
+        let copy =
+            conflict_copy_stamped(&unit, &parent, "Game", &names, "2026-10-20_10-00-00").unwrap();
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(copy.join(LOCAL_CONFLICT_MANIFEST)).unwrap())
+                .unwrap();
+        assert_eq!(manifest["complete"], false);
+        assert_eq!(manifest["files"]["resume.state"]["status"], "verified");
+        assert_eq!(manifest["files"]["missing.state"]["status"], "missing");
+        assert!(!copy.join("missing.state").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

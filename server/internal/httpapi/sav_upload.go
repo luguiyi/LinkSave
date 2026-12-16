@@ -269,35 +269,18 @@ func (s *Server) handleWebSavUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var trashed string
-	if target != nil {
-		trashPath, trashErr := s.moveToTrash(backend, target.Path)
-		if trashErr != nil {
-			writeStoreError(w, trashErr)
-			return
-		}
-		trashed = trashPath
-	}
-	success := false
-	defer func() {
-		if success || trashed == "" {
-			return
-		}
-		s.restoreTrash(backend, trashed, unitPath)
-	}()
-	if _, mkErr := backend.cfg.Backend.Mkdir(unitPath); mkErr != nil {
-		writeStoreError(w, mkErr)
+	trashed, commitErr := stageAndCommitUnit(
+		backend.cfg.Backend,
+		unitPath,
+		map[string][]byte{fileName: body},
+		metaBytes,
+		target != nil,
+		"web_upload",
+	)
+	if commitErr != nil {
+		writeStoreError(w, commitErr)
 		return
 	}
-	if _, putErr := backend.cfg.Backend.Put(path.Join(unitPath, fileName), body); putErr != nil {
-		writeStoreError(w, putErr)
-		return
-	}
-	if _, putErr := backend.cfg.Backend.Put(path.Join(unitPath, metaJSONName), metaBytes); putErr != nil {
-		writeStoreError(w, putErr)
-		return
-	}
-	success = true
 	s.markBackendIndexDirty(backend)
 	if s.logger != nil {
 		action := "created"
