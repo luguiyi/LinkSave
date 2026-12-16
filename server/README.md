@@ -148,6 +148,41 @@ linksave-server \
 - 删除/替换会先移到隐藏回收站；LinkSave 客户端看不到回收站。但删除不是 tombstone：仍有本地存档的设备下次同步可能重新推送，页面会明确提示。
 - 凭据只在服务端使用，不下发浏览器；单管理员模式使用服务端自己的 Basic 认证，多用户模式使用登录会话。生产环境请配置认证并使用 HTTPS。
 
+### S3 兼容对象存储库（`kind = "s3"`）
+
+除本地 `-root` 与 WebDAV 库外，服务端还可以把 S3 兼容对象存储（AWS S3、Cloudflare R2、Backblaze B2 S3 API、MinIO、兼容 S3 协议的 OSS/COS/OBS 等）当作游戏库存档库管理。管理员可在 Web“S3”页添加/编辑/删除/测试连接，或在 `-libraries libraries.json` 里预置：
+
+```json
+{
+  "libraries": [
+    {
+      "id": "r2",
+      "name": "Cloudflare R2",
+      "kind": "s3",
+      "endpoint": "https://<account>.r2.cloudflarestorage.com",
+      "region": "auto",
+      "bucket": "linksave-saves",
+      "prefix": "/linksave",
+      "access_key": "your-access-key-id",
+      "secret_key_env": "LINKSAVE_R2_SECRET",
+      "path_style": "auto",
+      "read_only": false,
+      "index": "",
+      "timeout_seconds": 30
+    }
+  ]
+}
+```
+
+- `endpoint` 只能是 `http://` 或 `https://` 的 scheme + host[:port]，不能带路径、query 或 fragment；`prefix` 是 `layout.json` 所在的桶内 key 前缀（可空=桶根），与 LinkSave CLI 的 `remote_root` 对应，**CLI 与服务端必须使用同一个桶、同一个前缀**才能读写同一份存档。
+- `region` 必填（R2 用 `auto`，AWS/B2 用实际区域，MinIO 常用 `us-east-1`）。`path_style` 取 `auto`（默认）、`on`（强制 path-style）或 `off`（强制 virtual-hosted-style）。
+- 密钥来源：`secret_key_env` 指定的环境变量优先于 `secret_key`；两者都未提供时启动失败或保存连接时报错。Web 页表单新增的连接把密钥保存在 `libraries.json`（权限尽量 0600），GET 响应与页面均不回显 `secret_key`；编辑时密钥留空表示保留原值。
+- 该库与 WebDAV 库一样**仅管理员可见/可管理**；普通用户仍只看到自己的本地库。`/v1/objects`（HTTP API v1）仍只操作本地 `-root`，不会代理 S3。LinkSave CLI 直接以 `kind = "s3"` 读写 S3，两边使用同一份 `layout: 2` 数据。
+- 管理 API（管理员会话 + `X-LinkSave-Web: 1`）：`GET/POST /v1/web/s3`、`PATCH/DELETE /v1/web/s3/{id}`、`POST /v1/web/s3/{id}/test`（只做 HeadBucket 轻量探测，不扫描整库）。删除连接只删除配置，不删除桶内对象。
+- S3 没有真正的目录与原子重命名：目录用尾斜杠零字节标记对象表示（适配器在列举时过滤），`Move`/`MoveTree` 由 CopyObject + DeleteObject 组成并带幂等重试；`RemoveTree` 递归删除前缀下对象（不支持批量 DeleteObjects 的实现自动回退逐 key DELETE）。回收站仍是应用层 `.linksave-trash/` 前缀，不依赖桶版本控制。
+- 网页能力与 WebDAV 库一致：总览显示在线/只读状态、游戏/单元/文件/容量统计；库内可浏览游戏与单元、预览缩略图、下载、上传/替换 `.sav` 与 `.state`、删除到回收站并恢复、库间同步。`read_only: true` 时服务端拒绝写请求。S3 库同样使用可关闭的 SQLite 索引（默认 `linksave-server-<id>.sqlite`）。
+- 限制：单个对象按单次 PUT/GET 处理（不支持 Multipart Upload，存档文件通常远小于 S3 单对象限制）；S3 的请求次数与延迟通常高于 WebDAV，建议保留索引以减少全量列举。自签/私有 CA 的 HTTPS endpoint 请放在受信任 TLS 代理后，或使用 `http://` 内网地址（注意风险）。
+
 认证方式：
 
 - 单管理员模式（未配置 `-users-db`）：配置了 `-username` 后，页面和 API 共用 HTTP Basic；未配置时页面匿名可访问（仅适合本机/可信网络）。
@@ -282,13 +317,36 @@ linksave sync --storage http ...
 
 不传 `--storage` 时使用 `active`。`kind` 缺失或为空等价于 `webdav`，因此旧配置不需要迁移。
 
+也可以增加一个 S3 兼容对象存储：
+
+```toml
+[[storage]]
+id = "r2"
+name = "Cloudflare R2"
+kind = "s3"
+app = "linksave"
+url = "https://<account>.r2.cloudflarestorage.com"
+remote_root = "/linksave"
+s3_bucket = "linksave-saves"
+s3_region = "auto"
+s3_access_key = "your-access-key-id"
+s3_secret_key = ""
+s3_path_style = "auto"
+```
+
+```bash
+LINKSAVE_S3_SECRET_KEY='your-secret-access-key' linksave sync --storage r2 ...
+```
+
+S3 字段、环境变量与 `config set` 参数见 [docs/CONFIG.md](../docs/CONFIG.md)。
+
 ## 安全与限制
 
 - 服务端是文件服务进程：使用专用用户、专用 `-root` 运行；不要在没有认证和 TLS 的情况下暴露到公网。
 - 路径穿越会被拒绝；作为对象本身的符号链接不会被跟随。`-root` 内部不应放置指向根外的符号链接（父目录由运维保证）。
 - 写入使用同目录临时文件 + rename（Unix 上为原子替换；Windows 替换已有目标时有短暂窗口）。
 - `move` 在同一文件系统上是原子的；`overwrite` 为真时替换目标。
-- 内置管理员/普通用户两级权限（多用户模式）：管理员管理全部存储库，普通用户只能访问自己的本地库；WebDAV 库仅管理员可见。没有按库共享给其他用户的 ACL。
+- 内置管理员/普通用户两级权限（多用户模式）：管理员管理全部存储库，普通用户只能访问自己的本地库；WebDAV 库与 S3 库仅管理员可见。没有按库共享给其他用户的 ACL。
 - LinkSave 仍负责 app 布局、冲突检测和备份；服务端只保存字节。
 - Web 管理页可以删除指定存档单元或整游戏，删除进入回收站；生产部署请配置认证，不要匿名暴露到不可信网络。
 - 配置、日志和部署由运维侧负责；Web 页只读取云端布局，不修改 `layout.json` 或 `meta.json`。

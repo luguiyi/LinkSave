@@ -10,7 +10,7 @@ server implementation lives in this directory; LinkSave only consumes the API.
 - LinkSave CLI protocol stays `protocol: 1`.
 - Cloud layout stays `layout: 2`; `meta.json` schema stays 2.
 - HTTP API version is **`v1`**, independent of the CLI protocol.
-- WebDAV remains the default backend. HTTP is opt-in via `[[storage]]`.
+- WebDAV remains the default backend. HTTP is opt-in via `[[storage]]`; S3-compatible object storage is another optional backend (`kind = "s3"`, see [docs/CONFIG.md](../../docs/CONFIG.md) section 3.1).
 
 ## URL and path model
 
@@ -139,6 +139,11 @@ JSON. The indexes are derived and rebuild automatically.
 | PATCH | `/v1/web/webdav/{id}` | edit a WebDAV connection (admin) |
 | POST | `/v1/web/webdav/{id}/test` | test a connection: PROPFIND on the remote root only (admin) |
 | DELETE | `/v1/web/webdav/{id}` | delete config only; remote data is untouched (admin) |
+| GET | `/v1/web/s3` | list S3 configs without `secret_key` (admin) |
+| POST | `/v1/web/s3` | add and persist an S3-compatible library connection (admin) |
+| PATCH | `/v1/web/s3/{id}` | edit an S3 connection; blank `secret_key` keeps the stored one (admin) |
+| POST | `/v1/web/s3/{id}/test` | lightweight HeadBucket probe only, no full scan (admin) |
+| DELETE | `/v1/web/s3/{id}` | delete config only; bucket data is untouched (admin) |
 
 The v0.0.7 `/v1/web/overview`, `/v1/web/games`, etc. endpoints remain
 compatibility aliases and accept `backend=<id>`; `local` is the default.
@@ -151,6 +156,12 @@ own local library. `/v1/objects` is bound to the authenticated user's library
 (admin: `-root`), and a browser session may only use GET/HEAD there. Users,
 password hashes and sessions live in a durable SQLite file, separate from the
 rebuildable indexes.
+
+The admin can also manage S3-compatible library connections on the **S3** page
+(see the S3 section of [server/README.en.md](../README.en.md)); S3 and WebDAV
+connections share the same `-libraries` file, and editing one kind never drops
+the other. S3 libraries are admin-only like WebDAV libraries; `/v1/objects`
+still operates on local `-root` only and never proxies S3.
 
 The admin can also add/edit/delete WebDAV connections on the WebDAV page. The
 server writes them back to the `-libraries` file (or, when omitted, to

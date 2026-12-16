@@ -176,10 +176,10 @@
 ```json
 {"action":"version","ok":true,"result":"ok","error":"none",
  "version":"0.0.8",
- "features":["sync","status","resolve","state","sav","conflict-resolve","remote-batch","custom-models","custom-layout","data-dir","log-control","user-agent","profile","storage-trait","config-owned","rom-sha256","hash-cache","http-backend","state-format"]}
+ "features":["sync","status","resolve","state","sav","conflict-resolve","remote-batch","custom-models","custom-layout","data-dir","log-control","user-agent","profile","storage-trait","config-owned","rom-sha256","hash-cache","http-backend","s3-backend","state-format"]}
 ```
 
-HTTP backend 是可选存储适配器，不改变 CLI 的 `schema`/`protocol` 或云端 `layout: 2`。服务端 API 版本独立为 `v1`（见 [server/api/openapi.yaml](../server/api/openapi.yaml)）；不指定 `kind` 时仍为 WebDAV。
+HTTP backend 与 S3 兼容对象存储（`kind = "s3"`，新增 `s3-backend` feature）都是可选存储适配器，不改变 CLI 的 `schema`/`protocol`、事件/结果字段、退出码或云端 `layout: 2`。服务端 API 版本独立为 `v1`（见 [server/api/openapi.yaml](../server/api/openapi.yaml)）；不指定 `kind` 时仍为 WebDAV。`version --json` 的 `features` 只做增量追加，客户端应继续用 `features` 判断能力。
 
 **用 `features` 判断能力，不要比较版本号。** 行协议下输出 `linksave <version>`。
 
@@ -317,7 +317,7 @@ HTTP backend 是可选存储适配器，不改变 CLI 的 `schema`/`protocol` �
 
 给扩展二进制（例如 `linksave-ext`）的**存档存储层接口**：扩展不应自己实现存储协议，TLS、重试、CA、凭据与编解码都留在这里。
 
-定位：`path` 是**存储内的相对 key**，不是"WebDAV 路径"。内置 WebDAV 与可选 HTTP 后端（`kind = "http"`，服务端 API v1 见 [server/README.md](../server/README.md)）；将来支持 S3 等后端时，本协议**不变**，只换 LinkSave 内部的适配器。不同后端能力可能不同，用 `{"op":"caps"}` 查询后端支持的操作，不支持的操作用 `error:"unsupported"` 表达（`move` 已如此）。
+定位：`path` 是**存储内的相对 key**，不是"WebDAV 路径"。内置 WebDAV、可选 HTTP 后端（`kind = "http"`，服务端 API v1 见 [server/README.md](../server/README.md)）与 S3 兼容对象存储（`kind = "s3"`）；本协议**不变**，只换 LinkSave 内部的适配器。不同后端能力可能不同，用 `{"op":"caps"}` 查询后端支持的操作，不支持的操作用 `error:"unsupported"` 表达（`move` 已如此）。S3 的 `caps` 与 WebDAV/HTTP 相同（`rename: true`，内部由 CopyObject + DeleteObject 实现）；`location` 形式为 `s3://<bucket>/<prefix>/<path>`（只出现在冲突/备份说明文字中，不含凭据）。
 
 `list` 的 `path: ""` 表示列出 `remote_root` 本身；其他操作仍要求非空相对路径。`/`、`.`、`..` 和绝对路径始终被拒绝。
 
@@ -416,7 +416,7 @@ HTTP backend 是可选存储适配器，不改变 CLI 的 `schema`/`protocol` �
 
 损坏/无法解析的缓存文件会被跳过，不会让命令失败；按 `synced_at` 倒序。
 
-### `linksave config set [--url U] [--user U] [--password-stdin] [--remote-root R] [--kind webdav|http] [--app A] [--ca-cert F] [--insecure] [--active ID] [--timeout-secs N] [--retries N]`
+### `linksave config set [--url U] [--user U] [--password-stdin] [--remote-root R] [--kind webdav|http|s3] [--bucket B] [--region R] [--access-key K] [--secret-key-stdin] [--session-token-stdin] [--path-style auto|on|off] [--app A] [--ca-cert F] [--insecure] [--active ID] [--timeout-secs N] [--retries N]`
 
 逐行修改 `config.toml`（有 `[[storage]]` 时改当前 active 条目；没有时改旧 `[webdav]`，`--active` 则改旧 sidecar），**保留注释与未涉及的键**。至少指定一项。
 
@@ -428,7 +428,9 @@ HTTP backend 是可选存储适配器，不改变 CLI 的 `schema`/`protocol` �
 | `--user` | 当前同步方式的 `username` |
 | `--password-stdin` | 从 stdin 读密码写入当前同步方式的 `password`（不接受 argv，避免出现在进程列表里） |
 | `--remote-root` | 当前同步方式的 `remote_root`，归一化为 `/a/b` |
-| `--kind` | 当前同步方式的 `kind`：`webdav` 或 `http` |
+| `--kind` | 当前同步方式的 `kind`：`webdav`、`http` 或 `s3` |
+| `--bucket` / `--region` / `--access-key` / `--path-style` | 当前 S3 同步方式的 `s3_bucket` / `s3_region` / `s3_access_key` / `s3_path_style` |
+| `--secret-key-stdin` / `--session-token-stdin` | 从 stdin 读 S3 密钥 / 临时凭据 token 写入 `s3_secret_key` / `s3_session_token`（不接受 argv，避免出现在进程列表里）；与 `--password-stdin` 一次只能用一个 |
 | `--app` | 当前同步方式的 `app`（`layout.json` 应用名；空 = `linksave`） |
 | `--ca-cert` | 当前同步方式的私有 CA PEM 路径 |
 | `--insecure` | 当前同步方式设 `insecure = true`（仅调试；置 false 需编辑文件） |
@@ -475,7 +477,7 @@ HTTP backend 是可选存储适配器，不改变 CLI 的 `schema`/`protocol` �
 | `units.*.cloud` | 是 | state：`core`/`label` 为 `{platform}/{sha}/state/{scope}`，`none` 为 `{platform}/{sha}/state`；sav：`{platform}/{sha}/sav`；附加单元：`{platform}/{sha}/<unit>[/{scope}]` |
 | `units.*.files` / `ring.max` | 否 | `files.match` 是 state 的本地/云端文件名白名单（glob `*`/`?`，必须覆盖 `resume.state`）；附加单元的 `files.match` 必填；`thumbnail` 只用于把缩略图排除出 ring 计数；`files.primary` 目前固定 `resume.state`。sav 仍按单文件路径处理。`ring.max` 固定 10 |
 
-当前边界（V2）：`units` 至少包含 `state`+`sav`，可以声明额外的 unit（`layout:"plain"` 单文件或 `layout:"ring"` 目录多文件）；state 的 scope 支持 `core`/`none`/`label`；sav 固定单文件（云端主文件 `<game>.sav`）；附加 unit 的 `layout:"ring"` 按 `files.match` 收集多文件；`platforms[].cloud` 与 `dir` 可以不同；后端支持 WebDAV（默认）与可选 HTTP（`linksave-server`）。`sav` 多文件与 S3 等其它后端属于后续候选；超出边界的字段会返回 `config` 错误。
+当前边界（V2）：`units` 至少包含 `state`+`sav`，可以声明额外的 unit（`layout:"plain"` 单文件或 `layout:"ring"` 目录多文件）；state 的 scope 支持 `core`/`none`/`label`；sav 固定单文件（云端主文件 `<game>.sav`）；附加 unit 的 `layout:"ring"` 按 `files.match` 收集多文件；`platforms[].cloud` 与 `dir` 可以不同；后端支持 WebDAV（默认）、可选 HTTP（`linksave-server`）与 S3 兼容对象存储（`kind = "s3"`）。`sav` 多文件属于后续候选；超出边界的字段会返回 `config` 错误。
 
 安装 profile 时同时生效的部分：
 

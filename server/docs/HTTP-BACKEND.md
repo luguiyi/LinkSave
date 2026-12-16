@@ -9,7 +9,7 @@
 - LinkSave CLI 协议保持 `protocol: 1`。
 - 云端布局保持 `layout: 2`；`meta.json` schema 保持 2。
 - HTTP API 版本为 **`v1`**，与 CLI 协议版本独立。
-- WebDAV 仍是默认后端；HTTP 通过 `[[storage]]` 显式启用。
+- WebDAV 仍是默认后端；HTTP 通过 `[[storage]]` 显式启用；S3 兼容对象存储是另一种可选后端（`kind = "s3"`，见 [docs/CONFIG.md](../../docs/CONFIG.md) §3.1）。
 
 ## URL 与路径模型
 
@@ -124,6 +124,11 @@ LinkSave 用它作为 `probe()`。
 | PATCH | `/v1/web/webdav/{id}` | 管理员编辑 WebDAV 连接 |
 | POST | `/v1/web/webdav/{id}/test` | 管理员测试连接：只对远端根目录做 PROPFIND |
 | DELETE | `/v1/web/webdav/{id}` | 管理员删除连接配置，不删除远端数据 |
+| GET | `/v1/web/s3` | 管理员列出 S3 连接配置（不含 `secret_key`） |
+| POST | `/v1/web/s3` | 管理员添加 S3 兼容对象存储库连接并持久化 |
+| PATCH | `/v1/web/s3/{id}` | 管理员编辑 S3 连接（`secret_key` 留空保留原值） |
+| POST | `/v1/web/s3/{id}/test` | 管理员测试连接：只做 HeadBucket 轻量探测，不扫描整库 |
+| DELETE | `/v1/web/s3/{id}` | 管理员删除连接配置，不删除桶内数据 |
 
 v0.0.7 的 `/v1/web/overview`、`/v1/web/games` 等旧接口保留为兼容别名，支持
 `backend=<id>`；不传时使用 `local`。管理页本身使用库作用域接口，不再有全局
@@ -141,6 +146,12 @@ v0.0.7 的 `/v1/web/overview`、`/v1/web/games` 等旧接口保留为兼容别�
 （无 users DB 时为 `-root` 父目录同名文件）。网页新增连接保存的是服务端配置文件中
 的密码，API 不返回密码；配置文件应限制为服务端可读（0600）。删除连接只删除配置，
 不会删除 WebDAV 上的存档。
+
+管理员还可以在 Web“S3”页添加/编辑/删除/测试 S3 兼容对象存储库连接，格式与行为见
+[server/README.md](../README.md) 的“S3 兼容对象存储库”一节。S3 库与 WebDAV 库一样
+只对管理员可见、可管理；配置端点只支持 `libraries.json`/网页管理，不支持外部 HTTP 库。
+S3 连接与 WebDAV 连接共用同一份 `-libraries` 文件，编辑一种连接不会丢失另一种。
+`/v1/objects`（HTTP API v1）仍只操作本地 `-root`，不会代理 S3 库。
 
 上传限制：
 

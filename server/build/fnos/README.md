@@ -105,6 +105,17 @@ Web“WebDAV”页添加/编辑/删除连接：
 - 删除连接只删除配置，不删除 WebDAV 上的存档；
 - 旧的 `LINKSAVE_SERVER_BACKENDS`/`-backends` 仍兼容。WebDAV 凭据只保存在服务端。
 
+## S3 兼容对象存储库
+
+管理员登录后可在 Web“S3”页添加/编辑/删除/测试 S3 兼容对象存储库（AWS S3、Cloudflare R2、Backblaze B2 S3 API、MinIO 等），与 WebDAV 库一起出现在“存储库”总览中，支持浏览、预览、下载、上传/替换存档、删除到回收站和库间同步：
+
+- 需要填写 Endpoint（不含路径）、Region（R2 用 `auto`）、Bucket、Prefix（`layout.json` 所在的桶内前缀，可留空=桶根）、Access Key ID 与 Secret Access Key；Path-style 可选 `auto`/`on`/`off`（MinIO 常用 `on`）；
+- 密钥保存在服务端的 `linksave-server-libraries.json`（权限尽量 0600），不会返回浏览器；编辑时 Secret 留空表示保留原值，也可以预置 `secret_key_env` 使用环境变量；
+- S3 库与 WebDAV 库一样仅管理员可见；删除连接只删除配置，不删除桶内存档；普通用户仍只访问自己的本地库；
+- 同一桶同一前缀可与 LinkSave CLI 的 `kind = "s3"`（`url`=Endpoint、`remote_root`=Prefix）互通，无需迁移数据。
+
+字段与示例见 [server/README.md](../../README.md) 与 [docs/CONFIG.md](../../../docs/CONFIG.md)。
+
 ## 多用户模式
 
 **全新安装的 0.3.7+ 默认已经启用多用户模式**，会自动创建管理员、users DB 和

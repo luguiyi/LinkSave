@@ -170,6 +170,12 @@ impl Endpoint {
         format!("{}://{}{}", self.scheme(), self.authority, self.base_path)
     }
 
+    /// `host[:port]` exactly as sent in the HTTP `Host` header (IPv6 in
+    /// brackets). S3 uses this as the canonical `host` header when signing.
+    pub fn authority(&self) -> &str {
+        &self.authority
+    }
+
     /// Host name suitable for DNS resolution / socket connect.
     pub fn socket_host(&self) -> &str {
         &self.host

@@ -48,7 +48,10 @@ pub const USAGE: &str = "\
   linksave cache query [--json]
   linksave migrate [--dry-run] [--json]
   linksave config set [--url U] [--user U] [--password-stdin] [--remote-root R]
-                     [--kind webdav|http] [--app A] [--ca-cert F] [--insecure]
+                     [--kind webdav|http|s3] [--app A] [--ca-cert F] [--insecure]
+                     [--bucket B] [--region R] [--access-key K]
+                     [--secret-key-stdin] [--session-token-stdin]
+                     [--path-style auto|on|off]
                      [--active ID] [--timeout-secs N] [--retries N]
                      [--default-profile P] [--profile-path F] [--device-id ID]
                      [--identity-user-agent UA] [--config-log-file F] [--config-log-level L]
@@ -156,6 +159,10 @@ struct ParsedArgs {
     config_patch: crate::config::ConfigPatch,
     /// `config set --password-stdin`.
     password_stdin: bool,
+    /// `config set --secret-key-stdin`.
+    secret_key_stdin: bool,
+    /// `config set --session-token-stdin`.
+    session_token_stdin: bool,
     /// `migrate --dry-run`.
     dry_run: bool,
     json: bool,
@@ -659,7 +666,25 @@ fn is_hidden(path: &Path) -> bool {
 /// `config set`: comment-preserving edits, secrets only through stdin.
 fn run_config_set(parsed: &ParsedArgs, input: &mut dyn BufRead) -> Outcome {
     let mut patch = parsed.config_patch.clone();
-    if parsed.password_stdin {
+    let stdin_secrets = [
+        parsed.password_stdin,
+        parsed.secret_key_stdin,
+        parsed.session_token_stdin,
+    ]
+    .into_iter()
+    .filter(|flag| *flag)
+    .count();
+    if stdin_secrets > 1 {
+        return Outcome::error(
+            "config",
+            &LinkError::config(
+                "--password-stdin、--secret-key-stdin、--session-token-stdin 一次只能使用一个",
+            ),
+            None,
+            None,
+        );
+    }
+    if stdin_secrets == 1 {
         let mut secret = String::new();
         if let Err(error) = input.read_to_string(&mut secret) {
             return Outcome::error(
@@ -671,20 +696,33 @@ fn run_config_set(parsed: &ParsedArgs, input: &mut dyn BufRead) -> Outcome {
         }
         let secret = secret.trim_end_matches(['\r', '\n']).to_string();
         if secret.is_empty() {
+            let flag = if parsed.password_stdin {
+                "--password-stdin"
+            } else if parsed.secret_key_stdin {
+                "--secret-key-stdin"
+            } else {
+                "--session-token-stdin"
+            };
             return Outcome::error(
                 "config",
-                &LinkError::config("--password-stdin 读到空密码"),
+                &LinkError::config(format!("{flag} 读到空内容")),
                 None,
                 None,
             );
         }
-        patch.password = Some(secret);
+        if parsed.password_stdin {
+            patch.password = Some(secret);
+        } else if parsed.secret_key_stdin {
+            patch.s3_secret_key = Some(secret);
+        } else {
+            patch.s3_session_token = Some(secret);
+        }
     }
     if patch.is_empty() {
         return Outcome::error(
             "config",
             &LinkError::config(
-                "config set 至少指定一项（--url/--user/--password-stdin/--remote-root/--kind/--app/--ca-cert/--insecure/--active/--timeout-secs/--retries/--default-profile/--profile-path/--device-id/--identity-user-agent/--config-log-file/--config-log-level）",
+                "config set 至少指定一项（--url/--user/--password-stdin/--remote-root/--kind/--bucket/--region/--access-key/--secret-key-stdin/--session-token-stdin/--path-style/--app/--ca-cert/--insecure/--active/--timeout-secs/--retries/--default-profile/--profile-path/--device-id/--identity-user-agent/--config-log-file/--config-log-level）",
             ),
             None,
             None,
@@ -819,6 +857,12 @@ fn run_config_show(parsed: &ParsedArgs) -> Outcome {
                 "remote_root": storage.remote_root,
                 "username": storage.username,
                 "password_set": !storage.password.is_empty(),
+                "s3_bucket": storage.s3_bucket,
+                "s3_region": storage.s3_region,
+                "s3_access_key": storage.s3_access_key,
+                "s3_secret_key_set": !storage.s3_secret_key.is_empty(),
+                "s3_session_token_set": !storage.s3_session_token.is_empty(),
+                "s3_path_style": storage.s3_path_style,
                 "active": storage.id == config.active_storage_id(),
             })
         })
@@ -834,6 +878,13 @@ fn run_config_show(parsed: &ParsedArgs) -> Outcome {
             "password_set": !webdav.password.is_empty(),
             "ca_cert": webdav.ca_cert,
             "insecure": webdav.insecure,
+            "kind": webdav.kind,
+            "s3_bucket": webdav.s3_bucket,
+            "s3_region": webdav.s3_region,
+            "s3_access_key": webdav.s3_access_key,
+            "s3_secret_key_set": !webdav.s3_secret_key.is_empty(),
+            "s3_session_token_set": !webdav.s3_session_token.is_empty(),
+            "s3_path_style": webdav.s3_path_style,
         },
         "storages": storages,
         "active": config.active_storage_id(),
@@ -1242,6 +1293,8 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
     let mut config_patch = crate::config::ConfigPatch::default();
     let mut dry_run = false;
     let mut password_stdin = false;
+    let mut secret_key_stdin = false;
+    let mut session_token_stdin = false;
     let mut json = false;
     let mut offline = false;
     let mut force = false;
@@ -1327,11 +1380,21 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
                 config_patch.username = Some(take_value(&mut iter, "--user")?)
             }
             "--password-stdin" => password_stdin = true,
+            "--secret-key-stdin" => secret_key_stdin = true,
+            "--session-token-stdin" => session_token_stdin = true,
             "--dry-run" => dry_run = true,
             "--remote-root" => {
                 config_patch.remote_root = Some(take_value(&mut iter, "--remote-root")?)
             }
             "--kind" => config_patch.kind = Some(take_value(&mut iter, "--kind")?),
+            "--bucket" => config_patch.s3_bucket = Some(take_value(&mut iter, "--bucket")?),
+            "--region" => config_patch.s3_region = Some(take_value(&mut iter, "--region")?),
+            "--access-key" => {
+                config_patch.s3_access_key = Some(take_value(&mut iter, "--access-key")?)
+            }
+            "--path-style" => {
+                config_patch.s3_path_style = Some(take_value(&mut iter, "--path-style")?)
+            }
             "--app" => config_patch.app = Some(take_value(&mut iter, "--app")?),
             "--ca-cert" => config_patch.ca_cert = Some(take_value(&mut iter, "--ca-cert")?),
             "--insecure" => config_patch.insecure = Some(true),
@@ -1392,6 +1455,8 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
 
                     config_patch: crate::config::ConfigPatch::default(),
                     password_stdin: false,
+                    secret_key_stdin: false,
+                    session_token_stdin: false,
                     dry_run: false,
                     json: false,
                     offline: false,
@@ -1504,9 +1569,11 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
         }
     };
 
-    if command != Command::ConfigSet && (!config_patch.is_empty() || password_stdin) {
+    if command != Command::ConfigSet
+        && (!config_patch.is_empty() || password_stdin || secret_key_stdin || session_token_stdin)
+    {
         return Err(LinkError::config(
-            "--url/--user/--password-stdin/--remote-root/--active/--timeout-secs/--retries/--default-profile/--profile-path/--device-id/--identity-user-agent/--config-log-file/--config-log-level 只能与 config set 一起使用",
+            "--url/--user/--password-stdin/--remote-root/--kind/--bucket/--region/--access-key/--secret-key-stdin/--session-token-stdin/--path-style/--active/--timeout-secs/--retries/--default-profile/--profile-path/--device-id/--identity-user-agent/--config-log-file/--config-log-level 只能与 config set 一起使用",
         ));
     }
 
@@ -1528,6 +1595,8 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
         unit,
         config_patch,
         password_stdin,
+        secret_key_stdin,
+        session_token_stdin,
         dry_run,
         json,
         offline,
@@ -2231,6 +2300,8 @@ mod tests {
             json: false,
             config_patch: crate::config::ConfigPatch::default(),
             password_stdin: false,
+            secret_key_stdin: false,
+            session_token_stdin: false,
             dry_run: false,
             offline: false,
             force: false,

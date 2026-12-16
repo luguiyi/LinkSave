@@ -31,7 +31,7 @@ pub const PASSWORD_ENV_NEUTRAL: &str = "LINKSAVE_WEBDAV_PASSWORD";
 #[serde(default)]
 pub struct WebDavConfig {
     pub url: String,
-    /// Backend kind (`webdav` or `http`); empty means `webdav`.
+    /// Backend kind (`webdav`, `http` or `s3`); empty means `webdav`.
     pub kind: String,
     /// Cloud `layout.json` app name; empty = build default.
     pub app: String,
@@ -40,6 +40,13 @@ pub struct WebDavConfig {
     pub password: String,
     pub ca_cert: String,
     pub insecure: bool,
+    /// S3-compatible object storage settings (only used when `kind = "s3"`).
+    pub s3_bucket: String,
+    pub s3_region: String,
+    pub s3_access_key: String,
+    pub s3_secret_key: String,
+    pub s3_session_token: String,
+    pub s3_path_style: String,
 }
 
 impl Default for WebDavConfig {
@@ -53,6 +60,12 @@ impl Default for WebDavConfig {
             password: String::new(),
             ca_cert: String::new(),
             insecure: false,
+            s3_bucket: String::new(),
+            s3_region: String::new(),
+            s3_access_key: String::new(),
+            s3_secret_key: String::new(),
+            s3_session_token: String::new(),
+            s3_path_style: String::new(),
         }
     }
 }
@@ -78,6 +91,13 @@ pub struct StorageConfig {
     pub password: String,
     pub ca_cert: String,
     pub insecure: bool,
+    /// S3-compatible object storage settings (only used when `kind = "s3"`).
+    pub s3_bucket: String,
+    pub s3_region: String,
+    pub s3_access_key: String,
+    pub s3_secret_key: String,
+    pub s3_session_token: String,
+    pub s3_path_style: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -280,6 +300,12 @@ impl Config {
                     storage.password = webdav.password.clone();
                     storage.ca_cert = webdav.ca_cert.clone();
                     storage.insecure = webdav.insecure;
+                    storage.s3_bucket = webdav.s3_bucket.clone();
+                    storage.s3_region = webdav.s3_region.clone();
+                    storage.s3_access_key = webdav.s3_access_key.clone();
+                    storage.s3_secret_key = webdav.s3_secret_key.clone();
+                    storage.s3_session_token = webdav.s3_session_token.clone();
+                    storage.s3_path_style = webdav.s3_path_style.clone();
                 }
                 storage
             })
@@ -340,6 +366,12 @@ impl Config {
             password: webdav.password.clone(),
             ca_cert: webdav.ca_cert.clone(),
             insecure: webdav.insecure,
+            s3_bucket: webdav.s3_bucket.clone(),
+            s3_region: webdav.s3_region.clone(),
+            s3_access_key: webdav.s3_access_key.clone(),
+            s3_secret_key: webdav.s3_secret_key.clone(),
+            s3_session_token: webdav.s3_session_token.clone(),
+            s3_path_style: webdav.s3_path_style.clone(),
         }
     }
 
@@ -363,9 +395,9 @@ impl Config {
             .cloned()
             .ok_or_else(|| LinkError::config(format!("同步方式「{id}」不存在")))?;
         let kind = entry.kind.trim();
-        if !kind.is_empty() && kind != "webdav" && kind != "http" {
+        if !kind.is_empty() && kind != "webdav" && kind != "http" && kind != "s3" {
             return Err(LinkError::config(format!(
-                "同步方式「{}」的 kind=\"{}\" 暂不支持（支持 webdav/http）",
+                "同步方式「{}」的 kind=\"{}\" 暂不支持（支持 webdav/http/s3）",
                 entry.name, entry.kind
             )));
         }
@@ -386,6 +418,12 @@ impl Config {
             password: entry.password,
             ca_cert: entry.ca_cert,
             insecure: entry.insecure,
+            s3_bucket: entry.s3_bucket,
+            s3_region: entry.s3_region,
+            s3_access_key: entry.s3_access_key,
+            s3_secret_key: entry.s3_secret_key,
+            s3_session_token: entry.s3_session_token,
+            s3_path_style: entry.s3_path_style,
         };
         let mut config = Config {
             file,
@@ -404,6 +442,14 @@ impl Config {
         }
         if !self.endpoint.tls {
             out.push("同步方式未使用 HTTPS，仅建议在可信局域网内调试".to_string());
+        }
+        if self.file.webdav.kind.trim() == "s3"
+            && (!self.file.webdav.username.is_empty() || !self.file.webdav.password.is_empty())
+        {
+            out.push(
+                "kind=s3 时 username/password 不参与鉴权，请改用 s3_access_key/s3_secret_key"
+                    .to_string(),
+            );
         }
         out
     }
@@ -490,16 +536,24 @@ impl Config {
     /// Validate fields and build derived values (endpoint, normalized root).
     pub fn validate(&mut self) -> Result<()> {
         let kind = self.file.webdav.kind.trim();
-        if !kind.is_empty() && kind != "webdav" && kind != "http" {
+        if !kind.is_empty() && kind != "webdav" && kind != "http" && kind != "s3" {
             return Err(LinkError::config(format!(
-                "配置错误：同步方式 kind=\"{kind}\" 暂不支持（支持 webdav/http）"
+                "配置错误：同步方式 kind=\"{kind}\" 暂不支持（支持 webdav/http/s3）"
             )));
         }
         let url = self.file.webdav.url.trim().to_string();
         if url.is_empty() {
-            return Err(LinkError::config("配置错误：webdav.url 不能为空"));
+            return Err(LinkError::config(if kind == "s3" {
+                "配置错误：s3 的 url（endpoint）不能为空"
+            } else {
+                "配置错误：webdav.url 不能为空"
+            }));
         }
-        self.apply_webdav_endpoint(&url)?;
+        if kind == "s3" {
+            self.apply_s3_endpoint(&url)?;
+        } else {
+            self.apply_webdav_endpoint(&url)?;
+        }
         self.validate_preferences()?;
         self.validate_limits_and_ca()?;
         crate::layout::install_app(Some(self.app()));
@@ -566,6 +620,32 @@ impl Config {
         if self.file.webdav.username.is_empty() && !self.file.webdav.password.is_empty() {
             return Err(LinkError::config(
                 "配置错误：webdav.password 已设置但 webdav.username 为空",
+            ));
+        }
+        self.file.webdav.url = url.to_string();
+        self.file.webdav.remote_root = remote_root;
+        self.endpoint = endpoint;
+        Ok(())
+    }
+
+    /// Validate `kind = "s3"`: endpoint, bucket/region/credentials and the
+    /// shared key prefix (`remote_root`). WebDAV username/password are unused
+    /// by S3 (and never sent as S3 credentials).
+    fn apply_s3_endpoint(&mut self, url: &str) -> Result<()> {
+        let webdav = &self.file.webdav;
+        let (endpoint, remote_root) = crate::s3::validate_fields(
+            url,
+            &webdav.remote_root,
+            &webdav.s3_bucket,
+            &webdav.s3_region,
+            &webdav.s3_access_key,
+            &webdav.s3_secret_key,
+            &webdav.s3_session_token,
+            &webdav.s3_path_style,
+        )?;
+        if endpoint.tls && !cfg!(feature = "tls-rustls") {
+            return Err(LinkError::config(
+                "配置错误：本构建不支持 HTTPS（未启用 tls-rustls feature）；请改用 http:// 或使用设备发行版",
             ));
         }
         self.file.webdav.url = url.to_string();
@@ -655,9 +735,9 @@ fn apply_storage_file(file: &mut ConfigFile, config_path: &Path) -> Result<()> {
         })?;
     if active.kind.trim().is_empty() {
         // Legacy sidecars omit kind; that has always meant WebDAV.
-    } else if active.kind != "webdav" && active.kind != "http" {
+    } else if active.kind != "webdav" && active.kind != "http" && active.kind != "s3" {
         return Err(LinkError::config(format!(
-            "同步方式「{}」的 kind=\"{}\" 暂不支持（支持 webdav/http）",
+            "同步方式「{}」的 kind=\"{}\" 暂不支持（支持 webdav/http/s3）",
             active.name, active.kind
         )));
     }
@@ -678,6 +758,12 @@ fn apply_storage_file(file: &mut ConfigFile, config_path: &Path) -> Result<()> {
         password: active.password.clone(),
         ca_cert: active.ca_cert.clone(),
         insecure: active.insecure,
+        s3_bucket: active.s3_bucket.clone(),
+        s3_region: active.s3_region.clone(),
+        s3_access_key: active.s3_access_key.clone(),
+        s3_secret_key: active.s3_secret_key.clone(),
+        s3_session_token: active.s3_session_token.clone(),
+        s3_path_style: active.s3_path_style.clone(),
     };
     Ok(())
 }
@@ -717,9 +803,9 @@ fn validate_storage_entries(entries: &[StorageConfig], source: &str) -> Result<(
             )));
         }
         let kind = entry.kind.trim();
-        if !kind.is_empty() && kind != "webdav" && kind != "http" {
+        if !kind.is_empty() && kind != "webdav" && kind != "http" && kind != "s3" {
             return Err(LinkError::config(format!(
-                "{source} 里的同步方式「{}」的 kind=\"{kind}\" 暂不支持（支持 webdav/http）",
+                "{source} 里的同步方式「{}」的 kind=\"{kind}\" 暂不支持（支持 webdav/http/s3）",
                 entry.id
             )));
         }
@@ -756,6 +842,33 @@ where
     if let Some(password) = get_env(PASSWORD_ENV_NEUTRAL).or_else(|| get_env(PASSWORD_ENV)) {
         file.webdav.password = password;
     }
+    // S3 credentials: environment variables win over every S3 storage entry
+    // (including the active one mirrored into `[webdav]`). WebDAV variables are
+    // deliberately never reused as S3 credentials.
+    if let Some(value) = get_env(crate::s3::ACCESS_KEY_ENV) {
+        file.webdav.s3_access_key = value.clone();
+        for entry in &mut file.storage {
+            if entry.kind.trim().eq_ignore_ascii_case("s3") {
+                entry.s3_access_key = value.clone();
+            }
+        }
+    }
+    if let Some(value) = get_env(crate::s3::SECRET_KEY_ENV) {
+        file.webdav.s3_secret_key = value.clone();
+        for entry in &mut file.storage {
+            if entry.kind.trim().eq_ignore_ascii_case("s3") {
+                entry.s3_secret_key = value.clone();
+            }
+        }
+    }
+    if let Some(value) = get_env(crate::s3::SESSION_TOKEN_ENV) {
+        file.webdav.s3_session_token = value.clone();
+        for entry in &mut file.storage {
+            if entry.kind.trim().eq_ignore_ascii_case("s3") {
+                entry.s3_session_token = value.clone();
+            }
+        }
+    }
 }
 
 /// Normalize a configured remote root to `/a/b` form (empty means root).
@@ -766,8 +879,15 @@ pub struct ConfigPatch {
     pub username: Option<String>,
     pub password: Option<String>,
     pub remote_root: Option<String>,
-    /// Backend kind (`webdav`/`http`).
+    /// Backend kind (`webdav`/`http`/`s3`).
     pub kind: Option<String>,
+    /// S3-compatible object storage settings.
+    pub s3_bucket: Option<String>,
+    pub s3_region: Option<String>,
+    pub s3_access_key: Option<String>,
+    pub s3_secret_key: Option<String>,
+    pub s3_session_token: Option<String>,
+    pub s3_path_style: Option<String>,
     /// Cloud `layout.json` app name.
     pub app: Option<String>,
     /// Private CA PEM path.
@@ -803,6 +923,12 @@ impl ConfigPatch {
             && self.password.is_none()
             && self.remote_root.is_none()
             && self.kind.is_none()
+            && self.s3_bucket.is_none()
+            && self.s3_region.is_none()
+            && self.s3_access_key.is_none()
+            && self.s3_secret_key.is_none()
+            && self.s3_session_token.is_none()
+            && self.s3_path_style.is_none()
             && self.app.is_none()
             && self.ca_cert.is_none()
             && self.insecure.is_none()
@@ -905,11 +1031,52 @@ impl ConfigPatch {
         }
         if let Some(kind) = &self.kind {
             let kind = kind.trim();
-            if kind != "webdav" && kind != "http" {
-                return Err(LinkError::config("kind 必须是 webdav 或 http"));
+            if kind != "webdav" && kind != "http" && kind != "s3" {
+                return Err(LinkError::config("kind 必须是 webdav、http 或 s3"));
             }
             edited = set_webdav_value(&edited, active_storage, "kind", &toml_string(kind))?;
             changed.push("kind".to_string());
+        }
+        if let Some(bucket) = &self.s3_bucket {
+            let bucket = bucket.trim();
+            crate::s3::validate_bucket(bucket)?;
+            edited = set_webdav_value(&edited, active_storage, "s3_bucket", &toml_string(bucket))?;
+            changed.push("s3_bucket".to_string());
+        }
+        if let Some(region) = &self.s3_region {
+            let region = region.trim();
+            crate::s3::validate_region(region)?;
+            edited = set_webdav_value(&edited, active_storage, "s3_region", &toml_string(region))?;
+            changed.push("s3_region".to_string());
+        }
+        if let Some(access_key) = &self.s3_access_key {
+            let access_key = access_key.trim();
+            crate::s3::validate_access_key(access_key)?;
+            edited =
+                set_webdav_value(&edited, active_storage, "s3_access_key", &toml_string(access_key))?;
+            changed.push("s3_access_key".to_string());
+        }
+        if let Some(secret_key) = &self.s3_secret_key {
+            crate::s3::validate_secret_key(secret_key)?;
+            edited =
+                set_webdav_value(&edited, active_storage, "s3_secret_key", &toml_string(secret_key))?;
+            changed.push("s3_secret_key".to_string());
+        }
+        if let Some(token) = &self.s3_session_token {
+            crate::s3::validate_session_token(token)?;
+            edited = set_webdav_value(
+                &edited,
+                active_storage,
+                "s3_session_token",
+                &toml_string(token),
+            )?;
+            changed.push("s3_session_token".to_string());
+        }
+        if let Some(path_style) = &self.s3_path_style {
+            let path_style = crate::s3::normalize_path_style(path_style)?;
+            edited =
+                set_webdav_value(&edited, active_storage, "s3_path_style", &toml_string(path_style))?;
+            changed.push("s3_path_style".to_string());
         }
         if let Some(app) = &self.app {
             let app = app.trim();
@@ -1387,6 +1554,18 @@ ca_cert = ""
 # 仅调试用：禁用证书校验。生产必须为 false。
 insecure = false
 
+# S3 兼容对象存储示例（可选；把上面的 kind 改成 "s3" 并填写以下字段）：
+# s3_bucket = "linksave-saves"
+# s3_region = "auto"                 # R2 用 auto；AWS/B2 用实际区域；MinIO 通常 us-east-1
+# s3_access_key = ""
+# 建议留空，使用环境变量 LINKSAVE_S3_SECRET_KEY（也可用 LINKSAVE_S3_ACCESS_KEY /
+# LINKSAVE_S3_SESSION_TOKEN）；密钥同样可以通过 `config set --secret-key-stdin` 写入。
+# s3_secret_key = ""
+# s3_session_token = ""
+# s3_path_style = "auto"             # auto | on（path-style）| off（virtual-hosted-style）
+# kind = "s3" 时 url 填 endpoint（scheme://host[:port]，不含路径），
+# remote_root 作为桶内 key 前缀（例如 "/linksave" 或空串表示桶根）。
+
 [device]
 # 留空时自动使用 BaseOS 实际机型 + /etc/machine-id 派生；也可手工指定。
 id = ""
@@ -1710,7 +1889,7 @@ url = "http://home/dav"
 [[storage]]
 id = "home"
 name = "家里"
-kind = "s3"
+kind = "ftp"
 url = "http://home/dav"
 "#,
         )
@@ -2124,6 +2303,96 @@ url = "http://home.example/dav"
         std::fs::write(paths::config_dir(&root).join(STORAGES_FILE), "not toml").unwrap();
         assert_eq!(cfg.all_storages().len(), 1);
         assert_eq!(cfg.active_storage_id(), "default");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn s3_env_vars_override_only_s3_entries() {
+        let mut file: ConfigFile = toml::from_str(
+            r#"active = "s3"
+[[storage]]
+id = "s3"
+name = "S3"
+kind = "s3"
+url = "http://127.0.0.1:9000"
+remote_root = "/linksave"
+s3_bucket = "b"
+s3_region = "us-east-1"
+s3_access_key = "file-ak"
+s3_secret_key = "file-sk"
+
+[[storage]]
+id = "dav"
+name = "DAV"
+kind = "webdav"
+url = "http://127.0.0.1:8080/dav"
+remote_root = "/linksave"
+username = "u"
+password = "file-password"
+"#,
+        )
+        .unwrap();
+        let env = |name: &str| match name {
+            "LINKSAVE_S3_ACCESS_KEY" => Some("env-ak".to_string()),
+            "LINKSAVE_S3_SECRET_KEY" => Some("env-sk".to_string()),
+            "LINKSAVE_S3_SESSION_TOKEN" => Some("env-token".to_string()),
+            "LINKSAVE_WEBDAV_PASSWORD" => Some("env-password".to_string()),
+            _ => None,
+        };
+        apply_env_overrides(&mut file, env);
+        assert_eq!(file.webdav.s3_access_key, "env-ak");
+        assert_eq!(file.webdav.s3_secret_key, "env-sk");
+        assert_eq!(file.webdav.s3_session_token, "env-token");
+        let s3 = file.storage.iter().find(|entry| entry.id == "s3").unwrap();
+        assert_eq!(s3.s3_access_key, "env-ak");
+        assert_eq!(s3.s3_secret_key, "env-sk");
+        assert_eq!(s3.s3_session_token, "env-token");
+        let dav = file.storage.iter().find(|entry| entry.id == "dav").unwrap();
+        assert!(dav.s3_access_key.is_empty());
+        assert!(dav.s3_secret_key.is_empty());
+        assert_eq!(dav.password, "file-password");
+        assert_eq!(file.webdav.password, "env-password");
+
+        // Switching storage carries the S3 fields into the active view.
+        let root = temp_root("s3-switch");
+        let config_path = write_config(&root, MINIMAL);
+        std::fs::write(
+            config_path,
+            r#"active = "dav"
+
+[[storage]]
+id = "dav"
+name = "DAV"
+kind = "webdav"
+url = "http://127.0.0.1:8080/dav"
+app = "linksave"
+remote_root = "/linksave"
+username = "u"
+password = "p"
+
+[[storage]]
+id = "s3"
+name = "S3"
+kind = "s3"
+url = "http://127.0.0.1:9000"
+app = "linksave"
+remote_root = "/linksave"
+s3_bucket = "bucket"
+s3_region = "us-east-1"
+s3_access_key = "ak"
+s3_secret_key = "sk"
+s3_path_style = "on"
+"#,
+        )
+        .unwrap();
+        let cfg = Config::load(&root, None).unwrap();
+        assert_eq!(cfg.active_storage_kind(), "webdav");
+        let switched = cfg.with_active_storage("s3").unwrap();
+        assert_eq!(switched.active_storage_kind(), "s3");
+        assert_eq!(switched.webdav().s3_bucket, "bucket");
+        assert_eq!(switched.webdav().s3_secret_key, "sk");
+        assert_eq!(switched.webdav().s3_path_style, "on");
+        assert_eq!(switched.webdav().url, "http://127.0.0.1:9000");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

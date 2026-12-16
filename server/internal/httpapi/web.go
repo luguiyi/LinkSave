@@ -40,6 +40,8 @@ func (s *Server) registerWebRoutes() {
 	s.mux.HandleFunc("/v1/web/users/", s.authAdmin(s.handleWebUser))
 	s.mux.HandleFunc("/v1/web/webdav", s.authAdmin(s.handleWebDAVConnections))
 	s.mux.HandleFunc("/v1/web/webdav/", s.authAdmin(s.handleWebDAVConnection))
+	s.mux.HandleFunc("/v1/web/s3", s.authAdmin(s.handleS3Connections))
+	s.mux.HandleFunc("/v1/web/s3/", s.authAdmin(s.handleS3Connection))
 	s.mux.HandleFunc("/v1/web/overview", s.authWeb(s.handleWebOverview))
 	s.mux.HandleFunc("/v1/web/games", s.authWeb(s.handleWebGames))
 	s.mux.HandleFunc("/v1/web/game", s.authWeb(s.handleWebGame))

@@ -151,16 +151,71 @@ administrator-owned:
   tombstone: a device that still has a local save may push it back on its next
   sync.
 
+### S3-compatible libraries (`kind: "s3"`)
+
+The console can also manage S3-compatible object storage (AWS S3, Cloudflare
+R2, Backblaze B2 S3 API, MinIO, S3-compatible OSS/COS/OBS) as game-save
+libraries. Admins add/edit/delete/test connections on the **S3** page or
+pre-configure them in `-libraries libraries.json`:
+
+```json
+{
+  "libraries": [
+    {
+      "id": "r2",
+      "name": "Cloudflare R2",
+      "kind": "s3",
+      "endpoint": "https://<account>.r2.cloudflarestorage.com",
+      "region": "auto",
+      "bucket": "linksave-saves",
+      "prefix": "/linksave",
+      "access_key": "your-access-key-id",
+      "secret_key_env": "LINKSAVE_R2_SECRET",
+      "path_style": "auto",
+      "read_only": false,
+      "index": "",
+      "timeout_seconds": 30
+    }
+  ]
+}
+```
+
+- `endpoint` is scheme + host[:port] only (no path/query/fragment); `region` is
+  required (`auto` for R2, the real region for AWS/B2, usually `us-east-1` for
+  MinIO); `path_style` is `auto` (default), `on` (force path-style) or `off`
+  (force virtual-hosted-style). `prefix` is the key prefix holding `layout.json`
+  (empty = bucket root) and matches the LinkSave CLI's `remote_root`; CLI and
+  server must use the same bucket and prefix to share saves.
+- Secret resolution: the environment variable named by `secret_key_env` wins
+  over `secret_key`; one of them must be non-empty. Secrets entered in the web
+  form are written to the managed `libraries.json` (0600) and never returned to
+  the browser; leave the secret blank while editing to keep the stored one.
+- S3 libraries are administrator-only like WebDAV libraries; normal users keep
+  seeing only their own local library. `/v1/objects` (HTTP API v1) still only
+  operates on local `-root`; the CLI talks to S3 directly with `kind = "s3"`.
+- Admin API (admin session + `X-LinkSave-Web: 1`): `GET/POST /v1/web/s3`,
+  `PATCH/DELETE /v1/web/s3/{id}`, `POST /v1/web/s3/{id}/test` (HeadBucket probe
+  only, no full scan). Deleting a connection never deletes bucket objects.
+- S3 has no real directories or atomic rename: directories use trailing-slash
+  zero-byte marker objects (filtered from listings); `Move`/`MoveTree` are
+  CopyObject + DeleteObject with idempotent retries; `RemoveTree` deletes the
+  prefix recursively (falling back to per-key DELETE when batch DeleteObjects is
+  unsupported). Trash remains the application-level `.linksave-trash/` prefix.
+- Overview, browsing, preview/download, `.sav`/`.state` upload/replace,
+  trash/restore and library-to-library sync all work through the same
+  `WebBackend` interface. `read_only: true` rejects writes. Single PUT/GET per
+  object (no multipart upload) is a documented limit.
+
 ### Multi-user mode
 
 Set `-users-db users.sqlite` (or `LINKSAVE_SERVER_USERS_DB`) to enable:
 
 - browser session login for the web console; LinkSave CLI keeps using Basic;
-- the admin sees every normal-user local library, the admin local library and
-  all WebDAV libraries;
+- the admin sees every normal-user local library, the admin local library,
+  all WebDAV libraries and all S3 libraries;
 - a normal user sees only their own local HTTP library, including
   `/v1/objects`, uploads, deletes and the file browser;
-- WebDAV libraries remain administrator-only;
+- WebDAV and S3 libraries remain administrator-only;
 - the admin manages normal-user libraries through the web console, not through
   cross-user `/v1/objects` calls.
 
@@ -356,7 +411,7 @@ so existing configurations keep working.
 - `move` is atomic on one filesystem; an optional `overwrite` replaces the
   destination.
 - Multi-user mode has two roles: the admin manages every library; a normal user
-  can only access their own local library. WebDAV libraries are admin-only.
+  can only access their own local library. WebDAV and S3 libraries are admin-only.
   There is no per-library sharing ACL.
 - LinkSave still enforces its own app layout, conflict detection and backups;
   the server only stores bytes.

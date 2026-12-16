@@ -20,6 +20,7 @@ import (
 	"github.com/luguiyi/linksave-server/internal/auth"
 	"github.com/luguiyi/linksave-server/internal/httpapi"
 	"github.com/luguiyi/linksave-server/internal/indexdb"
+	"github.com/luguiyi/linksave-server/internal/s3"
 	"github.com/luguiyi/linksave-server/internal/storage"
 	"github.com/luguiyi/linksave-server/internal/webdav"
 )
@@ -48,7 +49,7 @@ func main() {
 	flag.StringVar(&cert, "tls-cert", cert, "TLS certificate PEM (with -tls-key)")
 	flag.StringVar(&key, "tls-key", key, "TLS private key PEM (with -tls-cert)")
 	flag.StringVar(&indexPath, "index", indexPath, "SQLite index file (default: next to the executable; 'off' disables)")
-	flag.StringVar(&librariesPath, "libraries", librariesPath, "storage libraries JSON file (WebDAV libraries; local is automatic)")
+	flag.StringVar(&librariesPath, "libraries", librariesPath, "storage libraries JSON file (WebDAV/S3 libraries; local is automatic)")
 	flag.StringVar(&backendsPath, "backends", backendsPath, "deprecated alias for -libraries")
 	flag.StringVar(&usersDB, "users-db", usersDB, "users/sessions SQLite file (enables multi-user web login)")
 	flag.StringVar(&usersRoot, "users-root", usersRoot, "root directory for normal-user local libraries")
@@ -182,7 +183,7 @@ func main() {
 	if loadConfig {
 		opened, indexes, openErr := loadWebBackends(librariesConfigPath, indexPath, maxBody, logger)
 		if openErr != nil {
-			logger.Fatalf("load webdav libraries: %v", openErr)
+			logger.Fatalf("load storage libraries: %v", openErr)
 		}
 		webBackends = opened
 		webIndexes = indexes
@@ -193,7 +194,7 @@ func main() {
 				}
 			}(openedIndex)
 		}
-		logger.Printf("web console WebDAV libraries: %d", len(webBackends))
+		logger.Printf("web console remote libraries: %d", len(webBackends))
 	}
 
 	webDAVIndexDir := ""
@@ -275,6 +276,17 @@ type backendConfig struct {
 	Index          string `json:"index"`
 	ReadOnly       bool   `json:"read_only"`
 	TimeoutSeconds int    `json:"timeout_seconds"`
+
+	// S3-compatible library fields (omitempty keeps old WebDAV JSON intact).
+	Endpoint     string `json:"endpoint,omitempty"`
+	Region       string `json:"region,omitempty"`
+	Bucket       string `json:"bucket,omitempty"`
+	Prefix       string `json:"prefix,omitempty"`
+	AccessKey    string `json:"access_key,omitempty"`
+	AccessKeyEnv string `json:"access_key_env,omitempty"`
+	SecretKey    string `json:"secret_key,omitempty"`
+	SecretKeyEnv string `json:"secret_key_env,omitempty"`
+	PathStyle    string `json:"path_style,omitempty"`
 }
 
 func loadWebBackends(path, indexPath string, maxBody int64, logger *log.Logger) ([]httpapi.WebBackendConfig, []*indexdb.Index, error) {
@@ -309,34 +321,77 @@ func loadWebBackends(path, indexPath string, maxBody int64, logger *log.Logger) 
 		}
 		seen[id] = true
 		kind := strings.ToLower(strings.TrimSpace(item.Kind))
+		var backend httpapi.WebBackend
+		var webdavPassword string
 		switch kind {
 		case "", "webdav":
 			kind = "webdav"
+			webdavPassword = item.Password
+			if envName := strings.TrimSpace(item.PasswordEnv); envName != "" {
+				if value, ok := os.LookupEnv(envName); ok {
+					webdavPassword = value
+				} else if logger != nil {
+					logger.Printf("warning: library %s password_env %s is not set", id, envName)
+				}
+			}
+			timeout := time.Duration(item.TimeoutSeconds) * time.Second
+			dav, err := webdav.New(webdav.Config{
+				URL:      item.URL,
+				Username: item.Username,
+				Password: webdavPassword,
+				Timeout:  timeout,
+				MaxBody:  maxBody,
+			})
+			if err != nil {
+				return nil, indexes, fmt.Errorf("library %s: %w", id, err)
+			}
+			backend = dav
 		case "local":
 			return nil, indexes, fmt.Errorf("library %s: local is automatic; do not configure it", id)
 		case "http":
 			return nil, indexes, fmt.Errorf("library %s: external HTTP libraries are not supported in this version", id)
+		case "s3":
+			secret := item.SecretKey
+			secretEnv := strings.TrimSpace(item.SecretKeyEnv)
+			if secretEnv != "" {
+				if value, ok := os.LookupEnv(secretEnv); ok && value != "" {
+					secret = value
+				} else if logger != nil {
+					logger.Printf("warning: library %s secret_key_env %s is not set or empty; falling back to secret_key", id, secretEnv)
+				}
+			}
+			if strings.TrimSpace(secret) == "" {
+				if secretEnv != "" {
+					return nil, indexes, fmt.Errorf("library %s: s3 secret_key is required (secret_key_env %s is not set and secret_key is empty)", id, secretEnv)
+				}
+				return nil, indexes, fmt.Errorf("library %s: s3 secret_key is required", id)
+			}
+			accessKey := strings.TrimSpace(item.AccessKey)
+			if accessEnv := strings.TrimSpace(item.AccessKeyEnv); accessEnv != "" {
+				if value, ok := os.LookupEnv(accessEnv); ok && strings.TrimSpace(value) != "" {
+					accessKey = strings.TrimSpace(value)
+				} else if logger != nil {
+					logger.Printf("warning: library %s access_key_env %s is not set or empty", id, accessEnv)
+				}
+			}
+			timeout := time.Duration(item.TimeoutSeconds) * time.Second
+			s3Backend, err := s3.New(s3.Config{
+				Endpoint:  item.Endpoint,
+				Region:    item.Region,
+				Bucket:    item.Bucket,
+				Prefix:    item.Prefix,
+				AccessKey: accessKey,
+				SecretKey: secret,
+				PathStyle: item.PathStyle,
+				Timeout:   timeout,
+				MaxBody:   maxBody,
+			})
+			if err != nil {
+				return nil, indexes, fmt.Errorf("library %s: %w", id, err)
+			}
+			backend = s3Backend
 		default:
 			return nil, indexes, fmt.Errorf("library %s: unsupported kind %q", id, kind)
-		}
-		password := item.Password
-		if envName := strings.TrimSpace(item.PasswordEnv); envName != "" {
-			if value, ok := os.LookupEnv(envName); ok {
-				password = value
-			} else if logger != nil {
-				logger.Printf("warning: library %s password_env %s is not set", id, envName)
-			}
-		}
-		timeout := time.Duration(item.TimeoutSeconds) * time.Second
-		backend, err := webdav.New(webdav.Config{
-			URL:      item.URL,
-			Username: item.Username,
-			Password: password,
-			Timeout:  timeout,
-			MaxBody:  maxBody,
-		})
-		if err != nil {
-			return nil, indexes, fmt.Errorf("library %s: %w", id, err)
 		}
 		name := strings.TrimSpace(item.Name)
 		if name == "" {
@@ -365,23 +420,43 @@ func loadWebBackends(path, indexPath string, maxBody int64, logger *log.Logger) 
 				}
 			}
 		}
-		out = append(out, httpapi.WebBackendConfig{
+		entry := httpapi.WebBackendConfig{
 			ID:             id,
 			Name:           name,
 			Kind:           kind,
 			Backend:        backend,
 			Index:          index,
 			ReadOnly:       item.ReadOnly,
-			URL:            item.URL,
-			Username:       item.Username,
-			Password:       item.Password,
-			PasswordEnv:    strings.TrimSpace(item.PasswordEnv),
 			TimeoutSeconds: item.TimeoutSeconds,
 			IndexConfig:    strings.TrimSpace(item.Index),
 			IndexPath:      backendIndex,
-		})
+			AdminOnly:      kind == "s3",
+		}
+		if kind == "webdav" {
+			entry.URL = item.URL
+			entry.Username = item.Username
+			entry.Password = item.Password
+			entry.PasswordEnv = strings.TrimSpace(item.PasswordEnv)
+		}
+		if kind == "s3" {
+			entry.Endpoint = item.Endpoint
+			entry.Region = item.Region
+			entry.Bucket = item.Bucket
+			entry.Prefix = item.Prefix
+			entry.AccessKey = item.AccessKey
+			entry.SecretKey = item.SecretKey
+			entry.SecretKeyEnv = strings.TrimSpace(item.SecretKeyEnv)
+			entry.PathStyle = item.PathStyle
+		}
+		out = append(out, entry)
 		if logger != nil {
-			logger.Printf("webdav library %s: %s (read_only=%t)", id, backend.Root(), item.ReadOnly)
+			if kind == "s3" {
+				s3Backend := backend.(*s3.Backend)
+				logger.Printf("s3 library %s (%s): %s endpoint=%s bucket=%s region=%s prefix=%s (read_only=%t)",
+					id, name, s3Backend.Root(), s3Backend.Endpoint(), s3Backend.Bucket(), s3Backend.Region(), s3Backend.Prefix(), item.ReadOnly)
+			} else {
+				logger.Printf("webdav library %s: %s (read_only=%t)", id, backend.Root(), item.ReadOnly)
+			}
 		}
 	}
 	return out, indexes, nil

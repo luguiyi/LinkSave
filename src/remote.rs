@@ -415,11 +415,18 @@ fn build_client(
         .find(|entry| entry.id == id)
         .ok_or_else(|| LinkError::config(format!("同步方式「{id}」不存在")))?;
     let kind = entry.kind.trim();
-    if kind != "" && kind != "webdav" && kind != "http" {
+    if kind != "" && kind != "webdav" && kind != "http" && kind != "s3" {
         return Err(LinkError::config(format!(
-            "同步方式「{}」的 kind=\"{}\" 暂不支持（支持 webdav/http）",
+            "同步方式「{}」的 kind=\"{}\" 暂不支持（支持 webdav/http/s3）",
             entry.name, entry.kind
         )));
+    }
+    if kind == "s3" {
+        return Ok(Box::new(crate::s3::S3Storage::from_entry(
+            &entry,
+            config.sync_cfg(),
+            rep,
+        )?));
     }
     let endpoint = Endpoint::parse(&entry.url)?;
     let target = DavTarget {

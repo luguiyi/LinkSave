@@ -42,6 +42,15 @@ type webDAVFileEntry struct {
 	Index          string `json:"index,omitempty"`
 	ReadOnly       bool   `json:"read_only"`
 	TimeoutSeconds int    `json:"timeout_seconds,omitempty"`
+	// S3-compatible object storage fields (omitted for WebDAV entries).
+	Endpoint     string `json:"endpoint,omitempty"`
+	Region       string `json:"region,omitempty"`
+	Bucket       string `json:"bucket,omitempty"`
+	Prefix       string `json:"prefix,omitempty"`
+	AccessKey    string `json:"access_key,omitempty"`
+	SecretKey    string `json:"secret_key,omitempty"`
+	SecretKeyEnv string `json:"secret_key_env,omitempty"`
+	PathStyle    string `json:"path_style,omitempty"`
 }
 
 func (s *Server) webDAVStates() []*webBackendState {
@@ -79,34 +88,66 @@ func (s *Server) webDAVPayload(state *webBackendState) map[string]any {
 	}
 }
 
-func (s *Server) webDAVEntries() []webDAVFileEntry {
-	states := s.webDAVStates()
-	entries := make([]webDAVFileEntry, 0, len(states))
-	for _, state := range states {
-		entry := webDAVFileEntry{
-			ID:             state.cfg.ID,
-			Name:           state.cfg.Name,
-			Kind:           "webdav",
-			URL:            state.cfg.URL,
-			Username:       state.cfg.Username,
-			Password:       state.cfg.Password,
-			PasswordEnv:    state.cfg.PasswordEnv,
-			Index:          state.cfg.IndexConfig,
-			ReadOnly:       state.cfg.ReadOnly,
-			TimeoutSeconds: state.cfg.TimeoutSeconds,
+// managedEntries serializes every managed (WebDAV + S3) connection in display
+// order. WebDAV-only handlers use it as the full-document replacement so an
+// edit to one kind never drops connections of the other kind.
+func (s *Server) managedEntries() []webDAVFileEntry {
+	s.webMu.RLock()
+	defer s.webMu.RUnlock()
+	entries := make([]webDAVFileEntry, 0)
+	for _, id := range s.webOrder {
+		state := s.webBackends[id]
+		if state == nil {
+			continue
 		}
-		if entry.PasswordEnv != "" {
-			entry.Password = ""
+		switch state.cfg.Kind {
+		case "webdav":
+			entry := webDAVFileEntry{
+				ID:             state.cfg.ID,
+				Name:           state.cfg.Name,
+				Kind:           "webdav",
+				URL:            state.cfg.URL,
+				Username:       state.cfg.Username,
+				Password:       state.cfg.Password,
+				PasswordEnv:    state.cfg.PasswordEnv,
+				Index:          state.cfg.IndexConfig,
+				ReadOnly:       state.cfg.ReadOnly,
+				TimeoutSeconds: state.cfg.TimeoutSeconds,
+			}
+			if entry.PasswordEnv != "" {
+				entry.Password = ""
+			}
+			entries = append(entries, entry)
+		case "s3":
+			entry := webDAVFileEntry{
+				ID:             state.cfg.ID,
+				Name:           state.cfg.Name,
+				Kind:           "s3",
+				Endpoint:       state.cfg.Endpoint,
+				Region:         state.cfg.Region,
+				Bucket:         state.cfg.Bucket,
+				Prefix:         state.cfg.Prefix,
+				AccessKey:      state.cfg.AccessKey,
+				SecretKey:      state.cfg.SecretKey,
+				SecretKeyEnv:   state.cfg.SecretKeyEnv,
+				PathStyle:      state.cfg.PathStyle,
+				Index:          state.cfg.IndexConfig,
+				ReadOnly:       state.cfg.ReadOnly,
+				TimeoutSeconds: state.cfg.TimeoutSeconds,
+			}
+			if entry.SecretKeyEnv != "" {
+				entry.SecretKey = ""
+			}
+			entries = append(entries, entry)
 		}
-		entries = append(entries, entry)
 	}
 	return entries
 }
 
-func (s *Server) saveWebDAVEntries(entries []webDAVFileEntry) error {
+func (s *Server) saveLibraryEntries(entries []webDAVFileEntry) error {
 	path := strings.TrimSpace(s.librariesPath)
 	if path == "" {
-		return errors.New("managed WebDAV config path is not configured")
+		return errors.New("managed library config path is not configured")
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("create libraries config directory: %w", err)
@@ -502,7 +543,7 @@ func (s *Server) createWebDAVConnection(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
-	entries := append(s.webDAVEntries(), webDAVFileEntry{
+	entries := append(s.managedEntries(), webDAVFileEntry{
 		ID:             state.cfg.ID,
 		Name:           state.cfg.Name,
 		Kind:           "webdav",
@@ -514,7 +555,7 @@ func (s *Server) createWebDAVConnection(w http.ResponseWriter, r *http.Request) 
 		ReadOnly:       state.cfg.ReadOnly,
 		TimeoutSeconds: state.cfg.TimeoutSeconds,
 	})
-	if err := s.saveWebDAVEntries(entries); err != nil {
+	if err := s.saveLibraryEntries(entries); err != nil {
 		s.closeOwnedIndex(state.cfg.Index)
 		writeError(w, http.StatusInternalServerError, "io", err.Error())
 		return
@@ -557,8 +598,8 @@ func (s *Server) updateWebDAVConnection(w http.ResponseWriter, r *http.Request, 
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
-	entries := make([]webDAVFileEntry, 0, len(s.webDAVEntries()))
-	for _, entry := range s.webDAVEntries() {
+	entries := make([]webDAVFileEntry, 0, len(s.managedEntries()))
+	for _, entry := range s.managedEntries() {
 		if entry.ID == old.cfg.ID {
 			continue
 		}
@@ -576,7 +617,7 @@ func (s *Server) updateWebDAVConnection(w http.ResponseWriter, r *http.Request, 
 		ReadOnly:       state.cfg.ReadOnly,
 		TimeoutSeconds: state.cfg.TimeoutSeconds,
 	})
-	if err := s.saveWebDAVEntries(entries); err != nil {
+	if err := s.saveLibraryEntries(entries); err != nil {
 		s.closeOwnedIndex(state.cfg.Index)
 		writeError(w, http.StatusInternalServerError, "io", err.Error())
 		return
@@ -594,13 +635,13 @@ func (s *Server) updateWebDAVConnection(w http.ResponseWriter, r *http.Request, 
 func (s *Server) deleteWebDAVConnection(w http.ResponseWriter, state *webBackendState) {
 	s.webDAVOpMu.Lock()
 	defer s.webDAVOpMu.Unlock()
-	entries := make([]webDAVFileEntry, 0, len(s.webDAVEntries()))
-	for _, entry := range s.webDAVEntries() {
+	entries := make([]webDAVFileEntry, 0, len(s.managedEntries()))
+	for _, entry := range s.managedEntries() {
 		if entry.ID != state.cfg.ID {
 			entries = append(entries, entry)
 		}
 	}
-	if err := s.saveWebDAVEntries(entries); err != nil {
+	if err := s.saveLibraryEntries(entries); err != nil {
 		writeError(w, http.StatusInternalServerError, "io", err.Error())
 		return
 	}

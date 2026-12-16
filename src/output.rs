@@ -72,6 +72,7 @@ pub const FEATURES: &[&str] = &[
     "rom-sha256",
     "hash-cache",
     "http-backend",
+    "s3-backend",
     "state-format",
 ];
 

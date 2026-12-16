@@ -25,6 +25,7 @@ pub fn open(config: &Config, rep: &mut Reporter) -> Result<Box<dyn Storage>> {
         "http" => Ok(Box::new(crate::http_backend::HttpStorage::new(
             config, rep,
         )?)),
+        "s3" => Ok(Box::new(crate::s3::S3Storage::new(config, rep)?)),
         _ => open_webdav(config, rep),
     }
 }
@@ -74,6 +75,10 @@ impl Capabilities {
 
     /// The linksave-server HTTP backend v1 supports the same set.
     pub const HTTP: Capabilities = Capabilities::WEBDAV;
+
+    /// S3-compatible object storage: `move_to` is CopyObject + DeleteObject
+    /// and reports failure through `MoveOutcome` so callers can fall back.
+    pub const S3: Capabilities = Capabilities::WEBDAV;
 }
 
 /// Backend operations the sync engine and `remote batch` rely on.
