@@ -16,6 +16,7 @@
     logout: '/v1/web/logout',
     users: '/v1/web/users',
     webdav: '/v1/web/webdav',
+    s3: '/v1/web/s3',
     libraries: '/v1/web/libraries',
     backends: '/v1/web/backends',
     overview: '/v1/web/overview',
@@ -34,7 +35,7 @@
   const ROUTE_META = Object.freeze({
     libraries: {
       title: '存储库',
-      subtitle: '管理本地 HTTP 与 WebDAV 存档库；进入某个库后再浏览和修改存档。',
+      subtitle: '管理本地 HTTP、WebDAV 与 S3 兼容对象存储存档库；进入某个库后再浏览和修改存档。',
       nav: 'libraries'
     },
     users: {
@@ -46,6 +47,11 @@
       title: 'WebDAV',
       subtitle: '管理员添加、编辑或删除 WebDAV 存储库连接；普通用户不可见。',
       nav: 'webdav'
+    },
+    s3: {
+      title: 'S3',
+      subtitle: '管理员添加、编辑或删除 S3 兼容对象存储库连接（AWS S3、R2、B2、MinIO 等）；普通用户不可见。',
+      nav: 's3'
     },
     login: {
       title: '登录',
@@ -187,6 +193,31 @@
     },
     {
       method: 'GET',
+      path: '/v1/web/s3',
+      desc: '管理员列出 S3 连接配置；响应不包含 secret_key。'
+    },
+    {
+      method: 'POST',
+      path: '/v1/web/s3',
+      desc: '管理员添加 S3 兼容对象存储库连接并持久化到服务端配置。'
+    },
+    {
+      method: 'PATCH',
+      path: '/v1/web/s3/{id}',
+      desc: '管理员编辑 S3 连接；secret_key 留空保留原密钥。'
+    },
+    {
+      method: 'DELETE',
+      path: '/v1/web/s3/{id}',
+      desc: '管理员删除 S3 连接配置；桶内数据不受影响。'
+    },
+    {
+      method: 'POST',
+      path: '/v1/web/s3/{id}/test',
+      desc: '管理员测试现有 S3 连接：只做轻量桶探测，不扫描整库。'
+    },
+    {
+      method: 'GET',
       path: '/v1/web/libraries/{id}/overview',
       desc: '读取指定库的统计、平台分布、最近更新和运行提示。'
     },
@@ -298,6 +329,12 @@
       loaded: false
     },
     webdav: {
+      items: [],
+      loaded: false,
+      editingId: '',
+      configPath: ''
+    },
+    s3: {
       items: [],
       loaded: false,
       editingId: '',
@@ -1034,6 +1071,37 @@
         method: 'POST'
       });
     },
+    async getS3() {
+      const payload = await requestJSON(API.s3);
+      if (!Array.isArray(payload.libraries)) {
+        throw apiError('S3 列表格式不正确。', { code: 'invalid_response' });
+      }
+      return payload;
+    },
+    async createS3(payload) {
+      return requestJSON(API.s3, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+    },
+    async updateS3(id, payload) {
+      return requestJSON(`${API.s3}/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+    },
+    async deleteS3(id) {
+      return requestJSON(`${API.s3}/${encodeURIComponent(id)}`, {
+        method: 'DELETE'
+      });
+    },
+    async testS3(id) {
+      return requestJSON(`${API.s3}/${encodeURIComponent(id)}/test`, {
+        method: 'POST'
+      });
+    },
     async getLibraries() {
       const payload = await requestJSON(API.libraries);
       if (!Array.isArray(payload.libraries)) {
@@ -1161,6 +1229,9 @@
     if (kind === 'webdav') {
       return 'WebDAV';
     }
+    if (kind === 's3') {
+      return 'S3 对象存储';
+    }
     return typeof kind === 'string' && kind !== '' ? kind : '存储库';
   }
 
@@ -1200,7 +1271,7 @@
     asArray(dom.navLinks).forEach((link) => {
       if (link.getAttribute('data-nav') === 'users') {
         link.hidden = !state.auth.authenticated || !canManageUsers();
-      } else if (link.getAttribute('data-nav') === 'webdav') {
+      } else if (link.getAttribute('data-nav') === 'webdav' || link.getAttribute('data-nav') === 's3') {
         link.hidden = !state.auth.authenticated || !isAdmin();
       } else {
         link.hidden = !state.auth.authenticated;
@@ -1880,6 +1951,324 @@
       showToast('WebDAV 连接已删除，远端数据未受影响。', 'success');
       if (state.webdav.editingId === id) {
         state.webdav.editingId = '';
+      }
+      await router.show({ scroll: false });
+    } catch (error) {
+      showToast(`删除失败：${describeError(error).message}`, 'error');
+      button.disabled = false;
+    }
+  }
+
+  function renderS3Skeleton() {
+    return h('div', { class: 'route-page' },
+      skeletonPageHead('S3', ROUTE_META.s3.subtitle),
+      loadingLabel('正在加载 S3 连接…'),
+      h('div', { class: 'skeleton-panel' },
+        skeletonLine('sk-30'),
+        skeletonLine('sk-90'),
+        skeletonLine('sk-70')
+      )
+    );
+  }
+
+  function s3FormItem() {
+    const items = asArray(state.s3.items);
+    const id = state.s3.editingId;
+    return items.find((item) => item.id === id) || null;
+  }
+
+  function renderS3Page() {
+    const editing = s3FormItem();
+    const items = asArray(state.s3.items);
+    const pathStyle = editing && editing.path_style ? editing.path_style : 'auto';
+    const root = h('div', { class: 'route-page' },
+      pageHead(
+        'S3',
+        ROUTE_META.s3.subtitle,
+        [h('button', {
+          class: 'btn btn-ghost btn-sm',
+          type: 'button',
+          'data-action': 'refresh-s3',
+          text: '刷新列表'
+        })]
+      )
+    );
+    root.appendChild(h('section', { class: 'card webdav-form-card' },
+      h('h2', { class: 'section-title', text: editing ? `编辑 ${editing.name || editing.id}` : '添加 S3 兼容对象存储' }),
+      h('p', { class: 'section-hint', text: '连接配置保存在服务端；Access Key 与 Secret Key 不会返回浏览器。编辑时 Secret Key 留空表示保留原密钥。Prefix 是桶内 key 前缀（layout.json 所在位置），可留空表示桶根。' }),
+      h('div', { class: 'webdav-form-grid' },
+        h('label', { class: 'login-field' },
+          h('span', { text: '名称' }),
+          h('input', { id: 's3-name', type: 'text', value: editing ? (editing.name || '') : '', autocomplete: 'off' })
+        ),
+        h('label', { class: 'login-field webdav-url-field' },
+          h('span', { text: 'Endpoint（scheme://host[:port]，不含路径）' }),
+          h('input', { id: 's3-endpoint', type: 'url', value: editing ? (editing.endpoint || '') : '', placeholder: 'https://<account>.r2.cloudflarestorage.com', autocomplete: 'off', spellcheck: 'false' })
+        ),
+        h('label', { class: 'login-field' },
+          h('span', { text: 'Region' }),
+          h('input', { id: 's3-region', type: 'text', value: editing ? (editing.region || '') : 'auto', placeholder: 'auto / us-east-1 / …', autocomplete: 'off', spellcheck: 'false' })
+        ),
+        h('label', { class: 'login-field' },
+          h('span', { text: 'Bucket' }),
+          h('input', { id: 's3-bucket', type: 'text', value: editing ? (editing.bucket || '') : '', autocomplete: 'off', spellcheck: 'false' })
+        ),
+        h('label', { class: 'login-field' },
+          h('span', { text: 'Prefix（桶内前缀，可留空）' }),
+          h('input', { id: 's3-prefix', type: 'text', value: editing ? (editing.prefix || '') : '/linksave', placeholder: '/linksave', autocomplete: 'off', spellcheck: 'false' })
+        ),
+        h('label', { class: 'login-field' },
+          h('span', { text: 'Access Key ID' }),
+          h('input', { id: 's3-access-key', type: 'text', value: editing ? (editing.access_key || '') : '', autocomplete: 'off', spellcheck: 'false' })
+        ),
+        h('label', { class: 'login-field' },
+          h('span', { text: editing ? 'Secret Access Key（留空保留）' : 'Secret Access Key' }),
+          h('input', { id: 's3-secret-key', type: 'password', value: '', autocomplete: 'new-password' })
+        ),
+        h('label', { class: 'login-field' },
+          h('span', { text: 'Secret 环境变量名（可选，优先于上面的密钥）' }),
+          h('input', { id: 's3-secret-env', type: 'text', value: editing ? (editing.secret_key_env || '') : '', placeholder: '例如 LINKSAVE_R2_SECRET', autocomplete: 'off', spellcheck: 'false' })
+        ),
+        h('label', { class: 'login-field' },
+          h('span', { text: 'Path-style 寻址' }),
+          h('select', { id: 's3-path-style' },
+            h('option', { value: 'auto', selected: pathStyle === 'auto', text: 'auto（自动判断）' }),
+            h('option', { value: 'on', selected: pathStyle === 'on', text: 'on（强制路径风格，MinIO 常用）' }),
+            h('option', { value: 'off', selected: pathStyle === 'off', text: 'off（强制虚拟主机风格）' })
+          )
+        ),
+        h('label', { class: 'login-field' },
+          h('span', { text: '超时秒数' }),
+          h('input', { id: 's3-timeout', type: 'number', min: '1', max: '300', value: editing ? String(editing.timeout_seconds || 30) : '30' })
+        ),
+        h('label', { class: 'login-field' },
+          h('span', { text: '索引（可留空使用默认，off 关闭）' }),
+          h('input', { id: 's3-index', type: 'text', value: editing ? (editing.index || '') : '', autocomplete: 'off', spellcheck: 'false' })
+        ),
+        h('label', { class: 'webdav-check' },
+          h('input', { id: 's3-read-only', type: 'checkbox', checked: editing ? Boolean(editing.read_only) : false }),
+          h('span', { text: '只读（禁止网页写入）' })
+        )
+      ),
+      h('div', { class: 'webdav-form-actions' },
+        h('button', {
+          class: 'btn btn-primary',
+          type: 'button',
+          'data-action': 'save-s3',
+          text: editing ? '保存修改' : '添加连接'
+        }),
+        editing
+          ? h('button', {
+            class: 'btn btn-ghost',
+            type: 'button',
+            'data-action': 'cancel-s3-edit',
+            text: '取消编辑'
+          })
+          : null
+      )
+    ));
+
+    if (state.s3.configPath) {
+      root.appendChild(h('p', { class: 'webdav-config-path', text: `配置文件：${state.s3.configPath}` }));
+    }
+    if (!items.length) {
+      root.appendChild(buildEmptyState({
+        title: '还没有 S3 连接',
+        text: '使用上方表单添加一个 S3 兼容对象存储库。'
+      }));
+      return root;
+    }
+    const rows = items.map((item) => {
+      const statusLabel = item.status === 'error' ? '连接异常' : (item.status === 'configured' ? '已配置' : '在线');
+      const statusClass = item.status === 'error' ? 'is-error' : 'is-ok';
+      const source = item.secret_key_source === 'env'
+        ? '环境变量'
+        : (item.secret_key_source === 'config' ? '配置文件' : '未设置');
+      return h('article', { class: 'card webdav-card' },
+        h('div', { class: 'webdav-card-head' },
+          h('div', {},
+            h('h3', { class: 'webdav-name', text: item.name || item.id }),
+            h('code', { class: 'webdav-url', text: `${item.bucket || '—'} · ${item.endpoint || '—'}` })
+          ),
+          h('span', { class: `status-pill ${statusClass}`, text: statusLabel })
+        ),
+        h('p', { class: 'webdav-meta', text: `${item.id} · Region ${item.region || '—'} · Prefix ${item.prefix || '（桶根）'} · Path-style ${item.path_style || 'auto'} · 密钥来源 ${source}${item.read_only ? ' · 只读' : ''}` }),
+        h('div', { class: 'webdav-card-actions' },
+          h('button', {
+            class: 'btn btn-sm',
+            type: 'button',
+            'data-action': 'test-s3',
+            'data-id': item.id,
+            text: '测试连接'
+          }),
+          h('button', {
+            class: 'btn btn-sm',
+            type: 'button',
+            'data-action': 'edit-s3',
+            'data-id': item.id,
+            text: '编辑'
+          }),
+          h('button', {
+            class: 'btn btn-danger btn-sm',
+            type: 'button',
+            'data-action': 'delete-s3',
+            'data-id': item.id,
+            text: '删除连接'
+          })
+        )
+      );
+    });
+    root.appendChild(h('div', { class: 'webdav-list' }, rows));
+    return root;
+  }
+
+  async function loadS3Route(token) {
+    if (!isAdmin()) {
+      dom.view.replaceChildren(renderNotFoundPage());
+      return true;
+    }
+    dom.view.replaceChildren(renderS3Skeleton());
+    try {
+      const payload = await api.getS3();
+      if (token !== state.routeToken || state.route.name !== 's3') {
+        return false;
+      }
+      state.s3.items = payload.libraries;
+      state.s3.configPath = typeof payload.config_path === 'string' ? payload.config_path : '';
+      if (state.s3.editingId && !state.s3.items.some((item) => item.id === state.s3.editingId)) {
+        state.s3.editingId = '';
+      }
+      state.s3.loaded = true;
+      dom.view.replaceChildren(renderS3Page());
+      return true;
+    } catch (error) {
+      if (token !== state.routeToken || state.route.name !== 's3') {
+        return false;
+      }
+      dom.view.replaceChildren(buildRouteErrorPage('s3', error));
+      return false;
+    }
+  }
+
+  function s3FormPayload() {
+    const get = (id) => document.getElementById(id);
+    const name = get('s3-name');
+    const endpoint = get('s3-endpoint');
+    const region = get('s3-region');
+    const bucket = get('s3-bucket');
+    const prefix = get('s3-prefix');
+    const accessKey = get('s3-access-key');
+    const secretKey = get('s3-secret-key');
+    const secretEnv = get('s3-secret-env');
+    const pathStyle = get('s3-path-style');
+    const timeout = get('s3-timeout');
+    const index = get('s3-index');
+    const readOnly = get('s3-read-only');
+    return {
+      name: name ? name.value.trim() : '',
+      endpoint: endpoint ? endpoint.value.trim() : '',
+      region: region ? region.value.trim() : '',
+      bucket: bucket ? bucket.value.trim() : '',
+      prefix: prefix ? prefix.value.trim() : '',
+      access_key: accessKey ? accessKey.value.trim() : '',
+      secret_key: secretKey ? secretKey.value : '',
+      secret_key_env: secretEnv ? secretEnv.value.trim() : '',
+      path_style: pathStyle ? pathStyle.value : 'auto',
+      timeout_seconds: timeout ? Number(timeout.value) || 30 : 30,
+      index: index ? index.value.trim() : '',
+      read_only: Boolean(readOnly && readOnly.checked)
+    };
+  }
+
+  async function saveS3(button) {
+    const payload = s3FormPayload();
+    if (payload.endpoint === '') {
+      showToast('S3 Endpoint 不能为空。', 'error');
+      return;
+    }
+    if (payload.bucket === '') {
+      showToast('S3 Bucket 不能为空。', 'error');
+      return;
+    }
+    if (!state.s3.editingId && payload.secret_key === '' && payload.secret_key_env === '') {
+      showToast('请填写 Secret Access Key，或填写 Secret 环境变量名。', 'error');
+      return;
+    }
+    if (button) {
+      button.disabled = true;
+    }
+    try {
+      if (state.s3.editingId) {
+        await api.updateS3(state.s3.editingId, payload);
+        showToast('S3 连接已更新。', 'success');
+      } else {
+        await api.createS3(payload);
+        showToast('S3 连接已添加。', 'success');
+      }
+      state.s3.editingId = '';
+      await router.show({ scroll: false });
+    } catch (error) {
+      showToast(`保存失败：${describeError(error).message}`, 'error');
+      if (button) {
+        button.disabled = false;
+      }
+    }
+  }
+
+  async function testS3Connection(button) {
+    const id = button.getAttribute('data-id') || '';
+    if (!id) {
+      return;
+    }
+    const label = button.textContent;
+    button.disabled = true;
+    button.textContent = '测试中…';
+    try {
+      const result = await api.testS3(id);
+      if (result && result.ok) {
+        showToast('连接成功：S3 桶可访问。', 'success');
+      } else {
+        const detail = result && result.detail ? String(result.detail) : '无法访问 S3 桶';
+        showToast(`连接失败：${detail}`, 'error');
+      }
+    } catch (error) {
+      showToast(`连接测试失败：${describeError(error).message}`, 'error');
+    } finally {
+      button.disabled = false;
+      button.textContent = label;
+    }
+  }
+
+  async function editS3(button) {
+    const id = button.getAttribute('data-id') || '';
+    if (!id) {
+      return;
+    }
+    state.s3.editingId = id;
+    await router.show({ scroll: false });
+    const form = document.querySelector('.webdav-form-card');
+    if (form) {
+      form.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }
+
+  async function cancelS3Edit() {
+    state.s3.editingId = '';
+    await router.show({ scroll: false });
+  }
+
+  async function deleteS3(button) {
+    const id = button.getAttribute('data-id') || '';
+    const item = asArray(state.s3.items).find((entry) => entry.id === id);
+    if (!id || !window.confirm(`删除 S3 连接“${item ? item.name || item.id : id}”？\n只删除服务端连接配置，不删除桶内存档数据。`)) {
+      return;
+    }
+    button.disabled = true;
+    try {
+      await api.deleteS3(id);
+      showToast('S3 连接已删除，桶内数据未受影响。', 'success');
+      if (state.s3.editingId === id) {
+        state.s3.editingId = '';
       }
       await router.show({ scroll: false });
     } catch (error) {
@@ -4700,6 +5089,9 @@
     if (pathname === '/webdav') {
       return { name: 'webdav', library: '', filePath: '', filesPathError: '' };
     }
+    if (pathname === '/s3') {
+      return { name: 's3', library: '', filePath: '', filesPathError: '' };
+    }
     const libraryMatch = pathname.match(/^\/libraries\/([^/]+)(?:\/(saves|trash))?$/);
     if (libraryMatch) {
       let library = '';
@@ -4916,6 +5308,8 @@
           ok = await loadUsersRoute(token);
         } else if (state.route.name === 'webdav') {
           ok = await loadWebDAVRoute(token);
+        } else if (state.route.name === 's3') {
+          ok = await loadS3Route(token);
         } else if (state.route.name === 'saves' || state.route.name === 'trash') {
           if (!resolveLibraryForRoute()) {
             if (token === state.routeToken) {
@@ -5151,6 +5545,30 @@
       }
       if (action === 'delete-webdav') {
         await deleteWebDAV(actionTarget);
+        return;
+      }
+      if (action === 'refresh-s3') {
+        router.show({ scroll: false });
+        return;
+      }
+      if (action === 'save-s3') {
+        await saveS3(actionTarget);
+        return;
+      }
+      if (action === 'edit-s3') {
+        await editS3(actionTarget);
+        return;
+      }
+      if (action === 'test-s3') {
+        await testS3Connection(actionTarget);
+        return;
+      }
+      if (action === 'cancel-s3-edit') {
+        await cancelS3Edit();
+        return;
+      }
+      if (action === 'delete-s3') {
+        await deleteS3(actionTarget);
         return;
       }
       if (action === 'create-user') {

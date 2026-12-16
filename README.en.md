@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/luguiyi/LinkSave/actions/workflows/ci.yml/badge.svg)](https://github.com/luguiyi/LinkSave/actions/workflows/ci.yml)
 
-LinkSave is a **frontend-agnostic save-sync CLI**. It keeps a game's save files in sync, in both directions, between a local directory and a remote, with version arbitration. The remote is WebDAV by default; an optional HTTP backend (`linksave-server`) is also available. When local and remote have both changed, the conflict is handed back to the caller instead of being guessed.
+LinkSave is a **frontend-agnostic save-sync CLI**. It keeps a game's save files in sync, in both directions, between a local directory and a remote, with version arbitration. The remote is WebDAV by default; an optional HTTP backend (`linksave-server`) and S3-compatible object storage (`kind = "s3"`) are also available. When local and remote have both changed, the conflict is handed back to the caller instead of being guessed.
 
 The project started as the cloud-save CLI inside linkSlot, but it is no longer tied to that frontend. Platforms, cores, save layouts, local roots, and cloud naming are all described by a **profile**. The default is the neutral `generic` profile and the `linksave` private namespace; a linkSlot card simply selects `linkslot` explicitly.
 
@@ -33,7 +33,7 @@ separated by tags and releases:
 - **Profile-driven**: `platforms`, `cores`, `roots`, and `units` come from a profile. Built-in `generic` and `linkslot` profiles are available, and a `linksave/profile/1` JSON file can be loaded too.
 - **Dynamic units**: beyond `state` and `sav`, a profile may declare arbitrary extra units. Single-file units sync as one file; directory units collect files matching `files.match`.
 - **Neutral defaults**: `generic` profile, `<root>/linksave` private directory, cloud `app = "linksave"`, and UA `linksave/<version>`. A linkSlot deployment opts back into the legacy layout explicitly.
-- **Replaceable storage**: the sync engine talks to the remote through a `Storage` trait. WebDAV is built in, the optional HTTP backend is a separate Go server under `server/`, and S3 is left for a future release.
+- **Replaceable storage**: the sync engine talks to the remote through a `Storage` trait. WebDAV is built in, the optional HTTP backend is a separate Go server under `server/`, and S3-compatible object storage (AWS S3, Cloudflare R2, Backblaze B2, MinIO, ...) is supported with `kind = "s3"`; the server web console can also manage S3 libraries as game-save libraries.
 - **Safe transfers**: three-way version arbitration, temp files plus atomic replacement, journaling, pre-overwrite backups, recovery from interrupted pulls, and a per-unit lock.
 - **Machine interface**: `--json` emits NDJSON (event stream plus one final `result`), so a frontend never has to parse human-readable text.
 

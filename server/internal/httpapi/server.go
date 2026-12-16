@@ -41,7 +41,7 @@ type WebBackend interface {
 type WebBackendConfig struct {
 	ID        string
 	Name      string
-	Kind      string // "local" or "webdav"
+	Kind      string // "local", "webdav" or "s3"
 	Backend   WebBackend
 	Index     *indexdb.Index
 	ReadOnly  bool
@@ -57,6 +57,17 @@ type WebBackendConfig struct {
 	TimeoutSeconds int
 	IndexConfig    string
 	IndexPath      string
+
+	// S3 metadata, preserved so the admin UI can edit/delete the connection
+	// and write the managed libraries file. Secrets never reach the browser.
+	Endpoint     string
+	Region       string
+	Bucket       string
+	Prefix       string
+	AccessKey    string
+	SecretKey    string
+	SecretKeyEnv string
+	PathStyle    string
 }
 
 // Config is the immutable HTTP server configuration.
@@ -194,7 +205,7 @@ func New(cfg Config) *Server {
 		if backend.Kind == "" {
 			backend.Kind = "webdav"
 		}
-		if backend.Kind == "webdav" {
+		if backend.Kind == "webdav" || backend.Kind == "s3" {
 			backend.AdminOnly = true
 		}
 		s.webBackends[id] = &webBackendState{

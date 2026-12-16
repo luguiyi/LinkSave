@@ -79,6 +79,33 @@ go build -o bin/linksave-server ./cmd/linksave-server
 
 在配置里增加 `kind = "http"` 的 `[[storage]]`，`url` 用 `http://127.0.0.1:8788/v1`；同步时用 `--storage <id>` 选择。服务端 API 与部署见 [server/README.md](../server/README.md)。
 
+### S3 兼容对象存储
+
+支持 AWS S3、Cloudflare R2、Backblaze B2（S3 API）、MinIO 等。在 `config.toml` 里增加一个 `kind = "s3"` 的 `[[storage]]`（完整字段见 [CONFIG.md](CONFIG.md) §3.1）：
+
+```toml
+[[storage]]
+id = "r2"
+name = "Cloudflare R2"
+kind = "s3"
+app = "linksave"
+url = "https://<account>.r2.cloudflarestorage.com"
+remote_root = "/linksave"
+s3_bucket = "linksave-saves"
+s3_region = "auto"
+s3_access_key = "your-access-key-id"
+s3_secret_key = ""
+s3_path_style = "auto"
+```
+
+```bash
+export LINKSAVE_S3_SECRET_KEY='your-secret-access-key'
+linksave config show --json                       # 只显示 s3_secret_key_set，不输出密钥
+linksave sync --storage r2 --platform GBA --game "合金弹头" --json
+```
+
+不传 `--storage` 时使用 `active` 指向的同步方式；命令、JSON 契约和云端布局与 WebDAV 完全一致，无需迁移。MinIO 常用 `s3_path_style = "on"`，R2 用 `s3_region = "auto"`。
+
 ---
 
 ## 3. 解析存档单元

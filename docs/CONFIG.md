@@ -54,7 +54,7 @@
 
 | 字段 | 类型 | 默认值 | 规则 |
 |---|---|---|---|
-| `kind` | string | `""` | `webdav` 或 `http`；空值等同 `webdav`。HTTP 只用于自建 `linksave-server`。 |
+| `kind` | string | `""` | `webdav`、`http` 或 `s3`；空值等同 `webdav`。HTTP 只用于自建 `linksave-server`；S3 字段见 §3。 |
 | `url` | string | 无（必填） | 只支持 `http://` / `https://`；不能包含 query、fragment 或 `user:pass@`；base path 末尾的 `/` 会被去掉。默认构建不支持 HTTPS（需要 `tls-rustls`），否则退出码 3。 |
 | `app` | string | `""` | 云端 `layout.json` 的 `app`；空 = 构建默认 `linksave`。linkSlot 部署必须显式写 `app = "linkSlot"`；同一云端的所有前端必须一致。 |
 | `remote_root` | string | `"/linkSlot"` | 拼在 `url` 之后的云端根目录。允许为空（表示服务器根）；归一化成 `/a/b`；不能含 `\`、`?`、`#`、控制字符或 `.`/`..` 路径段。 |
@@ -92,7 +92,7 @@
 
 | 字段 | 类型 | 默认值 | 规则 |
 |---|---|---|---|
-| `user_agent` | string | `""` | 远端请求的 `User-Agent`（WebDAV/HTTP）；空 = `linksave/<版本>`。优先级：`--user-agent` ＞ `LINKSAVE_USER_AGENT` ＞ 本字段 ＞ 默认。 |
+| `user_agent` | string | `""` | 远端请求的 `User-Agent`（WebDAV/HTTP/S3）；空 = `linksave/<版本>`。优先级：`--user-agent` ＞ `LINKSAVE_USER_AGENT` ＞ 本字段 ＞ 默认。 |
 
 ### `[log]`
 
@@ -147,7 +147,7 @@ level = ""             # 空 = log_level.txt -> info
 
 ## 3. 多套同步方式：`active` + `[[storage]]`
 
-推荐直接写进主配置：顶层 `active` 指定条目 id，`[[storage]]` 声明每个同步目标。条目里的 `kind`/`url`/`remote_root`/`username`/`password`/`ca_cert`/`insecure` 语义与旧 `[webdav]` 相同。
+推荐直接写进主配置：顶层 `active` 指定条目 id，`[[storage]]` 声明每个同步目标。条目里的 `kind`/`url`/`remote_root`/`username`/`password`/`ca_cert`/`insecure` 语义与旧 `[webdav]` 相同；`kind = "s3"` 额外使用 §3.1 的 `s3_*` 字段。
 
 ```toml
 active = "work"
@@ -180,6 +180,20 @@ url = "http://127.0.0.1:8788/v1"
 remote_root = "/linkSlot"
 username = "alice"
 password = "secret"
+
+[[storage]]
+id = "r2"
+name = "Cloudflare R2"
+kind = "s3"
+app = "linksave"
+url = "https://<account>.r2.cloudflarestorage.com"   # S3 endpoint，不含路径
+remote_root = "/linksave"                             # 桶内 key 前缀，可空=桶根
+s3_bucket = "linksave-saves"
+s3_region = "auto"
+s3_access_key = "your-access-key-id"
+s3_secret_key = ""                                    # 建议用 LINKSAVE_S3_SECRET_KEY
+s3_session_token = ""
+s3_path_style = "auto"
 ```
 
 `linksave config init` 生成的模板就是这个形状；`config set --url/--user/--password-stdin/--remote-root/--kind` 会改**当前 active 条目**，`config set --active <id>` 改顶层 `active`。命令行可用 `--storage <id>` 临时选择非 active 条目；不传时使用 `active`。
@@ -194,11 +208,11 @@ password = "secret"
 |---|---|
 | `id` | 1–32 字符，仅 `a-z` `0-9` `-`，首字符必须是字母或数字；不能重复。 |
 | `name` | 1–64 字符；不能重复。 |
-| `active` | 必须指向存在的条目；支持 `kind = "webdav"` 与 `kind = "http"`（空值等同 webdav）。 |
-| 条目字段 | `kind`、`app`、`url`、`remote_root`、`username`、`password`、`ca_cert`、`insecure`；HTTP 的 `url` 指向 `linksave-server` API 根（含 `/v1`）。 |
+| `active` | 必须指向存在的条目；支持 `kind = "webdav"`、`kind = "http"` 与 `kind = "s3"`（空值等同 webdav）。 |
+| 条目字段 | `kind`、`app`、`url`、`remote_root`、`username`、`password`、`ca_cert`、`insecure`；HTTP 的 `url` 指向 `linksave-server` API 根（含 `/v1`）；S3 另有 `s3_*` 字段。 |
 | 其它条目 | 会出现在 `config show` 的 `storages` 里；同步使用 active，`--storage <id>` 可临时选择；`remote batch` 的 `storage` 字段也可以按 id 选择。 |
 | 缺省 | 没有 `[[storage]]` 也没有旧 sidecar 时，`config show` 只返回一条合成的 `default`（来自 `[webdav]`）。 |
-| 密码环境变量 | `LINKSAVE_WEBDAV_PASSWORD` 只覆盖 active 条目；其它条目的密码保持文件里的值。 |
+| 密码环境变量 | `LINKSAVE_WEBDAV_PASSWORD` 只覆盖 active 条目；其它条目的密码保持文件里的值。S3 使用独立的 `LINKSAVE_S3_*` 环境变量（见 §3.1），不会被 WebDAV 密码变量影响。 |
 
 `remote_root` 留空时回落到 `/linkSlot`。
 
@@ -214,6 +228,48 @@ password = "secret"
 
 服务端可用 `server/` 下的 `go build` 构建；OpenAPI 在 [server/api/openapi.yaml](../server/api/openapi.yaml)。
 
+### 3.1 S3 兼容对象存储（`kind = "s3"`）
+
+支持 AWS S3、Cloudflare R2、Backblaze B2（S3 API）、MinIO 及兼容 S3 协议的对象存储。云端仍使用 LinkSave V2 布局（`layout: 2`、同一份 `meta.json`），CLI 的 `protocol: 1` 不变：
+
+| 字段 | 必填 | 默认 | 说明 |
+|---|---|---|---|
+| `url` | 是 | — | S3 endpoint，只能是 `http://` / `https://` 的 scheme + host[:port]，**不能带路径、query 或 fragment**。 |
+| `remote_root` | 否 | 现有规则（模板 `/linkSlot`） | 桶内 key 前缀（即 `layout.json` 所在位置），可空表示桶根；S3 推荐写 `/linksave` 或留空。 |
+| `s3_bucket` | 是 | — | 桶名；不含 `/`、空白或控制字符。 |
+| `s3_region` | 是 | — | 签名区域。R2 写 `auto`；AWS/B2 写实际区域（如 `us-east-1`、`us-west-004`）；MinIO 常用 `us-east-1`。 |
+| `s3_access_key` | 是* | — | Access Key ID；可由环境变量提供。 |
+| `s3_secret_key` | 是* | — | Secret Access Key；可由环境变量提供。 |
+| `s3_session_token` | 否 | `""` | 临时凭据 token；非空时随请求发送 `x-amz-security-token` 并参与签名。 |
+| `s3_path_style` | 否 | `auto` | `auto`：AWS 域名用 virtual-hosted-style，自定义 endpoint/IP/localhost 用 path-style；`on` 强制 path-style；`off` 强制 virtual-hosted-style。 |
+| `ca_cert` / `insecure` | 否 | 沿用现有 | TLS 私有 CA / 调试禁用校验，与 WebDAV 语义一致；HTTPS 仍需带 `tls-rustls` 的构建。 |
+
+- `*` `s3_access_key` 与 `s3_secret_key` 必须通过配置文件或环境变量提供其一。环境变量覆盖文件值：`LINKSAVE_S3_ACCESS_KEY`、`LINKSAVE_S3_SECRET_KEY`、`LINKSAVE_S3_SESSION_TOKEN`，对所有 `kind = "s3"` 条目生效；**不会**回退读取 `LINKSAVE_WEBDAV_PASSWORD` 等 WebDAV 变量。
+- `kind = "s3"` 时 `username`/`password` 不参与鉴权（加载配置会给出警告），请使用 `s3_*` 字段。
+- `s3_path_style` 取值只能是 `auto` / `on` / `off`（空值等同 `auto`）。`off` 需要域名 endpoint，不能对 IP 使用。
+- 目录用尾斜杠零字节目录标记对象表示，适配器在列举/统计时自动过滤；`Move` 是 `CopyObject + DeleteObject`，不是跨对象的原子事务；单个对象上限遵循 S3 单次 PUT 限制（存档场景足够）。
+- 配置示例（MinIO 常用 `path_style = "on"`；R2 用 `region = "auto"`）：
+
+```toml
+[[storage]]
+id = "minio"
+name = "家里 MinIO"
+kind = "s3"
+app = "linksave"
+url = "http://192.168.1.10:9000"
+remote_root = "/linksave"
+s3_bucket = "linksave"
+s3_region = "us-east-1"
+s3_access_key = "minioadmin"
+s3_secret_key = ""              # 建议用 LINKSAVE_S3_SECRET_KEY
+s3_path_style = "on"
+```
+
+```bash
+export LINKSAVE_S3_SECRET_KEY='your-secret-access-key'
+linksave sync --storage minio --platform GBA --game "合金弹头" --json
+```
+
 ---
 
 ## 4. 环境变量
@@ -224,9 +280,12 @@ password = "secret"
 | `SLOT_ROOT` | 旧的缺省存档根目录名；被 `LINKSAVE_ROOT` 与 `--root` 覆盖。 |
 | `LINKSAVE_WEBDAV_PASSWORD` | 覆盖当前 `[webdav].password`。**只要设置就覆盖，即使设成空字符串**；优先于旧名。 |
 | `LINKSLOT_WEBDAV_PASSWORD` | 同上，旧名（linkSlot 卡内脚本在用）。 |
+| `LINKSAVE_S3_ACCESS_KEY` | 覆盖所有 `kind = "s3"` 条目的 `s3_access_key`（**设置即覆盖**）。 |
+| `LINKSAVE_S3_SECRET_KEY` | 覆盖所有 `kind = "s3"` 条目的 `s3_secret_key`（**设置即覆盖**）；不会回退读取 WebDAV 密码变量。 |
+| `LINKSAVE_S3_SESSION_TOKEN` | 覆盖所有 `kind = "s3"` 条目的 `s3_session_token`。 |
 | `LINKSAVE_LOG_FILE` | 日志文件路径；被 `--log-file` 覆盖。相对路径按 `<root>` 解析；`none` / `off` / `-` 关闭文件日志。 |
 | `LINKSAVE_LOG_LEVEL` | 日志级别（`error`/`warn`/`info`/`debug`）；被 `--log-level` 覆盖。非法值是配置错误（退出码 3）。 |
-| `LINKSAVE_USER_AGENT` | 远端请求的 `User-Agent`（WebDAV/HTTP）；被 `--user-agent` 覆盖。缺省 `linksave/<版本>`。 |
+| `LINKSAVE_USER_AGENT` | 远端请求的 `User-Agent`（WebDAV/HTTP/S3）；被 `--user-agent` 覆盖。缺省 `linksave/<版本>`。 |
 | `LINKSAVE_MODELS_FILE` | 自定义机种/核心表；被 `--models-file` 覆盖（profile 优先）。 |
 | `LINKSAVE_PROFILE` | 前端 profile 名称或文件；被 `--profile` 覆盖；缺省内置 `generic`。 |
 | `LINKSAVE_LAYOUT` | 本地布局预设或布局 JSON 文件；被 `--layout` 覆盖。 |
@@ -267,7 +326,7 @@ password = "secret"
 
 ### `linksave config show [--json]`
 
-只读返回当前生效配置，**永不包含密码**（只给 `password_set`）：
+只读返回当前生效配置，**永不包含密码或 S3 密钥**（只给 `password_set`、`s3_secret_key_set`、`s3_session_token_set`）：
 
 ```json
 {"action":"config","ok":true,"result":"ok","error":"none",
@@ -295,7 +354,13 @@ password = "secret"
 | `--user U` | 当前同步方式的 `username` |
 | `--password-stdin` | 从 stdin 读密码写入当前同步方式的 `password`（不接受 argv；去掉末尾换行；空密码报错） |
 | `--remote-root R` | 当前同步方式的 `remote_root`，按 §2 的规则归一化 |
-| `--kind webdav\|http` | 当前同步方式的后端类型 |
+| `--kind webdav\|http\|s3` | 当前同步方式的后端类型 |
+| `--bucket B` | 当前 S3 同步方式的 `s3_bucket` |
+| `--region R` | 当前 S3 同步方式的 `s3_region` |
+| `--access-key K` | 当前 S3 同步方式的 `s3_access_key` |
+| `--secret-key-stdin` | 从 stdin 读 S3 Secret Access Key 写入 `s3_secret_key`（不接受 argv；去掉末尾换行；空内容报错） |
+| `--session-token-stdin` | 从 stdin 读 S3 临时凭据 token 写入 `s3_session_token` |
+| `--path-style auto\|on\|off` | 当前 S3 同步方式的 `s3_path_style` |
 | `--app A` | 当前同步方式的 `app`（`layout.json` 的应用名，空 = 构建默认 `linksave`） |
 | `--ca-cert F` | 当前同步方式的 `ca_cert`（PEM 路径） |
 | `--insecure` | 当前同步方式的 `insecure = true`（仅调试；置 false 需编辑文件） |
@@ -309,7 +374,7 @@ password = "secret"
 | `--config-log-file F` | `[log] file` |
 | `--config-log-level L` | `[log] level`（`error`/`warn`/`info`/`debug` 或空串） |
 
-`config set` 覆盖上表字段；`app`/`ca_cert`/`insecure` 也可通过此命令修改。
+`config set` 覆盖上表字段；`app`/`ca_cert`/`insecure` 也可通过此命令修改。`--password-stdin`、`--secret-key-stdin`、`--session-token-stdin` 一次只能使用一个；S3 的 `config show` 额外包含 `s3_bucket`/`s3_region`/`s3_access_key`/`s3_path_style` 及 `s3_secret_key_set`/`s3_session_token_set`，绝不返回密钥明文。
 值会先校验再落盘（`log.level` 走 `LogLevel::parse`，UA/路径拒绝控制字符），写失败不会留下半截文件。成功时 `data` 为 `{"changed":[…],"config":"…/config.toml"}`。
 
 ---

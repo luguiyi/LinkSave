@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/luguiyi/LinkSave/actions/workflows/ci.yml/badge.svg)](https://github.com/luguiyi/LinkSave/actions/workflows/ci.yml)
 
-LinkSave 是一个**前端无关的存档同步 CLI**。它把一组游戏存档在本地目录与远端之间做带版本仲裁的双向同步，并把冲突决定权交回调用方。远端默认是 **WebDAV**，也可以选择可选的 **HTTP 后端**（`linksave-server`）。
+LinkSave 是一个**前端无关的存档同步 CLI**。它把一组游戏存档在本地目录与远端之间做带版本仲裁的双向同步，并把冲突决定权交回调用方。远端默认是 **WebDAV**，也可以选择可选的 **HTTP 后端**（`linksave-server`）或 **S3 兼容对象存储**（`kind = "s3"`）。
 
 它最初从 linkSlot 的云存档能力中拆分而来，但现在不绑定任何前端：平台、核心、存档形态、本地目录和云端口径都由 **profile** 声明。默认使用中性的 `generic` profile 和 `linksave` 私有命名空间；linkSlot 卡只需显式选择 `linkslot` profile。
 
@@ -27,7 +27,7 @@ CLI 和 `linksave-server` 是两条独立版本线，同一个仓库维护，用
 - **Profile 驱动**：`platforms`、`cores`、`roots`、`units` 由 profile 描述；内置 `generic` 与 `linkslot`，也可加载 `linksave/profile/1` JSON 文件。
 - **动态单元**：除 `state`、`sav` 外，profile 可声明任意附加 unit；单文件 unit 直接同步，目录型 unit 按 `files.match` 收集多文件。
 - **中性默认值**：默认 `generic` profile、`<root>/linksave` 私有目录、云端 `app = "linksave"`、UA `linksave/<version>`；linkSlot 部署显式保留旧布局。
-- **可替换存储**：同步引擎通过 `Storage` trait 访问远端；内置 WebDAV 适配器和可选的 HTTP 后端适配器。HTTP 服务端是独立的 Go 程序 `server/`，S3 留待后续版本。
+- **可替换存储**：同步引擎通过 `Storage` trait 访问远端；内置 WebDAV、可选 HTTP 后端与 S3 兼容对象存储（AWS S3、Cloudflare R2、Backblaze B2、MinIO 等）适配器。HTTP 服务端是独立的 Go 程序 `server/`，其 Web 管理页也可把 S3 库当作游戏库存档库管理。
 - **安全同步**：三方版本仲裁、临时文件 + 原子替换、journal、覆盖前备份、残留恢复、单元锁。
 - **机器接口**：`--json` 输出 NDJSON（事件流 + 一条 `result`），前端不需要解析人类可读文本。
 
@@ -71,7 +71,9 @@ go build -o bin/linksave-server ./cmd/linksave-server
 
 然后新增一个 `kind = "http"` 的 `[[storage]]`，用 `--storage <id>` 选择；不传时仍走配置的 `active`（默认 WebDAV）。服务端说明见 [server/README.md](server/README.md)。
 
-服务端还内置 Web 管理页：启动后浏览器打开 `http://127.0.0.1:8788/`，可在“存储库总览”管理本地 HTTP 库和多个 WebDAV 库，查看游戏/单元版本、预览缩略图、下载存档、上传/替换电池存档与即时存档、删除到回收站；库卡片支持把选中的存档同步到另一个库（目标已有项跳过）。管理员可直接在“WebDAV”页添加/编辑/删除 WebDAV 连接。默认单管理员，配置 `-users-db` 可启用多用户 Web 登录和普通用户本地库。页面资源编译期嵌入二进制，查询走运行时生成的纯 Go SQLite 索引，无需额外静态文件。需要部署到飞牛 NAS 时，可用 `server/build/fnos/` 打成 `.fpk`（x86 + arm 同包）。
+也可以新增 `kind = "s3"` 的 `[[storage]]`（`url` 填 endpoint，`remote_root` 即桶内前缀，另有 `s3_bucket`/`s3_region`/`s3_access_key`/`s3_secret_key`/`s3_path_style` 等字段），用 `--storage <id>` 选择；密钥建议用 `LINKSAVE_S3_SECRET_KEY` 注入。字段与示例见 [docs/CONFIG.md](docs/CONFIG.md) §3.1 和 [docs/QUICKSTART.md](docs/QUICKSTART.md)。
+
+服务端还内置 Web 管理页：启动后浏览器打开 `http://127.0.0.1:8788/`，可在“存储库总览”管理本地 HTTP 库、多个 WebDAV 库和 S3 兼容对象存储库，查看游戏/单元版本、预览缩略图、下载存档、上传/替换电池存档与即时存档、删除到回收站；库卡片支持把选中的存档同步到另一个库（目标已有项跳过）。管理员可直接在“WebDAV”页或“S3”页添加/编辑/删除/测试对应连接。默认单管理员，配置 `-users-db` 可启用多用户 Web 登录和普通用户本地库（S3/WebDAV 库仅管理员可见）。页面资源编译期嵌入二进制，查询走运行时生成的纯 Go SQLite 索引，无需额外静态文件。需要部署到飞牛 NAS 时，可用 `server/build/fnos/` 打成 `.fpk`（x86 + arm 同包）。
 
 ## 单元与身份
 

@@ -21,6 +21,21 @@
       "read_only": false,
       "index": "",
       "timeout_seconds": 30
+    },
+    {
+      "id": "r2",
+      "name": "Cloudflare R2",
+      "kind": "s3",
+      "endpoint": "https://<account>.r2.cloudflarestorage.com",
+      "region": "auto",
+      "bucket": "linksave-saves",
+      "prefix": "/linksave",
+      "access_key": "your-access-key-id",
+      "secret_key_env": "LINKSAVE_S3_R2_SECRET",
+      "path_style": "auto",
+      "read_only": false,
+      "index": "",
+      "timeout_seconds": 30
     }
   ]
 }
