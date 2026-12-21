@@ -37,6 +37,23 @@ jobs:
       - name: Build
         run: go build -o bin/linksave-server ./cmd/linksave-server
 
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve server version
+        run: echo "VERSION=$(tr -d '[:space:]' < server/build/version.txt)" >> "$GITHUB_ENV"
+      - uses: docker/setup-buildx-action@v3
+      - name: Build server image (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: ./server
+          file: ./server/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: false
+          build-args: |
+            VERSION=${{ env.VERSION }}
+
   http-e2e:
     runs-on: ubuntu-latest
     steps:

@@ -1,0 +1,12 @@
+bin/
+dist/
+build/
+tests/
+docs/
+api/
+configs/
+deploy/
+*.exe
+*.test
+*.sqlite
+*.sqlite-*

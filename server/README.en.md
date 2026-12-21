@@ -331,6 +331,83 @@ Flags / environment:
 deployment, put the server behind a TLS terminator or use these flags and
 configure LinkSave's `ca_cert` if the CA is private.
 
+## Docker image (GHCR)
+
+The server is published as the multi-architecture image
+`ghcr.io/luguiyi/linksave-server` (`linux/amd64` and `linux/arm64`), suitable
+for Docker-capable NAS systems and VPS hosts; fnOS can keep using the `.fpk`.
+The image includes the web console and CA certificates, with no external asset
+directory to mount.
+
+Image tags follow `server/build/version.txt`:
+
+- `X.Y.Z`: full version (for example `0.3.9`); pin it in production. The
+  `version` reported by `/v1/health` matches it.
+- `X.Y`: latest patch on the same minor line.
+- `latest`: the most recently published server version.
+
+Run it directly:
+
+```bash
+docker run -d --name linksave-server --restart unless-stopped \
+  -p 8788:8788 \
+  -v linksave-data:/data \
+  -e LINKSAVE_SERVER_USERNAME=admin \
+  -e LINKSAVE_SERVER_PASSWORD='change-me-now' \
+  ghcr.io/luguiyi/linksave-server:latest
+```
+
+Or with Compose:
+
+```yaml
+services:
+  linksave-server:
+    image: ghcr.io/luguiyi/linksave-server:latest
+    container_name: linksave-server
+    restart: unless-stopped
+    ports:
+      - "8788:8788"
+    volumes:
+      - linksave-data:/data
+    environment:
+      LINKSAVE_SERVER_USERNAME: admin
+      LINKSAVE_SERVER_PASSWORD: change-me-now  # use .env or secrets in production
+
+volumes:
+  linksave-data:
+```
+
+Then open `http://<host>:8788/`.
+
+- The container entrypoint always listens on `0.0.0.0:8788`, so authentication
+  is required: use `LINKSAVE_SERVER_USERNAME` / `LINKSAVE_SERVER_PASSWORD` for
+  single-admin mode, or add `-e LINKSAVE_SERVER_USERS_DB=/data/users.sqlite`
+  for multi-user mode (the first start on an empty database still bootstraps
+  the administrator from those variables; per-user roots default to
+  `/data/users`). `-e LINKSAVE_SERVER_ALLOW_ANONYMOUS=true` explicitly enables
+  anonymous access for controlled networks only. The image ships no default
+  credentials.
+- `/data` is the only persistent volume you need: the storage root is
+  `/data/root`, the SQLite index is `/data/linksave-server.sqlite`, and WebDAV/S3
+  libraries added in the console are saved to
+  `/data/linksave-server-libraries.json`. All of them stay in the volume in
+  both single-admin and multi-user mode. `LINKSAVE_SERVER_LIBRARIES` can point
+  at an existing libraries file instead.
+- The container runs as UID `10001` (`linksave`); when bind-mounting a host
+  directory to `/data`, make it writable by that UID. Put the container behind
+  an HTTPS reverse proxy for public deployments.
+
+[`.github/workflows/release-server-image.yml`](../.github/workflows/release-server-image.yml)
+publishes the image. It runs only when a `server-vX.Y.Z` tag is pushed (it must
+match `build/version.txt`) or `workflow_dispatch` is started manually; regular
+PR/CI runs only verify that the image builds. The release job logs in to GHCR
+with the built-in `GITHUB_TOKEN`, needs no extra secrets, builds and pushes the
+`X.Y.Z`, `X.Y` and `latest` tags with Buildx, and records the source,
+revision and version as OCI labels. A package is private after its first push:
+the maintainer must change the visibility of `linksave-server` to **Public** in
+the GitHub package settings before anonymous `docker pull` and repo Packages
+links work.
+
 ## SQLite index
 
 The web console and `/v1/web/*` queries use a runtime-generated SQLite index

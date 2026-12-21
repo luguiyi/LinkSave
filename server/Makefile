@@ -20,7 +20,7 @@ clean:
 	rm -rf bin dist
 
 docker:
-	docker build -t linksave-server:$(VERSION) .
+	docker build --build-arg VERSION=$(VERSION) -t linksave-server:$(VERSION) .
 
 fnos:
 	sh build/fnos/build-fnos.sh

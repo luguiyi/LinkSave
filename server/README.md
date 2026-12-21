@@ -249,6 +249,55 @@ export LINKSAVE_SERVER_PASSWORD='change-me'
 
 `-tls-cert` 和 `-tls-key` 必须同时提供。公网或不可信局域网部署建议放在 TLS 终止代理之后，或直接使用这两个参数；若使用私有 CA，LinkSave 侧配置 `ca_cert`。
 
+## Docker 镜像（GHCR）
+
+服务端发布为多架构镜像 `ghcr.io/luguiyi/linksave-server`，同时支持 `linux/amd64` 与 `linux/arm64`，适合群晖、Unraid、威联通、VPS 等已有 Docker 的环境；飞牛 NAS 仍可使用 `.fpk`。镜像内置 Web 管理页和 CA 证书，运行时不需要额外的静态资源目录。
+
+镜像标签跟随 `server/build/version.txt`：
+
+- `X.Y.Z`：完整版本号（例如 `0.3.9`），生产环境建议固定使用；`/v1/health` 返回的 `version` 与之一致。
+- `X.Y`：同一 minor 版本线的最新 patch。
+- `latest`：最近一次发布的服务端版本。
+
+直接运行：
+
+```bash
+docker run -d --name linksave-server --restart unless-stopped \
+  -p 8788:8788 \
+  -v linksave-data:/data \
+  -e LINKSAVE_SERVER_USERNAME=admin \
+  -e LINKSAVE_SERVER_PASSWORD='change-me-now' \
+  ghcr.io/luguiyi/linksave-server:latest
+```
+
+或使用 Compose：
+
+```yaml
+services:
+  linksave-server:
+    image: ghcr.io/luguiyi/linksave-server:latest
+    container_name: linksave-server
+    restart: unless-stopped
+    ports:
+      - "8788:8788"
+    volumes:
+      - linksave-data:/data
+    environment:
+      LINKSAVE_SERVER_USERNAME: admin
+      LINKSAVE_SERVER_PASSWORD: change-me-now  # 生产环境请改用 .env 或 secrets
+
+volumes:
+  linksave-data:
+```
+
+启动后打开 `http://<主机>:8788/`。
+
+- 容器入口固定监听 `0.0.0.0:8788`，因此必须提供认证：单管理员模式使用 `LINKSAVE_SERVER_USERNAME` / `LINKSAVE_SERVER_PASSWORD`；多用户模式追加 `-e LINKSAVE_SERVER_USERS_DB=/data/users.sqlite`（空库首次启动仍需管理员变量引导管理员，普通用户目录默认为 `/data/users`）。也可以 `-e LINKSAVE_SERVER_ALLOW_ANONYMOUS=true` 显式匿名，但只建议在受控网络使用。镜像不包含任何默认账号密码。
+- `/data` 是唯一需要挂载的持久卷：存档根目录实际为 `/data/root`，SQLite 索引为 `/data/linksave-server.sqlite`，网页保存的 WebDAV/S3 库配置在 `/data/linksave-server-libraries.json`，单管理员和多用户模式都随卷持久化。也可用 `LINKSAVE_SERVER_LIBRARIES` 指向已有的库配置文件。
+- 容器以 UID `10001`（`linksave`）运行；若把宿主机目录绑定到 `/data`，需确保该目录对 UID `10001` 可写。公网部署请放在 HTTPS 反向代理之后。
+
+发布由 [`.github/workflows/release-server-image.yml`](../.github/workflows/release-server-image.yml) 负责：只有推送 `server-vX.Y.Z` tag（必须与 `build/version.txt` 一致）或手动执行 `workflow_dispatch` 时才会构建并推送；普通 PR/CI 只验证镜像能构建，不推送。发布任务使用内置 `GITHUB_TOKEN` 登录 GHCR，不需要额外密钥，通过 Buildx 推送 `X.Y.Z`、`X.Y`、`latest` 三个标签，并写入源码地址、提交修订和版本的 OCI 标签。GHCR 包首次推送后默认是私有的，维护者需要在 GitHub 的 Packages 设置里把 `linksave-server` 的可见性改为 **Public**，匿名 `docker pull` 和仓库侧栏的 Packages 展示才可用。
+
 ## SQLite 索引
 
 Web 管理页和 `/v1/web/*` 查询使用一个运行时生成的 SQLite 索引（`modernc.org/sqlite`，**纯 Go、无 CGO**）：

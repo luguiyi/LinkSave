@@ -44,6 +44,15 @@ separated by tags and releases:
 - **Safe transfers**: three-way version arbitration, temp files plus atomic replacement, journaling, pre-overwrite backups, recovery from interrupted pulls, and a per-unit lock.
 - **Machine interface**: `--json` emits NDJSON (event stream plus one final `result`), so a frontend never has to parse human-readable text.
 
+## How LinkSave differs from Syncthing
+
+LinkSave and Syncthing can both move files between devices, but they solve different problems and are not interchangeable:
+
+- **LinkSave is a game-save synchronizer.** Through a profile it identifies platforms, ROMs, and save units such as save states (`state`) and battery saves (`sav`), then performs bidirectional sync with version and hash arbitration. When both sides changed, it writes nothing by default and reports a conflict; it also provides history snapshots, restore, and pre-overwrite backups. It is not a general-purpose file synchronizer.
+- **Syncthing is a general-purpose folder replicator.** It continuously replicates directories between devices and propagates files with eventual consistency. It does not know which files belong to one save unit or perform save-version arbitration. When the same file is modified concurrently, it preserves a `.sync-conflict-*` copy; these copies are not in LinkSave's history/conflict format, so LinkSave's `history`/`restore` commands do not recognize or automatically handle them.
+- **Syncthing is not a LinkSave sync backend.** LinkSave currently supports WebDAV, HTTP (`linksave-server`), and S3-compatible object storage. There is no `kind = "syncthing"`, and LinkSave does not control or invoke Syncthing. Syncthing cannot serve directly as a WebDAV-like remote either: it does not expose the path-based read/write interface LinkSave needs, and its asynchronous per-file replication cannot guarantee that a save unit's `meta.json` and data files are committed together.
+- **Using them together.** Keep WebDAV, HTTP, or S3 as the online sync target. If needed, use Syncthing to replicate **exported full-library backups or cold copies** between devices as extra disaster protection. Do not hand emulator save directories or LinkSave's private data directory directly to Syncthing, or conflicts that LinkSave should arbitrate become ordinary file conflicts.
+
 ## Quick start
 
 ```bash
@@ -194,6 +203,21 @@ password = ""
 
 Select it with `linksave sync --storage http ...`; without `--storage`, the
 `active` entry is used. See [server/README.en.md](server/README.en.md).
+
+The HTTP backend can also run without compiling it, using the multi-architecture
+Docker image on GHCR (`linux/amd64` / `linux/arm64`):
+
+```bash
+docker run -d --name linksave-server --restart unless-stopped \
+  -p 8788:8788 \
+  -v linksave-data:/data \
+  -e LINKSAVE_SERVER_USERNAME=admin \
+  -e LINKSAVE_SERVER_PASSWORD='change-me-now' \
+  ghcr.io/luguiyi/linksave-server:latest
+```
+
+See [server/README.en.md](server/README.en.md) for image tags (`X.Y.Z`, `X.Y`,
+`latest`), the data volume, multi-user mode and how releases are published.
 
 The server also ships a built-in web console: open `http://127.0.0.1:8788/` to
 inspect games/unit versions, preview thumbnails, download saves, upload/replace

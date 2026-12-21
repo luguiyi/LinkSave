@@ -38,6 +38,15 @@ CLI 和 `linksave-server` 是两条独立版本线，同一个仓库维护，用
 - **安全同步**：三方版本仲裁、临时文件 + 原子替换、journal、覆盖前备份、残留恢复、单元锁。
 - **机器接口**：`--json` 输出 NDJSON（事件流 + 一条 `result`），前端不需要解析人类可读文本。
 
+## LinkSave 与 Syncthing 的区别
+
+LinkSave 和 Syncthing 都能把文件带到其他设备，但解决的问题不同，不能互相替代：
+
+- **LinkSave 是游戏存档同步工具。** 它通过 profile 识别平台、ROM 和存档单元（如即时存档 `state`、电池存档 `sav`），对单元做双向同步、版本与哈希仲裁；两端都修改时默认不写入并返回冲突，同时提供历史快照、恢复和覆盖前备份。它不是通用文件同步器。
+- **Syncthing 是通用文件夹复制工具。** 它持续在设备间复制目录，以最终一致的方式传播文件，不理解哪些文件属于同一个存档单元，也不做存档版本仲裁。它遇到同名文件的并发修改时保留 `.sync-conflict-*` 冲突副本；这些副本不属于 LinkSave 的历史/冲突格式，LinkSave 的 `history`/`restore` 不会识别或自动处理它们。
+- **Syncthing 不是 LinkSave 的同步后端。** LinkSave 当前支持 WebDAV、HTTP（`linksave-server`）和 S3 兼容对象存储；没有 `kind = "syncthing"`，不会控制或调用 Syncthing。Syncthing 也不能直接当 WebDAV 一类的远端存储：它没有面向 LinkSave 的按路径读写接口，并且文件级异步复制无法保证一个存档单元的 `meta.json` 和数据文件一起提交。
+- **如何组合使用。** 在线同步仍使用 WebDAV、HTTP 或 S3；如有需要，可以用 Syncthing 在设备间复制**导出的整库备份或冷副本**作为额外灾备。不要把模拟器实际存档目录或 LinkSave 私有数据目录直接交给 Syncthing 同步，否则会把原本由 LinkSave 处理的存档冲突变成普通的文件冲突。
+
 ## 快速开始
 
 ```bash
@@ -68,7 +77,18 @@ linkSlot 卡在以上命令中加 `--profile linkslot --data-dir linkSlot`；`un
 
 ### 可选 HTTP 后端
 
-已有 WebDAV 时不需要它。如果想自建一个轻量同步服务端：
+已有 WebDAV 时不需要它。如果想自建一个轻量同步服务端，可以直接运行 GHCR 上的多架构 Docker 镜像（`linux/amd64` / `linux/arm64`）：
+
+```bash
+docker run -d --name linksave-server --restart unless-stopped \
+  -p 8788:8788 \
+  -v linksave-data:/data \
+  -e LINKSAVE_SERVER_USERNAME=admin \
+  -e LINKSAVE_SERVER_PASSWORD='change-me-now' \
+  ghcr.io/luguiyi/linksave-server:latest
+```
+
+镜像标签（`X.Y.Z` / `X.Y` / `latest`）、数据卷、多用户用法和发布说明见 [server/README.md](server/README.md)。也可以从源码构建：
 
 ```bash
 cd server
