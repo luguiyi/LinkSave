@@ -341,7 +341,7 @@ directory to mount.
 
 Image tags follow `server/build/version.txt`:
 
-- `X.Y.Z`: full version (for example `0.3.9`); pin it in production. The
+- `X.Y.Z`: full version (for example `0.3.10`); pin it in production. The
   `version` reported by `/v1/health` matches it.
 - `X.Y`: latest patch on the same minor line.
 - `latest`: the most recently published server version.
@@ -524,5 +524,5 @@ so existing configurations keep working.
 ## Versioning
 
 The server binary has its own `Version` (`internal/httpapi.Version`, currently
-`0.3.9`) and its own release cadence. It does **not** change LinkSave's CLI
+`0.3.10`) and its own release cadence. It does **not** change LinkSave's CLI
 `protocol` or the V2 cloud layout.

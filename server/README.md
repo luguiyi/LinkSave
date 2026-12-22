@@ -255,7 +255,7 @@ export LINKSAVE_SERVER_PASSWORD='change-me'
 
 镜像标签跟随 `server/build/version.txt`：
 
-- `X.Y.Z`：完整版本号（例如 `0.3.9`），生产环境建议固定使用；`/v1/health` 返回的 `version` 与之一致。
+- `X.Y.Z`：完整版本号（例如 `0.3.10`），生产环境建议固定使用；`/v1/health` 返回的 `version` 与之一致。
 - `X.Y`：同一 minor 版本线的最新 patch。
 - `latest`：最近一次发布的服务端版本。
 
@@ -405,7 +405,7 @@ S3 字段、环境变量与 `config set` 参数见 [docs/CONFIG.md](../docs/CONF
 
 ## 版本
 
-服务端二进制有独立的 `Version`（`internal/httpapi.Version`，当前 `0.3.9`）和发布节奏。它**不会**修改 LinkSave CLI 的 `schema` / `protocol`，也不会修改 V2 云端 `layout` 或 `meta.json` schema。
+服务端二进制有独立的 `Version`（`internal/httpapi.Version`，当前 `0.3.10`）和发布节奏。它**不会**修改 LinkSave CLI 的 `schema` / `protocol`，也不会修改 V2 云端 `layout` 或 `meta.json` schema。
 
 ## 文档
 

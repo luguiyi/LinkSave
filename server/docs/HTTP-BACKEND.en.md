@@ -50,7 +50,7 @@ the configured `username`/`password`; it never logs credentials.
 Returns `200` and:
 
 ```json
-{"ok":true,"service":"linksave-server","api":1,"version":"0.3.9"}
+{"ok":true,"service":"linksave-server","api":1,"version":"0.3.10"}
 ```
 
 Used as the LinkSave `probe()`.
