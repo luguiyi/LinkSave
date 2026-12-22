@@ -1405,7 +1405,7 @@ fn run_lan(parsed: &ParsedArgs, _action: &'static str, rep: &mut Reporter) -> Ou
 
 #[cfg(not(feature = "lan-sync"))]
 fn run_lan(parsed: &ParsedArgs, action: &'static str, _rep: &mut Reporter) -> Outcome {
-    let _ = parsed;
+    let _ = parsed.lan.touched();
     Outcome::error(
         action,
         &LinkError::config(
