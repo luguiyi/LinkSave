@@ -22,6 +22,8 @@ pub mod hash;
 pub mod hashcache;
 pub mod http_backend;
 pub mod identity;
+#[cfg(feature = "lan-sync")]
+pub mod lan;
 pub mod layout;
 pub mod meta;
 pub mod migrate;

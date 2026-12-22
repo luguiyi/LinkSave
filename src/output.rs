@@ -76,6 +76,16 @@ pub const FEATURES: &[&str] = &[
     "state-format",
 ];
 
+/// Capabilities of this concrete build. `lan-sync` is declared only when the
+/// optional feature is compiled in, so frontends can probe support safely.
+pub fn features() -> Vec<&'static str> {
+    let mut out = FEATURES.to_vec();
+    if cfg!(feature = "lan-sync") {
+        out.push("lan-sync");
+    }
+    out
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LogLevel {
     Error,
@@ -915,6 +925,26 @@ impl<'a> Reporter<'a> {
     pub fn raw_stdout(&mut self, line: &str) {
         let _ = writeln!(self.out, "{line}");
         let _ = self.out.flush();
+    }
+
+    /// Emit one `event:"lan"` NDJSON event in JSON mode. Pairing events carry
+    /// the one-time code/URI, so this method never writes to the log file.
+    pub fn lan_event(&mut self, event_type: &str, data: Value) {
+        if self.json {
+            self.event(json!({
+                "event": "lan",
+                "type": event_type,
+                "action": "lan.host",
+                "data": data,
+            }));
+        }
+    }
+
+    /// Human-facing line on stderr that must never reach the persistent log
+    /// (used for pairing codes / URIs outside JSON mode).
+    pub fn stderr_only(&mut self, message: impl AsRef<str>) {
+        let _ = writeln!(self.err, "{}", message.as_ref());
+        let _ = self.err.flush();
     }
 
     /// Human readable progress (shown regardless of `--verbose`, stderr only).

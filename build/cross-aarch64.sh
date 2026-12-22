@@ -47,6 +47,6 @@ docker run --rm -v "$(pwd):/src" -w /src \
 	-e AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar \
 	"$IMAGE" sh -lc \
 	"export PATH=/opt/aarch64-linux-gnu-7.5.0-linaro/bin:/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin; \
-	 cargo build --profile $PROFILE --features tls-rustls --target $TARGET"
+	 cargo build --profile $PROFILE --features lan-sync --target $TARGET"
 
 say "完成：target-brick/$TARGET/$PROFILE/linksave"

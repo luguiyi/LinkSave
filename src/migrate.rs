@@ -48,6 +48,11 @@ fn run(ctx: &Ctx, config: &Config, dry_run: bool, rep: &mut Reporter) -> Result<
     let _lock = UnitLock::acquire(&ctx.root)?;
     let storage = crate::storage::open(config, rep)?;
     let client = storage.as_ref();
+    let _session = if dry_run {
+        None
+    } else {
+        Some(crate::storage::begin_write_session(client, rep)?)
+    };
 
     let Some(layout) = load_layout(client, rep)? else {
         return Err(LinkError::new(

@@ -171,6 +171,7 @@ fn cli_push_game_name_with_spaces_and_chinese() {
         &harness.root,
         &linksave::unit::UnitSpec::state(&unit, &harness.root),
         &unit,
+        &harness.remote_ref(),
     )
     .unwrap();
     let (code, stdout, stderr) = harness.cli(&[
@@ -497,7 +498,8 @@ fn cli_push_names_the_cloud_unit_by_rom_sha256() {
     assert_eq!(cache.unit.rom_sha256, digest);
     let cache_spec = linksave::unit::UnitSpec::state(&unit, &harness.root);
     let cache_json = std::fs::read_to_string(
-        linksave::cache::cache_path(&harness.root, &cache_spec, &unit).unwrap(),
+        linksave::cache::cache_path(&harness.root, &cache_spec, &unit, &harness.remote_ref())
+            .unwrap(),
     )
     .expect("cache json on disk");
     assert!(

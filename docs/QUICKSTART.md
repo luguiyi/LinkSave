@@ -32,6 +32,7 @@ linksave version --json
 ```
 
 - 用 `features` 判断能力，**不要比较版本号**。
+- 带 `lan-sync` 编译的构建会在 `features` 末尾追加 `"lan-sync"`；默认 HTTP-only 或只带 `tls-rustls` 的构建没有它，LAN 命令会返回配置错误（退出码 3）。
 - `protocol` 是机器契约版本；不兼容变化才会递增。
 - 这一步不需要配置文件。
 
@@ -105,6 +106,44 @@ linksave sync --storage r2 --platform GBA --game "合金弹头" --json
 ```
 
 不传 `--storage` 时使用 `active` 指向的同步方式；命令、JSON 契约和云端布局与 WebDAV 完全一致，无需迁移。MinIO 常用 `s3_path_style = "on"`，R2 用 `s3_region = "auto"`。
+
+### 局域网同步（LAN Sync，`kind = "lan"`）
+
+两台设备在同一 WiFi / 手机热点下，不需要外网、路由器端口映射或 `linksave-server`。需要带 `lan-sync` feature 的 CLI（见 [README 构建](../README.md#构建)）。一台设备当 host（hub 的持有者），其他设备配对一次后像用云同步一样执行普通命令：
+
+```bash
+# 设备 A（Host）：启动临时 HTTPS 中转，默认 0.0.0.0:47800，配对窗口 300 秒
+linksave lan host --root /path/to/A --name "A的掌机" --json
+# stdout 依次给出 lan ready（含 self_storage_id=lan-self、实际地址/SPKI）
+# 与 lan pairing（含配对码、配对 URI：linksave-lan://v1/pair?addr=...&port=...&code=...）
+
+# 设备 B（Guest）：用配对 URI（或 --addr 192.168.1.23:47800 --code ABCD-EFGH）
+linksave lan join --root /path/to/B \
+  --uri 'linksave-lan://v1/pair?addr=192.168.1.23&port=47800&code=ABCD-EFGH' --json
+# data.storage_id 例如 lan-1a2b3c4d；之后用 --storage <id> 执行普通命令
+
+linksave sync --storage lan-1a2b3c4d --root /path/to/B \
+  --platform GBA --emulator mgba --game "Demo" --rom /path/to/B/Games/GBA/Demo.gba --json
+linksave status   --storage lan-1a2b3c4d ... --json
+linksave history  --storage lan-1a2b3c4d ... --json
+linksave restore  --storage lan-1a2b3c4d ... --snapshot <备份目录> --json
+
+# Host 自己的存档（显式同步进自己的 hub；lan host 不自动扫描/上传）
+linksave sync --storage lan-self --root /path/to/A ... --json
+```
+
+行为与注意：
+
+- Host 自动维护 `lan-self` 条目（`https://127.0.0.1:<端口>/v1`，可用 `--no-self-enroll` 关闭）及本机设备 token；`lan host` 退出即停止服务，hub/身份/设备注册表保留，重启后 guest 无需重配。
+- 只监听局域网，默认拒绝公网/非私网来源；所有同步流量走 TLS，并固定主机 SPKI 公钥（不是系统 CA 链，不校验设备时间）。配对使用两轮 SPAKE2 + 加密确认；8 位配对码只在 host 进程内存中，5 次失败关闭窗口，`--pair-once` 首个设备成功后关闭。默认窗口 300 秒、最多 16 台设备。
+- 同一时刻只允许一个写会话（租约）；另一台设备写入时返回 `remote-busy`（退出码 1），稍后重试即可。`status`/`verify`/`history` 只读不占租约。
+- 每个 guest 写入活动单元都走临时对象 + MOVE 的单元事务：host 在暂存区校验完整 manifest、长度与 SHA-256 后原子切换单元目录；断网/崩溃不会留下半提交 hub。上传对象上限由 `--max-body` 控制（默认 64 MiB，1 MiB..=1 GiB）。
+- 配对码/token 不会写入日志；`config show` 不输出 token。token 默认写入 guest 的 `config.toml`（与密码同级风险）；可把 `password` 留空并用环境变量 `LINKSAVE_LAN_TOKEN` 注入（LAN 不读取 WebDAV 密码变量）。
+- LAN 缓存按 `lan:v1:<host_id>:<hub_id>` 独立存放，与云端（WebDAV/HTTP/S3）缓存互不覆盖；host 换 IP/端口只需更新条目 `url`，基线仍有效。hub 被重置/替换时 guest 收到 `hub-changed`（退出码 1），需要重新配对。
+- 管理（在 host 数据目录执行）：`linksave lan devices --json` 列出已配对设备；`linksave lan revoke <device_id> --json` 立即撤销（运行中的 host 下次鉴权重载 `devices.json`）；`linksave lan reset --force --json` 仅 host 停止后清空 `Lan/` 身份、hub 与设备记录。
+- 首次在 Windows 监听 47800 可能弹出 Defender 防火墙提示：只允许**专用网络**，不要勾选公用网络；连接失败先确认同一 WiFi/热点未开启 AP 隔离/访客隔离，以及防火墙允许该端口。`--allow-public-source` 仅调试用。
+- 常见错误：`net`/`timeout` 检查 host 是否启动、地址/防火墙；`auth` 检查配对码是否过期/设备是否被撤销；`cert` 表示主机公钥变化（重新配对）；`remote-busy` 稍后重试；`hub-changed` 表示 hub 被重置/替换，需要重新 `lan join`。
+- `linksave lan discover` 的 mDNS 发现是 P2 可选能力，当前实现返回空列表；手动地址/配对码或 host 输出的配对 URI 始终可用。`linksave-server` 不需要改动、也不参与 LAN 同步。
 
 ---
 
@@ -217,7 +256,7 @@ linksave sync --platform GBA --game "合金弹头" \
 | 码 | 含义 |
 |---|---|
 | 0 | 成功，或无事可做（`ok` / `noop`） |
-| 1 | 网络 / 远端（`net` `auth` `cert` `clock` `server` `timeout`） |
+| 1 | 网络 / 远端（`net` `auth` `cert` `clock` `server` `timeout` `remote-busy` `hub-changed`） |
 | 2 | 冲突或需要用户决策（`no-cache` `remote-newer` `forked` `remote-rollback` `changed-since`） |
 | 3 | 配置错误 |
 | 4 | 本地文件/校验错误，或同步锁被占用（`fs` `verify` `busy`） |
@@ -235,6 +274,8 @@ linksave sync --platform GBA --game "合金弹头" \
 | `remote-rollback` | 云端版本回退：不要自动覆盖，提示人工确认 |
 | `changed-since` | `--expect` 已过时：重新 `status` 后再让用户选 |
 | `busy` | 另一个 LinkSave 正在同步：稍后重试，不要并行跑 |
+| `remote-busy` | LAN 主机正被另一台设备写入：稍后重试（只读命令不受影响） |
+| `hub-changed` | LAN hub 已重置/替换：重新执行 `lan join`，不要沿用旧基线 |
 | `net` / `timeout` | 检查前端/主机的联网状态；LinkSave 不再管理 Wi-Fi |
 | `auth` / `cert` / `clock` | 检查账号/证书/设备时间 |
 | `server` | 服务端 4xx/5xx；可重试，持续失败查远端/服务端 |

@@ -26,12 +26,14 @@ pub const STORAGES_FILE: &str = "storages.toml";
 pub const PASSWORD_ENV: &str = "LINKSLOT_WEBDAV_PASSWORD";
 /// Password environment override, neutral name (wins over [`PASSWORD_ENV`]).
 pub const PASSWORD_ENV_NEUTRAL: &str = "LINKSAVE_WEBDAV_PASSWORD";
+/// Per-device token override for `kind = "lan"` entries.
+pub const LAN_TOKEN_ENV: &str = "LINKSAVE_LAN_TOKEN";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WebDavConfig {
     pub url: String,
-    /// Backend kind (`webdav`, `http` or `s3`); empty means `webdav`.
+    /// Backend kind (`webdav`, `http`, `s3` or `lan`); empty means `webdav`.
     pub kind: String,
     /// Cloud `layout.json` app name; empty = build default.
     pub app: String,
@@ -47,6 +49,10 @@ pub struct WebDavConfig {
     pub s3_secret_key: String,
     pub s3_session_token: String,
     pub s3_path_style: String,
+    /// LAN logical target identity and TLS pin (only used when `kind = "lan"`).
+    pub lan_host_id: String,
+    pub lan_hub_id: String,
+    pub lan_spki_sha256: String,
 }
 
 impl Default for WebDavConfig {
@@ -66,6 +72,9 @@ impl Default for WebDavConfig {
             s3_secret_key: String::new(),
             s3_session_token: String::new(),
             s3_path_style: String::new(),
+            lan_host_id: String::new(),
+            lan_hub_id: String::new(),
+            lan_spki_sha256: String::new(),
         }
     }
 }
@@ -77,7 +86,7 @@ pub struct StorageFile {
     pub storage: Vec<StorageConfig>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StorageConfig {
     pub id: String,
@@ -98,6 +107,10 @@ pub struct StorageConfig {
     pub s3_secret_key: String,
     pub s3_session_token: String,
     pub s3_path_style: String,
+    /// LAN logical target identity and TLS pin (only used when `kind = "lan"`).
+    pub lan_host_id: String,
+    pub lan_hub_id: String,
+    pub lan_spki_sha256: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -306,6 +319,9 @@ impl Config {
                     storage.s3_secret_key = webdav.s3_secret_key.clone();
                     storage.s3_session_token = webdav.s3_session_token.clone();
                     storage.s3_path_style = webdav.s3_path_style.clone();
+                    storage.lan_host_id = webdav.lan_host_id.clone();
+                    storage.lan_hub_id = webdav.lan_hub_id.clone();
+                    storage.lan_spki_sha256 = webdav.lan_spki_sha256.clone();
                 }
                 storage
             })
@@ -341,6 +357,20 @@ impl Config {
             .unwrap_or("webdav")
     }
 
+    /// Logical remote identity for target-scoped caches. Empty for cloud
+    /// storage kinds; `lan:v1:<host_id>:<hub_id>` for LAN entries.
+    pub fn target_id(&self) -> String {
+        if self.active_storage_kind() == "lan" {
+            format!(
+                "lan:v1:{}:{}",
+                self.file.webdav.lan_host_id.trim(),
+                self.file.webdav.lan_hub_id.trim()
+            )
+        } else {
+            String::new()
+        }
+    }
+
     /// Where the legacy named-profile sidecar lives (next to `config.toml`).
     pub fn storages_path(&self) -> PathBuf {
         self.path
@@ -350,29 +380,7 @@ impl Config {
     }
 
     fn default_storage(&self) -> StorageConfig {
-        let webdav = &self.file.webdav;
-        StorageConfig {
-            id: "default".to_string(),
-            name: "默认".to_string(),
-            kind: if webdav.kind.trim().is_empty() {
-                "webdav".to_string()
-            } else {
-                webdav.kind.clone()
-            },
-            app: webdav.app.clone(),
-            url: webdav.url.clone(),
-            remote_root: webdav.remote_root.clone(),
-            username: webdav.username.clone(),
-            password: webdav.password.clone(),
-            ca_cert: webdav.ca_cert.clone(),
-            insecure: webdav.insecure,
-            s3_bucket: webdav.s3_bucket.clone(),
-            s3_region: webdav.s3_region.clone(),
-            s3_access_key: webdav.s3_access_key.clone(),
-            s3_secret_key: webdav.s3_secret_key.clone(),
-            s3_session_token: webdav.s3_session_token.clone(),
-            s3_path_style: webdav.s3_path_style.clone(),
-        }
+        webdav_to_storage(&self.file.webdav, "default", "默认")
     }
 
     /// Return a copy selecting another configured storage id.
@@ -395,36 +403,21 @@ impl Config {
             .cloned()
             .ok_or_else(|| LinkError::config(format!("同步方式「{id}」不存在")))?;
         let kind = entry.kind.trim();
-        if !kind.is_empty() && kind != "webdav" && kind != "http" && kind != "s3" {
+        if !kind.is_empty() && kind != "webdav" && kind != "http" && kind != "s3" && kind != "lan" {
             return Err(LinkError::config(format!(
-                "同步方式「{}」的 kind=\"{}\" 暂不支持（支持 webdav/http/s3）",
+                "同步方式「{}」的 kind=\"{}\" 暂不支持（支持 webdav/http/s3/lan）",
                 entry.name, entry.kind
             )));
+        }
+        if kind == "lan" && !cfg!(feature = "lan-sync") {
+            return Err(LinkError::config(
+                "同步方式 kind=\"lan\" 需要启用 lan-sync 的发行构建（tls-rustls）",
+            ));
         }
         let endpoint = Endpoint::parse(&entry.url)?;
         let mut file = self.file.clone();
         file.active = id.to_string();
-        file.webdav = WebDavConfig {
-            url: entry.url,
-            kind: if kind.is_empty() {
-                "webdav".to_string()
-            } else {
-                kind.to_string()
-            },
-            app: entry.app,
-            remote_root: normalize_remote_root(&entry.remote_root)
-                .map_err(|detail| LinkError::config(format!("remote_root 无效：{detail}")))?,
-            username: entry.username,
-            password: entry.password,
-            ca_cert: entry.ca_cert,
-            insecure: entry.insecure,
-            s3_bucket: entry.s3_bucket,
-            s3_region: entry.s3_region,
-            s3_access_key: entry.s3_access_key,
-            s3_secret_key: entry.s3_secret_key,
-            s3_session_token: entry.s3_session_token,
-            s3_path_style: entry.s3_path_style,
-        };
+        file.webdav = storage_to_webdav(&entry);
         let mut config = Config {
             file,
             path: self.path.clone(),
@@ -536,20 +529,24 @@ impl Config {
     /// Validate fields and build derived values (endpoint, normalized root).
     pub fn validate(&mut self) -> Result<()> {
         let kind = self.file.webdav.kind.trim();
-        if !kind.is_empty() && kind != "webdav" && kind != "http" && kind != "s3" {
+        if !kind.is_empty() && kind != "webdav" && kind != "http" && kind != "s3" && kind != "lan" {
             return Err(LinkError::config(format!(
-                "配置错误：同步方式 kind=\"{kind}\" 暂不支持（支持 webdav/http/s3）"
+                "配置错误：同步方式 kind=\"{kind}\" 暂不支持（支持 webdav/http/s3/lan）"
             )));
         }
         let url = self.file.webdav.url.trim().to_string();
         if url.is_empty() {
             return Err(LinkError::config(if kind == "s3" {
                 "配置错误：s3 的 url（endpoint）不能为空"
+            } else if kind == "lan" {
+                "配置错误：lan 的 url 不能为空"
             } else {
                 "配置错误：webdav.url 不能为空"
             }));
         }
-        if kind == "s3" {
+        if kind == "lan" {
+            self.apply_lan_endpoint(&url)?;
+        } else if kind == "s3" {
             self.apply_s3_endpoint(&url)?;
         } else {
             self.apply_webdav_endpoint(&url)?;
@@ -557,6 +554,101 @@ impl Config {
         self.validate_preferences()?;
         self.validate_limits_and_ca()?;
         crate::layout::install_app(Some(self.app()));
+        Ok(())
+    }
+
+    /// Validate `kind = "lan"`: mandatory HTTPS IPv4 `/v1` endpoint, empty
+    /// `remote_root`, no insecure/CA overrides and a complete pinned identity.
+    fn apply_lan_endpoint(&mut self, url: &str) -> Result<()> {
+        if !cfg!(feature = "lan-sync") {
+            return Err(LinkError::config(
+                "配置错误：本构建不支持 LAN 同步（未启用 lan-sync feature）；请使用带 tls-rustls/lan-sync 的发行构建",
+            ));
+        }
+        let endpoint = Endpoint::parse(url)
+            .map_err(|err| LinkError::config(format!("配置错误：lan.url {}", err.message())))?;
+        if !endpoint.tls {
+            return Err(LinkError::config(
+                "配置错误：lan.url 必须使用 https://（LAN 禁止明文 HTTP）",
+            ));
+        }
+        if endpoint.host.parse::<std::net::Ipv4Addr>().is_err() {
+            return Err(LinkError::config(
+                "配置错误：lan.url 的主机必须是 IPv4 字面量（例如 https://192.168.1.23:47800/v1）",
+            ));
+        }
+        if endpoint.base_path != "/v1" {
+            return Err(LinkError::config(
+                "配置错误：lan.url 路径必须是 /v1（例如 https://192.168.1.23:47800/v1）",
+            ));
+        }
+        if !url_has_explicit_port(url) {
+            return Err(LinkError::config(
+                "配置错误：lan.url 必须显式包含端口（https://<ip>:<port>/v1）",
+            ));
+        }
+        let webdav = &self.file.webdav;
+        if !webdav.remote_root.trim().is_empty() {
+            return Err(LinkError::config(
+                "配置错误：kind=lan 的 remote_root 必须为空字符串",
+            ));
+        }
+        if webdav.insecure {
+            return Err(LinkError::config(
+                "配置错误：kind=lan 禁止 insecure=true（必须固定主机 SPKI）",
+            ));
+        }
+        if !webdav.ca_cert.trim().is_empty() {
+            return Err(LinkError::config(
+                "配置错误：kind=lan 的 ca_cert 必须为空（信任锚是 lan_spki_sha256）",
+            ));
+        }
+        let host_id = webdav.lan_host_id.trim();
+        if !host_id.starts_with("lh_") || host_id.len() < 4 || host_id.chars().any(char::is_control)
+        {
+            return Err(LinkError::config(
+                "配置错误：kind=lan 需要有效的 lan_host_id（lh_...）",
+            ));
+        }
+        let hub_id = webdav.lan_hub_id.trim();
+        if !hub_id.starts_with("hub_") || hub_id.len() < 5 || hub_id.chars().any(char::is_control) {
+            return Err(LinkError::config(
+                "配置错误：kind=lan 需要有效的 lan_hub_id（hub_...）",
+            ));
+        }
+        let pin = webdav.lan_spki_sha256.trim();
+        if pin.len() != 64
+            || pin.is_empty()
+            || !pin
+                .chars()
+                .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase())
+        {
+            return Err(LinkError::config(
+                "配置错误：kind=lan 需要 64 位小写 hex 的 lan_spki_sha256",
+            ));
+        }
+        let username = webdav.username.trim();
+        if !username.starts_with("dev_")
+            || username.len() < 5
+            || username.chars().any(char::is_control)
+        {
+            return Err(LinkError::config(
+                "配置错误：kind=lan 需要 lan join 分配的 username（dev_...）",
+            ));
+        }
+        if webdav.password.is_empty() || webdav.password.chars().any(char::is_control) {
+            return Err(LinkError::config(
+                "配置错误：kind=lan 缺少设备 token（password 或 LINKSAVE_LAN_TOKEN）",
+            ));
+        }
+        if webdav.app.trim().is_empty() {
+            return Err(LinkError::config(
+                "配置错误：kind=lan 需要与 hub 一致的 app（由 lan join 写入）",
+            ));
+        }
+        self.file.webdav.url = url.to_string();
+        self.file.webdav.remote_root = String::new();
+        self.endpoint = endpoint;
         Ok(())
     }
 
@@ -735,37 +827,105 @@ fn apply_storage_file(file: &mut ConfigFile, config_path: &Path) -> Result<()> {
         })?;
     if active.kind.trim().is_empty() {
         // Legacy sidecars omit kind; that has always meant WebDAV.
-    } else if active.kind != "webdav" && active.kind != "http" && active.kind != "s3" {
+    } else if active.kind != "webdav"
+        && active.kind != "http"
+        && active.kind != "s3"
+        && active.kind != "lan"
+    {
         return Err(LinkError::config(format!(
-            "同步方式「{}」的 kind=\"{}\" 暂不支持（支持 webdav/http/s3）",
+            "同步方式「{}」的 kind=\"{}\" 暂不支持（支持 webdav/http/s3/lan）",
             active.name, active.kind
         )));
     }
-    file.webdav = WebDavConfig {
-        url: active.url.clone(),
-        kind: if active.kind.trim().is_empty() {
-            "webdav".to_string()
-        } else {
-            active.kind.clone()
-        },
-        app: active.app.clone(),
-        remote_root: if active.remote_root.trim().is_empty() {
-            "/linkSlot".to_string()
-        } else {
-            active.remote_root.clone()
-        },
-        username: active.username.clone(),
-        password: active.password.clone(),
-        ca_cert: active.ca_cert.clone(),
-        insecure: active.insecure,
-        s3_bucket: active.s3_bucket.clone(),
-        s3_region: active.s3_region.clone(),
-        s3_access_key: active.s3_access_key.clone(),
-        s3_secret_key: active.s3_secret_key.clone(),
-        s3_session_token: active.s3_session_token.clone(),
-        s3_path_style: active.s3_path_style.clone(),
-    };
+    let mut webdav = storage_to_webdav(active);
+    if webdav.kind != "lan" && active.remote_root.trim().is_empty() {
+        webdav.remote_root = "/linkSlot".to_string();
+    }
+    file.webdav = webdav;
     Ok(())
+}
+
+fn normalized_kind(kind: &str) -> String {
+    let kind = kind.trim();
+    if kind.is_empty() {
+        "webdav".to_string()
+    } else {
+        kind.to_string()
+    }
+}
+
+fn url_has_explicit_port(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if let Some(end) = authority.rfind(']') {
+        return authority[end + 1..]
+            .strip_prefix(':')
+            .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
+    }
+    authority
+        .rsplit_once(':')
+        .is_some_and(|(_, port)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn storage_to_webdav(entry: &StorageConfig) -> WebDavConfig {
+    let kind = normalized_kind(&entry.kind);
+    WebDavConfig {
+        url: entry.url.clone(),
+        kind,
+        app: entry.app.clone(),
+        remote_root: entry.remote_root.clone(),
+        username: entry.username.clone(),
+        password: entry.password.clone(),
+        ca_cert: entry.ca_cert.clone(),
+        insecure: entry.insecure,
+        s3_bucket: entry.s3_bucket.clone(),
+        s3_region: entry.s3_region.clone(),
+        s3_access_key: entry.s3_access_key.clone(),
+        s3_secret_key: entry.s3_secret_key.clone(),
+        s3_session_token: entry.s3_session_token.clone(),
+        s3_path_style: entry.s3_path_style.clone(),
+        lan_host_id: entry.lan_host_id.clone(),
+        lan_hub_id: entry.lan_hub_id.clone(),
+        lan_spki_sha256: entry.lan_spki_sha256.clone(),
+    }
+}
+
+fn webdav_to_storage(webdav: &WebDavConfig, id: &str, name: &str) -> StorageConfig {
+    StorageConfig {
+        id: id.to_string(),
+        name: name.to_string(),
+        kind: normalized_kind(&webdav.kind),
+        app: webdav.app.clone(),
+        url: webdav.url.clone(),
+        remote_root: webdav.remote_root.clone(),
+        username: webdav.username.clone(),
+        password: webdav.password.clone(),
+        ca_cert: webdav.ca_cert.clone(),
+        insecure: webdav.insecure,
+        s3_bucket: webdav.s3_bucket.clone(),
+        s3_region: webdav.s3_region.clone(),
+        s3_access_key: webdav.s3_access_key.clone(),
+        s3_secret_key: webdav.s3_secret_key.clone(),
+        s3_session_token: webdav.s3_session_token.clone(),
+        s3_path_style: webdav.s3_path_style.clone(),
+        lan_host_id: webdav.lan_host_id.clone(),
+        lan_hub_id: webdav.lan_hub_id.clone(),
+        lan_spki_sha256: webdav.lan_spki_sha256.clone(),
+    }
+}
+
+fn sync_active_mirror(file: &mut ConfigFile) {
+    let Some(active) = file
+        .storage
+        .iter()
+        .find(|entry| entry.id == file.active)
+        .cloned()
+    else {
+        return;
+    };
+    file.webdav = storage_to_webdav(&active);
 }
 
 fn validate_storage_entries(entries: &[StorageConfig], source: &str) -> Result<()> {
@@ -803,9 +963,15 @@ fn validate_storage_entries(entries: &[StorageConfig], source: &str) -> Result<(
             )));
         }
         let kind = entry.kind.trim();
-        if !kind.is_empty() && kind != "webdav" && kind != "http" && kind != "s3" {
+        if !kind.is_empty() && kind != "webdav" && kind != "http" && kind != "s3" && kind != "lan" {
             return Err(LinkError::config(format!(
-                "{source} 里的同步方式「{}」的 kind=\"{kind}\" 暂不支持（支持 webdav/http/s3）",
+                "{source} 里的同步方式「{}」的 kind=\"{kind}\" 暂不支持（支持 webdav/http/s3/lan）",
+                entry.id
+            )));
+        }
+        if kind == "lan" && !cfg!(feature = "lan-sync") {
+            return Err(LinkError::config(format!(
+                "{source} 里的同步方式「{}」使用 kind=\"lan\"，需要启用 lan-sync 的发行构建（tls-rustls）",
                 entry.id
             )));
         }
@@ -839,8 +1005,23 @@ pub fn apply_env_overrides<F>(file: &mut ConfigFile, get_env: F)
 where
     F: Fn(&str) -> Option<String>,
 {
-    if let Some(password) = get_env(PASSWORD_ENV_NEUTRAL).or_else(|| get_env(PASSWORD_ENV)) {
+    let webdav_password = get_env(PASSWORD_ENV_NEUTRAL).or_else(|| get_env(PASSWORD_ENV));
+    let lan_token = get_env(LAN_TOKEN_ENV);
+    // LAN entries only take LINKSAVE_LAN_TOKEN. A WebDAV password from the
+    // environment must never be sent to a LAN host, even for the active entry.
+    if file.webdav.kind.trim() == "lan" {
+        if let Some(token) = &lan_token {
+            file.webdav.password = token.clone();
+        }
+    } else if let Some(password) = webdav_password {
         file.webdav.password = password;
+    }
+    if let Some(token) = &lan_token {
+        for entry in &mut file.storage {
+            if entry.kind.trim().eq_ignore_ascii_case("lan") {
+                entry.password = token.clone();
+            }
+        }
     }
     // S3 credentials: environment variables win over every S3 storage entry
     // (including the active one mirrored into `[webdav]`). WebDAV variables are
@@ -869,6 +1050,104 @@ where
             }
         }
     }
+}
+
+/// Read `config.toml` for a local mutation (`lan join`, `lan host` self
+/// enrollment). Missing files are a configuration error with the usual hint.
+pub fn load_file_for_update(root: &Path, explicit: Option<&Path>) -> Result<(PathBuf, ConfigFile)> {
+    let path = match explicit {
+        Some(path) => path.to_path_buf(),
+        None => paths::config_file(root),
+    };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(LinkError::config(format!(
+                "未找到配置文件 {}；可运行 `linksave config init --root {}` 生成模板后编辑",
+                path.display(),
+                root.display()
+            )));
+        }
+        Err(err) => return Err(fs_error(format!("无法读取 {}", path.display()), err)),
+    };
+    let mut file: ConfigFile = toml::from_str(&text)
+        .map_err(|err| LinkError::config(format!("配置文件 {} 解析失败：{err}", path.display())))?;
+    apply_storage_file(&mut file, &path)?;
+    Ok((path, file))
+}
+
+/// Make sure a config being updated by `lan join`/`lan host` has an explicit
+/// `[[storage]]` list. A legacy config with only `[webdav]` gains a `default`
+/// entry carrying those values, preserving its effective cloud target.
+pub fn ensure_storage_list(file: &mut ConfigFile) {
+    if !file.storage.is_empty() {
+        return;
+    }
+    let entry = webdav_to_storage(&file.webdav, "default", "默认");
+    file.storage.push(entry);
+    file.active = "default".to_string();
+}
+
+/// Insert or replace a LAN entry. Replacing an existing non-LAN entry is
+/// refused: `lan join --replace` only ever overwrites a previous `kind=lan`
+/// entry. Returns whether the top-level `active` value changed.
+pub fn upsert_lan_storage(
+    file: &mut ConfigFile,
+    entry: StorageConfig,
+    activate: bool,
+) -> Result<bool> {
+    ensure_storage_list(file);
+    let entry_id = entry.id.clone();
+    if let Some(existing) = file.storage.iter_mut().find(|item| item.id == entry.id) {
+        if existing.kind.trim() != "lan" {
+            return Err(LinkError::config(format!(
+                "同步方式 id「{}」已存在且不是 kind=lan，不能覆盖",
+                entry.id
+            )));
+        }
+        *existing = entry;
+    } else {
+        file.storage.push(entry);
+    }
+    let old_active = file.active.clone();
+    if activate {
+        file.active = entry_id;
+    }
+    if file.active.trim().is_empty() {
+        file.active = file
+            .storage
+            .first()
+            .map(|item| item.id.clone())
+            .unwrap_or_else(|| "default".to_string());
+    }
+    Ok(file.active != old_active)
+}
+
+/// Validate a config about to be written using the same rules as `Config::load`.
+pub fn validate_file_for_write(_path: &Path, file: &ConfigFile) -> Result<()> {
+    let mut candidate = file.clone();
+    if !candidate.storage.is_empty() {
+        sync_active_mirror(&mut candidate);
+    }
+    apply_env_overrides(&mut candidate, |name| std::env::var(name).ok());
+    let mut config = Config {
+        file: candidate,
+        path: _path.to_path_buf(),
+        endpoint: Endpoint::parse("http://placeholder.invalid").expect("placeholder url"),
+    };
+    config.validate()
+}
+
+/// Serialize and atomically replace `config.toml` after a LAN mutation.
+pub fn save_config_file(path: &Path, file: &ConfigFile) -> Result<()> {
+    let mut out = file.clone();
+    if !out.storage.is_empty() {
+        sync_active_mirror(&mut out);
+    }
+    let text = toml::to_string_pretty(&out)
+        .map_err(|err| LinkError::fs(format!("配置文件序列化失败：{err}")))?;
+    store::atomic_write(path, text.as_bytes())
+        .map_err(|err| LinkError::fs(format!("无法写入 {}：{}", path.display(), err.message())))
 }
 
 /// Normalize a configured remote root to `/a/b` form (empty means root).
@@ -1032,7 +1311,9 @@ impl ConfigPatch {
         if let Some(kind) = &self.kind {
             let kind = kind.trim();
             if kind != "webdav" && kind != "http" && kind != "s3" {
-                return Err(LinkError::config("kind 必须是 webdav、http 或 s3"));
+                return Err(LinkError::config(
+                    "kind 必须是 webdav、http 或 s3（LAN 条目由 lan join 维护）",
+                ));
             }
             edited = set_webdav_value(&edited, active_storage, "kind", &toml_string(kind))?;
             changed.push("kind".to_string());
@@ -2406,5 +2687,246 @@ s3_path_style = "on"
         assert_eq!(switched.webdav().s3_path_style, "on");
         assert_eq!(switched.webdav().url, "http://127.0.0.1:9000");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn lan_storage_entry(id: &str, name: &str) -> StorageConfig {
+        StorageConfig {
+            id: id.to_string(),
+            name: name.to_string(),
+            kind: "lan".to_string(),
+            app: "linksave".to_string(),
+            url: "https://192.168.1.23:47800/v1".to_string(),
+            remote_root: String::new(),
+            username: "dev_9b2c8f10a1b2c3d4".to_string(),
+            password: "lan-token-from-file".to_string(),
+            ca_cert: String::new(),
+            insecure: false,
+            s3_bucket: String::new(),
+            s3_region: String::new(),
+            s3_access_key: String::new(),
+            s3_secret_key: String::new(),
+            s3_session_token: String::new(),
+            s3_path_style: String::new(),
+            lan_host_id: "lh_3f9a1c2d4e5f6071".to_string(),
+            lan_hub_id: "hub_7c21a9b0c1d2e3f4a5b6c7d8e9f0a1b2".to_string(),
+            lan_spki_sha256: "ab".repeat(32),
+        }
+    }
+
+    fn webdav_storage_entry(id: &str, name: &str) -> StorageConfig {
+        StorageConfig {
+            id: id.to_string(),
+            name: name.to_string(),
+            kind: "webdav".to_string(),
+            app: "linksave".to_string(),
+            url: "http://127.0.0.1:8080/dav".to_string(),
+            remote_root: "/linksave".to_string(),
+            username: "u".to_string(),
+            password: "webdav-file-password".to_string(),
+            ..StorageConfig::default()
+        }
+    }
+
+    #[test]
+    fn lan_entries_mirror_fields_and_target_identity() {
+        let mut file = ConfigFile {
+            active: "lan-1".to_string(),
+            storage: vec![
+                webdav_storage_entry("dav", "DAV"),
+                lan_storage_entry("lan-1", "A 的掌机"),
+            ],
+            ..ConfigFile::default()
+        };
+        sync_active_mirror(&mut file);
+        let mut config = Config {
+            file,
+            path: PathBuf::from("config.toml"),
+            endpoint: Endpoint::parse("http://placeholder.invalid").unwrap(),
+        };
+        if cfg!(feature = "lan-sync") {
+            config.validate().unwrap();
+            assert_eq!(config.active_storage_kind(), "lan");
+            assert_eq!(config.webdav().lan_host_id, "lh_3f9a1c2d4e5f6071");
+            assert_eq!(config.webdav().remote_root, "");
+            assert_eq!(config.endpoint().port, 47800);
+            assert!(config.endpoint().tls);
+            assert_eq!(config.endpoint().base_path, "/v1");
+            assert_eq!(
+                config.target_id(),
+                "lan:v1:lh_3f9a1c2d4e5f6071:hub_7c21a9b0c1d2e3f4a5b6c7d8e9f0a1b2"
+            );
+            let cloud = config.with_active_storage("dav").unwrap();
+            assert_eq!(cloud.target_id(), "");
+            assert_eq!(cloud.active_storage_kind(), "webdav");
+            let lan = cloud.with_active_storage("lan-1").unwrap();
+            assert_eq!(lan.active_storage_kind(), "lan");
+            assert_eq!(lan.webdav().username, "dev_9b2c8f10a1b2c3d4");
+        } else {
+            assert_eq!(config.validate().unwrap_err().kind(), ErrorKind::Config);
+        }
+    }
+
+    #[test]
+    fn lan_field_validation_rejects_bad_configs() {
+        let base = || ConfigFile {
+            active: "lan-1".to_string(),
+            storage: vec![lan_storage_entry("lan-1", "A")],
+            ..ConfigFile::default()
+        };
+        let validate = |mut file: ConfigFile| -> Result<()> {
+            apply_storage_file(&mut file, Path::new("config.toml"))?;
+            let mut config = Config {
+                file,
+                path: PathBuf::from("config.toml"),
+                endpoint: Endpoint::parse("http://placeholder.invalid").unwrap(),
+            };
+            config.validate()
+        };
+        if !cfg!(feature = "lan-sync") {
+            assert_eq!(validate(base()).unwrap_err().kind(), ErrorKind::Config);
+            return;
+        }
+        assert!(validate(base()).is_ok());
+
+        let bad_cases: Vec<(&str, Box<dyn Fn(&mut StorageConfig)>)> = vec![
+            (
+                "http url",
+                Box::new(|e| e.url = "http://192.168.1.23:47800/v1".into()),
+            ),
+            (
+                "hostname url",
+                Box::new(|e| e.url = "https://example.com:47800/v1".into()),
+            ),
+            (
+                "missing port",
+                Box::new(|e| e.url = "https://192.168.1.23/v1".into()),
+            ),
+            (
+                "wrong path",
+                Box::new(|e| e.url = "https://192.168.1.23:47800/dav".into()),
+            ),
+            ("remote_root", Box::new(|e| e.remote_root = "/x".into())),
+            ("insecure", Box::new(|e| e.insecure = true)),
+            ("ca_cert", Box::new(|e| e.ca_cert = "ca.pem".into())),
+            ("missing host id", Box::new(|e| e.lan_host_id.clear())),
+            ("missing hub id", Box::new(|e| e.lan_hub_id.clear())),
+            (
+                "bad spki",
+                Box::new(|e| e.lan_spki_sha256 = "zz".repeat(32)),
+            ),
+            (
+                "uppercase spki",
+                Box::new(|e| e.lan_spki_sha256 = "AB".repeat(32)),
+            ),
+            ("bad username", Box::new(|e| e.username = "alice".into())),
+            ("missing token", Box::new(|e| e.password.clear())),
+            ("missing app", Box::new(|e| e.app.clear())),
+        ];
+        for (label, mutate) in bad_cases {
+            let mut file = base();
+            mutate(&mut file.storage[0]);
+            let err = validate(file).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Config, "{label}: {}", err.message());
+        }
+    }
+
+    #[test]
+    fn lan_token_env_is_separated_from_webdav_password_env() {
+        let make = |active: &str| ConfigFile {
+            active: active.to_string(),
+            storage: vec![
+                webdav_storage_entry("dav", "DAV"),
+                lan_storage_entry("lan-1", "LAN"),
+            ],
+            ..ConfigFile::default()
+        };
+        let mut file = make("lan-1");
+        sync_active_mirror(&mut file);
+        apply_env_overrides(&mut file, |name| match name {
+            PASSWORD_ENV_NEUTRAL => Some("webdav-env-secret".to_string()),
+            LAN_TOKEN_ENV => Some("lan-env-secret".to_string()),
+            _ => None,
+        });
+        assert_eq!(file.webdav.password, "lan-env-secret");
+        assert_eq!(
+            file.storage
+                .iter()
+                .find(|e| e.id == "lan-1")
+                .unwrap()
+                .password,
+            "lan-env-secret"
+        );
+        assert_eq!(
+            file.storage
+                .iter()
+                .find(|e| e.id == "dav")
+                .unwrap()
+                .password,
+            "webdav-file-password"
+        );
+
+        let mut file = make("lan-1");
+        sync_active_mirror(&mut file);
+        apply_env_overrides(&mut file, |name| match name {
+            PASSWORD_ENV_NEUTRAL => Some("webdav-env-secret".to_string()),
+            _ => None,
+        });
+        assert_eq!(file.webdav.password, "lan-token-from-file");
+        assert_eq!(
+            file.storage
+                .iter()
+                .find(|e| e.id == "lan-1")
+                .unwrap()
+                .password,
+            "lan-token-from-file"
+        );
+
+        let mut file = make("dav");
+        sync_active_mirror(&mut file);
+        apply_env_overrides(&mut file, |name| match name {
+            PASSWORD_ENV_NEUTRAL => Some("webdav-env-secret".to_string()),
+            LAN_TOKEN_ENV => Some("lan-env-secret".to_string()),
+            _ => None,
+        });
+        assert_eq!(file.webdav.password, "webdav-env-secret");
+        assert_eq!(
+            file.storage
+                .iter()
+                .find(|e| e.id == "lan-1")
+                .unwrap()
+                .password,
+            "lan-env-secret"
+        );
+        assert_eq!(
+            file.storage
+                .iter()
+                .find(|e| e.id == "dav")
+                .unwrap()
+                .password,
+            "webdav-file-password"
+        );
+    }
+
+    #[test]
+    fn upsert_lan_storage_only_replaces_lan_entries() {
+        let mut file = ConfigFile {
+            active: "dav".to_string(),
+            storage: vec![webdav_storage_entry("dav", "DAV")],
+            ..ConfigFile::default()
+        };
+        let entry = lan_storage_entry("lan-1", "LAN");
+        assert!(!upsert_lan_storage(&mut file, entry.clone(), false).unwrap());
+        assert_eq!(file.active, "dav");
+        assert_eq!(file.storage.len(), 2);
+        assert!(upsert_lan_storage(&mut file, entry, true).unwrap());
+        assert_eq!(file.active, "lan-1");
+        let mut conflicting = lan_storage_entry("dav", "Replacement");
+        conflicting.password = "new".into();
+        let err = upsert_lan_storage(&mut file, conflicting, true).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Config);
+        assert_eq!(
+            file.storage.iter().find(|e| e.id == "dav").unwrap().kind,
+            "webdav"
+        );
     }
 }

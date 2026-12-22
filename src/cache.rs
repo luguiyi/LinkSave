@@ -37,9 +37,13 @@ use crate::util;
 pub struct RemoteRef {
     pub url: String,
     pub remote_root: String,
-    /// Backend kind (`webdav`/`http`); empty on old cache files = webdav.
+    /// Backend kind (`webdav`/`http`/`lan`); empty on old cache files = webdav.
     #[serde(default)]
     pub kind: String,
+    /// Logical remote identity for address-independent targets (LAN):
+    /// `lan:v1:<host_id>:<hub_id>`. Empty for legacy/cloud targets.
+    #[serde(default)]
+    pub target_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +98,11 @@ impl Cache {
     }
 
     pub fn remote_matches(&self, remote: &RemoteRef) -> bool {
+        if !self.remote.target_id.is_empty() || !remote.target_id.is_empty() {
+            return !self.remote.target_id.is_empty()
+                && !remote.target_id.is_empty()
+                && self.remote.target_id == remote.target_id;
+        }
         let left = if self.remote.kind.trim().is_empty() {
             "webdav"
         } else {
@@ -127,18 +136,44 @@ pub fn cache_dir(root: &Path) -> PathBuf {
     paths::cache_dir(root)
 }
 
+/// Cache directory for a non-empty target identity:
+/// `<data-dir>/Config/cache/targets/<sha256(target_id)>/`.
+pub fn target_cache_dir(root: &Path, target_id: &str) -> PathBuf {
+    cache_dir(root)
+        .join("targets")
+        .join(hash::sha256_hex(target_id.as_bytes()))
+}
+
+/// Directory that stores cache files for `remote`.
+///
+/// Legacy/cloud targets keep using the old flat `cache/` directory; LAN targets
+/// with a non-empty `target_id` use their own scoped subdirectory.
+pub fn cache_dir_for(root: &Path, remote: &RemoteRef) -> PathBuf {
+    if remote.target_id.is_empty() {
+        cache_dir(root)
+    } else {
+        target_cache_dir(root, &remote.target_id)
+    }
+}
+
 /// `<sha256(unit key)>.json` keeps Chinese names, case and FAT illegal
-/// characters out of the file name.
+/// characters out of the file name. LAN targets are additionally scoped by
+/// `target_id`; cloud/legacy targets retain the original path.
 ///
 /// A unit without a ROM SHA-256 has no cloud identity and therefore no cache
 /// entry (a configuration error).
-pub fn cache_path(root: &Path, spec: &UnitSpec, unit: &Unit) -> Result<PathBuf> {
+pub fn cache_path(
+    root: &Path,
+    spec: &UnitSpec,
+    unit: &Unit,
+    remote: &RemoteRef,
+) -> Result<PathBuf> {
     let digest = hash::sha256_hex(spec.key(unit)?.as_bytes());
-    Ok(cache_dir(root).join(format!("{digest}.json")))
+    Ok(cache_dir_for(root, remote).join(format!("{digest}.json")))
 }
 
 pub fn load(root: &Path, spec: &UnitSpec, unit: &Unit, remote: &RemoteRef) -> Result<CacheLoad> {
-    let path = cache_path(root, spec, unit)?;
+    let path = cache_path(root, spec, unit, remote)?;
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(CacheLoad::default()),
@@ -180,8 +215,11 @@ pub fn load(root: &Path, spec: &UnitSpec, unit: &Unit, remote: &RemoteRef) -> Re
 }
 
 pub fn save(root: &Path, spec: &UnitSpec, unit: &Unit, cache: &Cache) -> Result<()> {
-    let path = cache_path(root, spec, unit)?;
-    let dir = cache_dir(root);
+    let path = cache_path(root, spec, unit, &cache.remote)?;
+    let dir = path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| cache_dir(root));
     std::fs::create_dir_all(&dir)
         .map_err(|err| fs_error(format!("无法创建缓存目录 {}", dir.display()), err))?;
     let bytes = serde_json::to_vec_pretty(cache)
@@ -189,8 +227,8 @@ pub fn save(root: &Path, spec: &UnitSpec, unit: &Unit, cache: &Cache) -> Result<
     store::atomic_write(&path, &bytes)
 }
 
-pub fn remove(root: &Path, spec: &UnitSpec, unit: &Unit) -> Result<()> {
-    let path = cache_path(root, spec, unit)?;
+pub fn remove(root: &Path, spec: &UnitSpec, unit: &Unit, remote: &RemoteRef) -> Result<()> {
+    let path = cache_path(root, spec, unit, remote)?;
     match std::fs::remove_file(&path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -242,6 +280,7 @@ mod tests {
             url: "http://127.0.0.1:9/dav".to_string(),
             remote_root: "/linkSlot".to_string(),
             kind: "webdav".to_string(),
+            target_id: String::new(),
         }
     }
 
@@ -249,7 +288,7 @@ mod tests {
     fn cache_path_is_hashed_and_chinese_free() {
         let root = Path::new("/mnt/sdcard");
         let unit = hashed_unit();
-        let path = cache_path(root, &state_spec(&unit, root), &unit).unwrap();
+        let path = cache_path(root, &state_spec(&unit, root), &unit, &remote()).unwrap();
         let name = path.file_name().unwrap().to_str().unwrap();
         let stem = name.strip_suffix(".json").unwrap();
         assert_eq!(stem.len(), 64);
@@ -289,7 +328,7 @@ mod tests {
         let root = temp_root("corrupt");
         let unit = hashed_unit();
         let spec = state_spec(&unit, &root);
-        let path = cache_path(&root, &spec, &unit).unwrap();
+        let path = cache_path(&root, &spec, &unit, &remote()).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, b"not json").unwrap();
         let loaded = load(&root, &spec, &unit, &remote()).unwrap();
@@ -316,8 +355,8 @@ mod tests {
         let meta = state_meta(&unit);
         let cache = Cache::from_meta(&meta, &unit, remote());
         save(&root, &spec, &unit, &cache).unwrap();
-        remove(&root, &spec, &unit).unwrap();
-        remove(&root, &spec, &unit).unwrap();
+        remove(&root, &spec, &unit, &remote()).unwrap();
+        remove(&root, &spec, &unit, &remote()).unwrap();
         assert!(load(&root, &spec, &unit, &remote())
             .unwrap()
             .cache
@@ -335,19 +374,19 @@ mod tests {
             .unwrap();
         // Same ROM hash -> same key -> same cache file, even after a rename.
         assert_eq!(
-            cache_path(root, &state_spec(&unit, root), &unit).unwrap(),
-            cache_path(root, &state_spec(&renamed, root), &renamed).unwrap()
+            cache_path(root, &state_spec(&unit, root), &unit, &remote()).unwrap(),
+            cache_path(root, &state_spec(&renamed, root), &renamed, &remote()).unwrap()
         );
         // A different ROM is a different unit with a different cache file.
         let other_rom = unit.clone().with_rom_sha256(&"b".repeat(64)).unwrap();
         assert_ne!(
-            cache_path(root, &state_spec(&unit, root), &unit).unwrap(),
-            cache_path(root, &state_spec(&other_rom, root), &other_rom).unwrap()
+            cache_path(root, &state_spec(&unit, root), &unit, &remote()).unwrap(),
+            cache_path(root, &state_spec(&other_rom, root), &other_rom, &remote()).unwrap()
         );
         // A hashless unit has no cloud identity, so it has no cache entry.
         let plain = super::tests::unit();
         assert_eq!(
-            cache_path(root, &state_spec(&plain, root), &plain)
+            cache_path(root, &state_spec(&plain, root), &plain, &remote())
                 .unwrap_err()
                 .kind(),
             ErrorKind::Config
@@ -363,8 +402,8 @@ mod tests {
         let state = state_spec(&unit, &root);
         let sav = sav_spec(&unit, &root);
         assert_ne!(
-            cache_path(&root, &state, &unit).unwrap(),
-            cache_path(&root, &sav, &unit).unwrap()
+            cache_path(&root, &state, &unit, &remote()).unwrap(),
+            cache_path(&root, &sav, &unit, &remote()).unwrap()
         );
         // Same platform + same ROM SHA-256, two independent entries.
         let state_cache = Cache::from_meta(&state_meta(&unit), &unit, remote());
@@ -393,7 +432,7 @@ mod tests {
         let sav = sav_spec(&unit, &root);
         // A state cache stored under the sav path must be rejected.
         let state_cache = Cache::from_meta(&state_meta(&unit), &unit, remote());
-        let sav_path = cache_path(&root, &sav, &unit).unwrap();
+        let sav_path = cache_path(&root, &sav, &unit, &remote()).unwrap();
         std::fs::create_dir_all(sav_path.parent().unwrap()).unwrap();
         std::fs::write(&sav_path, serde_json::to_vec_pretty(&state_cache).unwrap()).unwrap();
         let loaded = load(&root, &sav, &unit, &remote()).unwrap();
@@ -408,7 +447,7 @@ mod tests {
         let gpsp_spec = state_spec(&gpsp, &root);
         let mut cache = Cache::from_meta(&state_meta(&gpsp), &gpsp, remote());
         cache.core = Some("mgba".to_string());
-        let path = cache_path(&root, &gpsp_spec, &gpsp).unwrap();
+        let path = cache_path(&root, &gpsp_spec, &gpsp, &remote()).unwrap();
         std::fs::write(&path, serde_json::to_vec_pretty(&cache).unwrap()).unwrap();
         let loaded = load(&root, &gpsp_spec, &gpsp, &remote()).unwrap();
         assert!(loaded.cache.is_none());
@@ -435,7 +474,7 @@ mod tests {
             "0".repeat(64),
             hash::sha256_hex(b"abc")
         );
-        let path = cache_path(&root, &spec, &unit).unwrap();
+        let path = cache_path(&root, &spec, &unit, &remote()).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, &text).unwrap();
         let loaded = load(&root, &spec, &unit, &remote()).unwrap();
@@ -465,6 +504,63 @@ mod tests {
         assert!(loaded.cache.is_none(), "old cache must not be read");
         assert!(loaded.note.is_none(), "no file = silent miss");
         assert!(old_path.exists(), "old cache is not deleted either");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn target_scoped_cache_ignores_address_changes_and_isolates_legacy() {
+        let root = temp_root("target-scope");
+        let unit = hashed_unit();
+        let spec = state_spec(&unit, &root);
+        let lan = RemoteRef {
+            url: "https://192.168.1.23:47800/v1".to_string(),
+            remote_root: String::new(),
+            kind: "lan".to_string(),
+            target_id: "lan:v1:lh_test:hub_test".to_string(),
+        };
+        let cache = Cache::from_meta(&state_meta(&unit), &unit, lan.clone());
+        save(&root, &spec, &unit, &cache).unwrap();
+
+        let scoped = cache_path(&root, &spec, &unit, &lan).unwrap();
+        assert!(scoped.starts_with(cache_dir(&root).join("targets")));
+        assert!(!cache_dir(&root)
+            .join(format!(
+                "{}.json",
+                hash::sha256_hex(spec.key(&unit).unwrap().as_bytes())
+            ))
+            .exists());
+
+        // A new LAN address still matches the same logical target.
+        let mut moved = lan.clone();
+        moved.url = "https://10.0.0.9:47801/v1".to_string();
+        let loaded = load(&root, &spec, &unit, &moved).unwrap().cache.unwrap();
+        assert_eq!(loaded.version, 3);
+
+        // A different hub does not match and cannot read the legacy slot.
+        let mut other_hub = lan.clone();
+        other_hub.target_id = "lan:v1:lh_test:hub_other".to_string();
+        assert!(load(&root, &spec, &unit, &other_hub)
+            .unwrap()
+            .cache
+            .is_none());
+        assert!(load(&root, &spec, &unit, &remote())
+            .unwrap()
+            .cache
+            .is_none());
+
+        // A legacy cache never matches a LAN target even at the same URL.
+        let legacy = Cache::from_meta(&state_meta(&unit), &unit, remote());
+        save(&root, &spec, &unit, &legacy).unwrap();
+        assert!(load(&root, &spec, &unit, &remote())
+            .unwrap()
+            .cache
+            .is_some());
+        assert!(load(&root, &spec, &unit, &lan).unwrap().cache.is_some());
+        let mut same_address = remote();
+        same_address.url = lan.url.clone();
+        same_address.kind = "lan".to_string();
+        same_address.target_id = lan.target_id.clone();
+        assert!(!legacy.remote_matches(&same_address));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

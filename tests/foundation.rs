@@ -301,6 +301,7 @@ fn state_and_sav_cache_entries_are_independent() {
         url: harness.config.webdav().url.clone(),
         remote_root: harness.config.webdav().remote_root.clone(),
         kind: harness.config.active_storage_kind().to_string(),
+        target_id: harness.config.target_id(),
     };
     cache::save(
         &harness.root,
@@ -325,8 +326,8 @@ fn state_and_sav_cache_entries_are_independent() {
     assert_eq!(sav_cache.kind, Kind::Sav);
     assert!(sav_cache.core.is_none());
     assert_ne!(
-        cache::cache_path(&harness.root, &state, &unit).unwrap(),
-        cache::cache_path(&harness.root, &sav, &unit).unwrap()
+        cache::cache_path(&harness.root, &state, &unit, &harness_remote(&harness)).unwrap(),
+        cache::cache_path(&harness.root, &sav, &unit, &harness_remote(&harness)).unwrap()
     );
 }
 
@@ -335,6 +336,7 @@ fn harness_remote(harness: &Harness) -> linksave::cache::RemoteRef {
         url: harness.config.webdav().url.clone(),
         remote_root: harness.config.webdav().remote_root.clone(),
         kind: harness.config.active_storage_kind().to_string(),
+        target_id: harness.config.target_id(),
     }
 }
 
@@ -389,6 +391,7 @@ fn legacy_directories_and_caches_are_ignored() {
         &harness.root,
         &UnitSpec::state(&unit, harness.root.as_path()),
         &unit,
+        &harness_remote(&harness),
     )
     .unwrap();
     assert_ne!(new_cache, legacy_cache_path);

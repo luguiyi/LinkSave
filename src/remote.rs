@@ -52,7 +52,7 @@ use crate::config::Config;
 use crate::error::{ErrorKind, LinkError, Result};
 use crate::output::Reporter;
 use crate::storage::{DavEntry, MoveOutcome, Storage};
-use crate::webdav::{base64_encode, DavTarget, Endpoint};
+use crate::webdav::base64_encode;
 
 /// Default body limit for `get` / `put` when the request gives none.
 pub const DEFAULT_MAX_BODY: usize = 4 * 1024 * 1024;
@@ -182,6 +182,7 @@ fn op_put(
         ));
     }
     let client = client_for(config, storage.as_deref(), clients, rep)?;
+    client.begin_write_session(rep)?;
     crate::sync::put_atomic(client, rep, &refs(&segments), &bytes)?;
     Ok(json!({"op": "put", "ok": true}))
 }
@@ -195,6 +196,7 @@ fn op_mkdir(
     let segments = request_path(request)?;
     let storage = request_storage(request);
     let client = client_for(config, storage.as_deref(), clients, rep)?;
+    client.begin_write_session(rep)?;
     client.ensure_dir(rep, &refs(&segments))?;
     Ok(json!({"op": "mkdir", "ok": true}))
 }
@@ -243,6 +245,7 @@ fn op_move(
     let to = request_path_field(request, "to")?;
     let storage = request_storage(request);
     let client = client_for(config, storage.as_deref(), clients, rep)?;
+    client.begin_write_session(rep)?;
     let outcome = match client.move_to(rep, &refs(&from), &refs(&to))? {
         MoveOutcome::Moved => "moved",
         MoveOutcome::Unsupported => "unsupported",
@@ -260,6 +263,7 @@ fn op_delete(
     let segments = request_path(request)?;
     let storage = request_storage(request);
     let client = client_for(config, storage.as_deref(), clients, rep)?;
+    client.begin_write_session(rep)?;
     let deleted = client.delete(rep, &refs(&segments))?;
     Ok(json!({"op": "delete", "ok": true, "deleted": deleted}))
 }
@@ -415,36 +419,13 @@ fn build_client(
         .find(|entry| entry.id == id)
         .ok_or_else(|| LinkError::config(format!("同步方式「{id}」不存在")))?;
     let kind = entry.kind.trim();
-    if kind != "" && kind != "webdav" && kind != "http" && kind != "s3" {
+    if !kind.is_empty() && kind != "webdav" && kind != "http" && kind != "s3" && kind != "lan" {
         return Err(LinkError::config(format!(
-            "同步方式「{}」的 kind=\"{}\" 暂不支持（支持 webdav/http/s3）",
+            "同步方式「{}」的 kind=\"{}\" 暂不支持（支持 webdav/http/s3/lan）",
             entry.name, entry.kind
         )));
     }
-    if kind == "s3" {
-        return Ok(Box::new(crate::s3::S3Storage::from_entry(
-            &entry,
-            config.sync_cfg(),
-            rep,
-        )?));
-    }
-    let endpoint = Endpoint::parse(&entry.url)?;
-    let target = DavTarget {
-        endpoint: &endpoint,
-        remote_root: &entry.remote_root,
-        username: &entry.username,
-        password: &entry.password,
-        ca_cert: &entry.ca_cert,
-        insecure: entry.insecure,
-        retries: config.sync_cfg().retries,
-        timeout_secs: config.sync_cfg().timeout_secs,
-        label: "remote",
-    };
-    if kind == "http" {
-        crate::storage::open_http_target(&target, rep)
-    } else {
-        crate::storage::open_webdav_target(&target, rep)
-    }
+    crate::storage::open_entry(config, &entry, rep)
 }
 
 /// Standard-alphabet base64 with padding (the inverse of

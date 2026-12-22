@@ -1251,11 +1251,12 @@ default = "linkslot"
         names
     }
 
-    fn remote_ref(&self) -> RemoteRef {
+    pub fn remote_ref(&self) -> RemoteRef {
         RemoteRef {
             url: self.config.webdav().url.clone(),
             remote_root: self.config.webdav().remote_root.clone(),
             kind: self.config.active_storage_kind().to_string(),
+            target_id: self.config.target_id(),
         }
     }
 

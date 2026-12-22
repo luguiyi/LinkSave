@@ -10,7 +10,7 @@
 [![CLI v0.0.9](https://img.shields.io/badge/CLI-v0.0.9-4D6BFE)](https://github.com/luguiyi/LinkSave/releases)
 [![server v0.3.9](https://img.shields.io/badge/server-v0.3.9-00ADD8)](https://github.com/luguiyi/LinkSave/releases)
 
-LinkSave is a **frontend-agnostic save-sync CLI**. It keeps a game's save files in sync, in both directions, between a local directory and a remote, with version arbitration. The remote is WebDAV by default; an optional HTTP backend (`linksave-server`) and S3-compatible object storage (`kind = "s3"`) are also available. When local and remote have both changed, the conflict is handed back to the caller instead of being guessed.
+LinkSave is a **frontend-agnostic save-sync CLI**. It keeps a game's save files in sync, in both directions, between a local directory and a remote, with version arbitration. The remote is WebDAV by default; an optional HTTP backend (`linksave-server`), S3-compatible object storage (`kind = "s3"`), and LAN Sync (`kind = "lan"`, no extra server, two devices on the same Wi-Fi/hotspot, requires the `lan-sync` feature) are also available. When local and remote have both changed, the conflict is handed back to the caller instead of being guessed.
 
 The project started as the cloud-save CLI inside linkSlot, but it is no longer tied to that frontend. Platforms, cores, save layouts, local roots, and cloud naming are all described by a **profile**. The default is the neutral `generic` profile and the `linksave` private namespace; a linkSlot card simply selects `linkslot` explicitly.
 
@@ -41,6 +41,7 @@ separated by tags and releases:
 - **Dynamic units**: beyond `state` and `sav`, a profile may declare arbitrary extra units. Single-file units sync as one file; directory units collect files matching `files.match`.
 - **Neutral defaults**: `generic` profile, `<root>/linksave` private directory, cloud `app = "linksave"`, and UA `linksave/<version>`. A linkSlot deployment opts back into the legacy layout explicitly.
 - **Replaceable storage**: the sync engine talks to the remote through a `Storage` trait. WebDAV is built in, the optional HTTP backend is a separate Go server under `server/`, and S3-compatible object storage (AWS S3, Cloudflare R2, Backblaze B2, MinIO, ...) is supported with `kind = "s3"`; the server web console can also manage S3 libraries as game-save libraries.
+- **LAN Sync**: one device runs `linksave lan host` to serve its `<data-dir>/Lan/hub/` (still the standard V2 layout) over temporary LAN HTTPS; other devices run `linksave lan join` once, then use ordinary `sync/status/push/pull/history/restore` commands. Pinned host SPKI TLS, one-time pairing code + SPAKE2, revocable per-device tokens, a single-writer lease, atomic save-unit transactions, and LAN cache scoped by `host_id + hub_id` separately from clouds. `linksave-server` is not involved and needs no changes.
 - **Safe transfers**: three-way version arbitration, temp files plus atomic replacement, journaling, pre-overwrite backups, recovery from interrupted pulls, and a per-unit lock.
 - **Machine interface**: `--json` emits NDJSON (event stream plus one final `result`), so a frontend never has to parse human-readable text.
 
@@ -115,6 +116,10 @@ Save states additionally carry a core-build/caller lane in the cloud path (`--co
 | `linksave cache query [--json]` | Read the local sync cache (library view) |
 | `linksave migrate [--dry-run] [--json]` | Migrate cloud layout 1 → 2 |
 | `linksave remote batch` | NDJSON remote I/O for extensions; includes `caps` |
+| `linksave lan host [--json]` | LAN sharing host: temporary HTTPS hub endpoint; emits `lan ready/pairing/paired` and one final `result` |
+| `linksave lan join --uri …\|--addr … --code … [--json]` | Complete PAKE pairing and write a `kind="lan"` entry |
+| `linksave lan devices / revoke / reset` | List/revoke paired devices; `reset --force` clears `Lan/` after the host stops |
+| `linksave lan discover [--timeout N] [--json]` | mDNS discovery (P2; currently returns an empty list; manual address + code and pairing URIs always work) |
 
 Common options:
 
@@ -250,8 +255,11 @@ cargo build --release
 # Distribution build: enable HTTPS
 cargo build --release --features tls-rustls
 
+# Distribution build: enable HTTPS + LAN Sync
+cargo build --release --features lan-sync
+
 # Handheld (aarch64, glibc)
-cargo build --release --features tls-rustls \
+cargo build --release --features lan-sync \
   --profile linkslot --target aarch64-unknown-linux-gnu
 ```
 
@@ -275,6 +283,7 @@ Optional features:
 | Feature | Purpose |
 |---|---|
 | `tls-rustls` | HTTPS via rustls + webpki-roots, with optional `ca_cert` |
+| `lan-sync` | LAN Sync (`lan host/join/...` and `kind="lan"`); enables `tls-rustls`; default HTTP-only builds remain unchanged. |
 
 > A default build rejects `https://` URLs with exit code 3 instead of silently falling back.
 
@@ -296,7 +305,7 @@ linksave/Config/config.toml            ← config (linkSlot cards use --data-dir
 cargo test
 ```
 
-`tests/support/` contains an in-process mock WebDAV server covering push, pull, conflicts, interrupted-pull recovery, profiles/extra units, and the JSON contract. `tests/conformance.rs` pins the protocol numbers, layout version, and built-in profile shapes.
+`tests/support/` contains an in-process mock WebDAV server covering push, pull, conflicts, interrupted-pull recovery, profiles/extra units, and the JSON contract. `tests/conformance.rs` pins the protocol numbers, layout version, and built-in profile shapes. Run LAN tests with `cargo test --features lan-sync`; they include `tests/lan_e2e.rs` (real host subprocess, pairing, bidirectional sync/conflicts/history/lease/revoke/pin/hub-changed) plus unit tests.
 
 ## License
 

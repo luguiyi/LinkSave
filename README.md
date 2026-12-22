@@ -10,7 +10,7 @@
 [![CLI v0.0.9](https://img.shields.io/badge/CLI-v0.0.9-4D6BFE)](https://github.com/luguiyi/LinkSave/releases)
 [![server v0.3.9](https://img.shields.io/badge/server-v0.3.9-00ADD8)](https://github.com/luguiyi/LinkSave/releases)
 
-LinkSave 是一个**前端无关的存档同步 CLI**。它把一组游戏存档在本地目录与远端之间做带版本仲裁的双向同步，并把冲突决定权交回调用方。远端默认是 **WebDAV**，也可以选择可选的 **HTTP 后端**（`linksave-server`）或 **S3 兼容对象存储**（`kind = "s3"`）。
+LinkSave 是一个**前端无关的存档同步 CLI**。它把一组游戏存档在本地目录与远端之间做带版本仲裁的双向同步，并把冲突决定权交回调用方。远端默认是 **WebDAV**，也可以选择可选的 **HTTP 后端**（`linksave-server`）、**S3 兼容对象存储**（`kind = "s3"`）或 **局域网同步**（`kind = "lan"`，无需额外部署、两台设备同一 WiFi/热点即可互相同步，CLI 需启用 `lan-sync`）。
 
 它最初从 linkSlot 的云存档能力中拆分而来，但现在不绑定任何前端：平台、核心、存档形态、本地目录和云端口径都由 **profile** 声明。默认使用中性的 `generic` profile 和 `linksave` 私有命名空间；linkSlot 卡只需显式选择 `linkslot` profile。
 
@@ -35,6 +35,7 @@ CLI 和 `linksave-server` 是两条独立版本线，同一个仓库维护，用
 - **动态单元**：除 `state`、`sav` 外，profile 可声明任意附加 unit；单文件 unit 直接同步，目录型 unit 按 `files.match` 收集多文件。
 - **中性默认值**：默认 `generic` profile、`<root>/linksave` 私有目录、云端 `app = "linksave"`、UA `linksave/<version>`；linkSlot 部署显式保留旧布局。
 - **可替换存储**：同步引擎通过 `Storage` trait 访问远端；内置 WebDAV、可选 HTTP 后端与 S3 兼容对象存储（AWS S3、Cloudflare R2、Backblaze B2、MinIO 等）适配器。HTTP 服务端是独立的 Go 程序 `server/`，其 Web 管理页也可把 S3 库当作游戏库存档库管理。
+- **局域网同步（LAN Sync）**：一台设备运行 `linksave lan host` 把自己的 `<data-dir>/Lan/hub/` 变成临时局域网 HTTPS 中转（仍是标准 V2 布局），其他设备 `linksave lan join` 配对一次后用普通 `sync/status/push/pull/history/restore` 同步。TLS 固定主机 SPKI、一次性配对码 + SPAKE2、每设备可撤销 token、单写者租约、活动单元原子事务；LAN 缓存按 `host_id + hub_id` 与云缓存隔离。`linksave-server` 不参与、也不需要修改。
 - **安全同步**：三方版本仲裁、临时文件 + 原子替换、journal、覆盖前备份、残留恢复、单元锁。
 - **机器接口**：`--json` 输出 NDJSON（事件流 + 一条 `result`），前端不需要解析人类可读文本。
 
@@ -136,6 +137,10 @@ platform + (emulator|scope) + game + ROM 全文件 SHA-256
 | `linksave cache query [--json]` | 读取本地同步缓存（库视图） |
 | `linksave migrate [--dry-run] [--json]` | layout 1 → 2 云端迁移 |
 | `linksave remote batch` | 扩展用 NDJSON 远程读写；新增 `caps` |
+| `linksave lan host [--json]` | 局域网分享 host：启动临时 HTTPS 中转，输出 `lan ready/pairing/paired` 与最终 `result` |
+| `linksave lan join --uri …\|--addr … --code … [--json]` | 用配对码/URI 完成 PAKE 配对，写入 `kind="lan"` 条目 |
+| `linksave lan devices / revoke / reset` | 查看/撤销已配对设备；host 停止后用 `--force` 清空 `Lan/` |
+| `linksave lan discover [--timeout N] [--json]` | mDNS 发现（P2；当前返回空列表，手动地址/配对码始终可用） |
 
 常用参数：
 
@@ -244,8 +249,11 @@ cargo build --release
 # 发行版：启用 HTTPS
 cargo build --release --features tls-rustls
 
+# 发行版：启用 HTTPS + 局域网同步（LAN 需要额外启用 lan-sync）
+cargo build --release --features lan-sync
+
 # 掌机（aarch64, glibc）
-cargo build --release --features tls-rustls \
+cargo build --release --features lan-sync \
   --profile linkslot --target aarch64-unknown-linux-gnu
 ```
 
@@ -269,6 +277,7 @@ build/cross-aarch64.sh linkslot-brick-build:latest
 | feature | 作用 |
 |---|---|
 | `tls-rustls` | HTTPS（rustls + webpki-roots，支持可选 `ca_cert`） |
+| `lan-sync` | 局域网同步（`lan host/join/...` 与 `kind="lan"`）；自动启用 `tls-rustls`，不改变默认 HTTP-only 构建。 |
 
 > 默认构建遇到 `https://` 会以退出码 3 明确拒绝，不会静默降级。
 
@@ -290,7 +299,7 @@ linksave/Config/config.toml            ← 配置（linkSlot 卡用 --data-dir l
 cargo test
 ```
 
-`tests/support/` 提供进程内 mock WebDAV 服务器，覆盖推送、拉取、冲突、断电恢复、profile/extra-unit、JSON 契约等场景；`tests/conformance.rs` 固定协议号、布局版本与内置 profile 形状。
+`tests/support/` 提供进程内 mock WebDAV 服务器，覆盖推送、拉取、冲突、断电恢复、profile/extra-unit、JSON 契约等场景；`tests/conformance.rs` 固定协议号、布局版本与内置 profile 形状。LAN 测试用 `cargo test --features lan-sync` 运行，包含 `tests/lan_e2e.rs`（真实 host 子进程 + 配对 + 双向同步/冲突/恢复/租约/撤销/pin/hub-changed）与单元测试。
 
 ## 许可
 

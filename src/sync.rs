@@ -150,10 +150,22 @@ pub struct SyncOptions {
 }
 
 fn remote_ref(config: &Config) -> RemoteRef {
+    let kind = config.active_storage_kind();
+    let target_id = if kind == "lan" {
+        let webdav = config.webdav();
+        format!(
+            "lan:v1:{}:{}",
+            webdav.lan_host_id.trim(),
+            webdav.lan_hub_id.trim()
+        )
+    } else {
+        String::new()
+    };
     RemoteRef {
         url: config.webdav().url.clone(),
         remote_root: config.webdav().remote_root.clone(),
-        kind: config.active_storage_kind().to_string(),
+        kind: kind.to_string(),
+        target_id,
     }
 }
 
@@ -1860,6 +1872,7 @@ fn run_restore(
     let _lock = UnitLock::acquire(&ctx.root)?;
     let storage = crate::storage::open(config, rep)?;
     let client = storage.as_ref();
+    let _session = crate::storage::begin_write_session(client, rep)?;
     let candidates = match only {
         Some(kind) => vec![kind],
         None => vec![Kind::State, Kind::Sav],
@@ -2317,6 +2330,7 @@ fn run_push(
 
     let storage = crate::storage::open(config, rep)?;
     let client = storage.as_ref();
+    let _session = crate::storage::begin_write_session(client, rep)?;
     rep.stage(Stage::Connect);
     let core = unit::state_core(unit);
     let cloud_meta =
@@ -2442,6 +2456,7 @@ fn run_pull(
 
     let storage = crate::storage::open(config, rep)?;
     let client = storage.as_ref();
+    let _session = crate::storage::begin_write_session(client, rep)?;
     rep.stage(Stage::Connect);
     let core = unit::state_core(unit);
     let mut cloud_meta =
@@ -2560,6 +2575,7 @@ fn run_push_multi(
     let device_id = config::device_id(&ctx.root, config);
     let storage = crate::storage::open(config, rep)?;
     let client = storage.as_ref();
+    let _session = crate::storage::begin_write_session(client, rep)?;
     rep.stage(Stage::Connect);
     let unit_path = env.unit_path();
     let cloud_meta = fetch_cloud_meta(client, rep, unit, &unit_path, &kind, spec.scope.core())?;
@@ -2644,6 +2660,7 @@ fn run_pull_multi(
     let _lock = UnitLock::acquire(&ctx.root)?;
     let storage = crate::storage::open(config, rep)?;
     let client = storage.as_ref();
+    let _session = crate::storage::begin_write_session(client, rep)?;
     rep.stage(Stage::Connect);
     let unit_path = env.unit_path();
     let Some(cloud_meta) =
@@ -2957,7 +2974,7 @@ fn other_state_cache_match(
     remote: &RemoteRef,
     aggregate: &str,
 ) -> Result<Option<Cache>> {
-    let dir = cache::cache_dir(root);
+    let dir = cache::cache_dir_for(root, remote);
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -3541,6 +3558,7 @@ fn run_sync_all(
 
     let storage = crate::storage::open(config, rep)?;
     let client = storage.as_ref();
+    let _session = crate::storage::begin_write_session(client, rep)?;
     rep.stage(Stage::Connect);
 
     let device_id = config::device_id(&ctx.root, config);
@@ -3998,6 +4016,7 @@ fn run_push_file(
 
     let storage = crate::storage::open(config, rep)?;
     let client = storage.as_ref();
+    let _session = crate::storage::begin_write_session(client, rep)?;
     rep.stage(Stage::Connect);
     let segments = match &kind {
         Kind::Sav => sav_unit_path(unit)?,
@@ -4164,6 +4183,7 @@ fn run_pull_file(
 
     let storage = crate::storage::open(config, rep)?;
     let client = storage.as_ref();
+    let _session = crate::storage::begin_write_session(client, rep)?;
     rep.stage(Stage::Connect);
     let spec = UnitSpec::for_kind(kind.clone(), unit, &ctx.root);
     let segments = match &kind {
@@ -4530,6 +4550,7 @@ mod tests {
             url: "http://127.0.0.1:9/dav".to_string(),
             remote_root: "/linkSlot".to_string(),
             kind: "webdav".to_string(),
+            target_id: String::new(),
         }
     }
 
