@@ -19,6 +19,18 @@ path = "src/main.rs"
 # Release/device builds enable `tls-rustls` (see README).
 default = []
 tls-rustls = ["dep:rustls", "dep:rustls-pemfile", "dep:webpki-roots"]
+lan-sync = [
+    "tls-rustls",
+    "dep:ring",
+    "dep:rcgen",
+    "dep:spake2",
+    "dep:if-addrs",
+    "dep:hkdf",
+    "dep:hmac",
+    "dep:x509-parser",
+    "dep:ctrlc",
+    "dep:subtle",
+]
 
 [dependencies]
 sha2 = "0.10"
@@ -30,6 +42,15 @@ roxmltree = "0.21"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"], optional = true }
 rustls-pemfile = { version = "2", optional = true }
 webpki-roots = { version = "1", optional = true }
+ring = { version = "0.17", optional = true }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"], optional = true }
+spake2 = { version = "0.4", optional = true }
+if-addrs = { version = "0.16", optional = true }
+hkdf = { version = "0.12", optional = true }
+hmac = { version = "0.12", optional = true }
+x509-parser = { version = "0.18", optional = true }
+ctrlc = { version = "3", optional = true }
+subtle = { version = "2.6", optional = true }
 
 # The handheld build: small and stripped, no fat LTO surprises across targets.
 [profile.linkslot]

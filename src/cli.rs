@@ -67,6 +67,17 @@ linksave conflicts export --platform GBA --emulator mgba --game <游戏名> --ou
   linksave profile show [--json]
   linksave profile validate [文件] [--json]
   linksave remote batch < ops.ndjson     （扩展用：NDJSON 批量远程读写）
+  linksave lan host [--listen IP:PORT | --port PORT] [--name NAME] [--app APP]
+                    [--pair-window SECS] [--pair-once] [--max-body BYTES]
+                    [--timeout SECS] [--no-mdns] [--allow-public-source]
+                    [--no-self-enroll] [--idle-exit SECS] [--json]
+  linksave lan join (--uri linksave-lan://... | --addr IP:PORT --code CODE)
+                    [--storage-id ID] [--name NAME] [--device-name NAME]
+                    [--activate] [--replace] [--json]
+  linksave lan discover [--timeout SECS] [--json]
+  linksave lan devices [--json]
+  linksave lan revoke <DEVICE_ID> [--json]
+  linksave lan reset --force [--json]
   linksave version [--json]
 
 通用参数：
@@ -140,6 +151,12 @@ enum Command {
     ProfileShow,
     /// `profile validate`: parse and validate a profile file.
     ProfileValidate,
+    LanHost,
+    LanJoin,
+    LanDiscover,
+    LanDevices,
+    LanRevoke,
+    LanReset,
     Help,
     Version,
 }
@@ -191,6 +208,8 @@ struct ParsedArgs {
     session_token_stdin: bool,
     /// `migrate --dry-run`.
     dry_run: bool,
+    /// `lan` subcommand options (parsed for every build; feature-gated at dispatch).
+    lan: LanArgs,
     json: bool,
     /// `--offline`: `status` reads only the local cache, never the network.
     offline: bool,
@@ -200,6 +219,55 @@ struct ParsedArgs {
     resolve: Option<ResolveSpec>,
     only: Option<Kind>,
     expect: ExpectedVersions,
+}
+
+#[derive(Clone, Debug, Default)]
+struct LanArgs {
+    listen: Option<String>,
+    port: Option<u16>,
+    name: Option<String>,
+    app: Option<String>,
+    pair_window: Option<u64>,
+    pair_once: bool,
+    max_body: Option<u64>,
+    timeout: Option<u64>,
+    no_mdns: bool,
+    allow_public_source: bool,
+    no_self_enroll: bool,
+    idle_exit: Option<u64>,
+    uri: Option<String>,
+    addr: Option<String>,
+    code: Option<String>,
+    storage_id: Option<String>,
+    device_name: Option<String>,
+    activate: bool,
+    replace: bool,
+    device_id: Option<String>,
+}
+
+impl LanArgs {
+    fn touched(&self) -> bool {
+        self.listen.is_some()
+            || self.port.is_some()
+            || self.name.is_some()
+            || self.app.is_some()
+            || self.pair_window.is_some()
+            || self.pair_once
+            || self.max_body.is_some()
+            || self.timeout.is_some()
+            || self.no_mdns
+            || self.allow_public_source
+            || self.no_self_enroll
+            || self.idle_exit.is_some()
+            || self.uri.is_some()
+            || self.addr.is_some()
+            || self.code.is_some()
+            || self.storage_id.is_some()
+            || self.device_name.is_some()
+            || self.activate
+            || self.replace
+            || self.device_id.is_some()
+    }
 }
 
 /// Entry point for `main`; returns the process exit code.
@@ -444,7 +512,7 @@ pub fn execute_with_input(
                     "result": "ok",
                     "error": "none",
                     "version": VERSION,
-                    "features": crate::output::FEATURES,
+                    "features": crate::output::features(),
                 });
                 let _ = writeln!(out, "{value}");
             } else {
@@ -497,6 +565,12 @@ fn dispatch(
         Command::Migrate => run_migrate(parsed, &mut rep),
         Command::ProfileShow | Command::ProfileValidate => run_profile(parsed),
         Command::Resolve => run_resolve(parsed, &mut rep),
+        Command::LanHost
+        | Command::LanJoin
+        | Command::LanDiscover
+        | Command::LanDevices
+        | Command::LanRevoke
+        | Command::LanReset => run_lan(parsed, action, &mut rep),
         Command::RemoteBatch => unreachable!("handled before the reporter"),
         Command::Push
         | Command::Pull
@@ -531,6 +605,12 @@ fn action_for(command: Command) -> &'static str {
         Command::ConfigSet => "config",
         Command::Migrate => "migrate",
         Command::ProfileShow | Command::ProfileValidate => "profile",
+        Command::LanHost => "lan.host",
+        Command::LanJoin => "lan.join",
+        Command::LanDiscover => "lan.discover",
+        Command::LanDevices => "lan.devices",
+        Command::LanRevoke => "lan.revoke",
+        Command::LanReset => "lan.reset",
         Command::Help | Command::Version => "config",
     }
 }
@@ -786,8 +866,9 @@ fn run_cache_query(parsed: &ParsedArgs) -> Outcome {
         url: config.webdav().url.trim().to_string(),
         remote_root: config.webdav().remote_root.trim().to_string(),
         kind: config.active_storage_kind().to_string(),
+        target_id: config.target_id(),
     };
-    let dir = crate::cache::cache_dir(&parsed.root);
+    let dir = crate::cache::cache_dir_for(&parsed.root, &remote);
     let mut units: Vec<serde_json::Value> = Vec::new();
     match std::fs::read_dir(&dir) {
         Ok(entries) => {
@@ -843,7 +924,8 @@ fn run_cache_query(parsed: &ParsedArgs) -> Outcome {
                     "state_format": state_format,
                     "version": cached.version,
                     "synced_at": cached.synced_at,
-                    "remote_match": cached.remote == remote,
+                    "remote_match": cached.remote_matches(&remote),
+                    "target_id": cached.remote.target_id,
                 }));
             }
         }
@@ -898,6 +980,9 @@ fn run_config_show(parsed: &ParsedArgs) -> Outcome {
                 "s3_secret_key_set": !storage.s3_secret_key.is_empty(),
                 "s3_session_token_set": !storage.s3_session_token.is_empty(),
                 "s3_path_style": storage.s3_path_style,
+                "lan_host_id": storage.lan_host_id,
+                "lan_hub_id": storage.lan_hub_id,
+                "lan_spki_sha256": storage.lan_spki_sha256,
                 "active": storage.id == config.active_storage_id(),
             })
         })
@@ -920,6 +1005,9 @@ fn run_config_show(parsed: &ParsedArgs) -> Outcome {
             "s3_secret_key_set": !webdav.s3_secret_key.is_empty(),
             "s3_session_token_set": !webdav.s3_session_token.is_empty(),
             "s3_path_style": webdav.s3_path_style,
+            "lan_host_id": webdav.lan_host_id,
+            "lan_hub_id": webdav.lan_hub_id,
+            "lan_spki_sha256": webdav.lan_spki_sha256,
         },
         "storages": storages,
         "active": config.active_storage_id(),
@@ -1261,6 +1349,200 @@ fn run_unit(parsed: &ParsedArgs, action: &'static str, rep: &mut Reporter) -> Ou
     }
 }
 
+#[cfg(feature = "lan-sync")]
+fn run_lan(parsed: &ParsedArgs, _action: &'static str, rep: &mut Reporter) -> Outcome {
+    use crate::lan::commands;
+    match parsed.command {
+        Command::LanHost => {
+            let mut opts =
+                commands::HostOptions::defaults(parsed.root.clone(), parsed.config.clone());
+            opts.listen = parsed.lan.listen.clone();
+            opts.port = parsed.lan.port;
+            opts.name = parsed.lan.name.clone();
+            opts.app = parsed.lan.app.clone();
+            if let Some(window) = parsed.lan.pair_window {
+                opts.pair_window = window;
+            }
+            opts.pair_once = parsed.lan.pair_once;
+            if let Some(max_body) = parsed.lan.max_body {
+                opts.max_body = max_body;
+            }
+            if let Some(timeout) = parsed.lan.timeout {
+                opts.timeout_secs = timeout;
+            }
+            opts.no_mdns = parsed.lan.no_mdns;
+            opts.allow_public_source = parsed.lan.allow_public_source;
+            opts.no_self_enroll = parsed.lan.no_self_enroll;
+            if let Some(idle) = parsed.lan.idle_exit {
+                opts.idle_exit_secs = idle;
+            }
+            commands::run_host(&opts, rep)
+        }
+        Command::LanJoin => {
+            let opts = commands::JoinOptions {
+                root: parsed.root.clone(),
+                config_path: parsed.config.clone(),
+                uri: parsed.lan.uri.clone(),
+                addr: parsed.lan.addr.clone(),
+                code: parsed.lan.code.clone(),
+                storage_id: parsed.lan.storage_id.clone(),
+                name: parsed.lan.name.clone(),
+                device_name: parsed.lan.device_name.clone(),
+                activate: parsed.lan.activate,
+                replace: parsed.lan.replace,
+            };
+            commands::run_join(&opts, rep)
+        }
+        Command::LanDiscover => commands::run_discover(parsed.lan.timeout.unwrap_or(2), rep),
+        Command::LanDevices => commands::run_devices(&parsed.root),
+        Command::LanRevoke => {
+            commands::run_revoke(&parsed.root, parsed.lan.device_id.as_deref().unwrap_or(""))
+        }
+        Command::LanReset => commands::run_reset(&parsed.root, parsed.force),
+        _ => unreachable!("run_lan only handles LAN commands"),
+    }
+}
+
+#[cfg(not(feature = "lan-sync"))]
+fn run_lan(parsed: &ParsedArgs, action: &'static str, _rep: &mut Reporter) -> Outcome {
+    let _ = parsed;
+    Outcome::error(
+        action,
+        &LinkError::config(
+            "本构建不支持 LAN 同步（未启用 lan-sync feature）；请使用带 tls-rustls/lan-sync 的发行构建",
+        ),
+        None,
+        None,
+    )
+}
+
+fn validate_lan_args(command: Command, lan: &LanArgs, _force: bool) -> Result<()> {
+    let is_lan = matches!(
+        command,
+        Command::LanHost
+            | Command::LanJoin
+            | Command::LanDiscover
+            | Command::LanDevices
+            | Command::LanRevoke
+            | Command::LanReset
+    );
+    if !is_lan {
+        if lan.touched() {
+            return Err(LinkError::config("LAN 参数只能与 lan 子命令一起使用"));
+        }
+        return Ok(());
+    }
+    let host_only = lan.listen.is_some()
+        || lan.port.is_some()
+        || lan.app.is_some()
+        || lan.pair_window.is_some()
+        || lan.pair_once
+        || lan.max_body.is_some()
+        || lan.no_mdns
+        || lan.allow_public_source
+        || lan.no_self_enroll
+        || lan.idle_exit.is_some();
+    let join_only = lan.uri.is_some()
+        || lan.addr.is_some()
+        || lan.code.is_some()
+        || lan.storage_id.is_some()
+        || lan.device_name.is_some()
+        || lan.activate
+        || lan.replace;
+    match command {
+        Command::LanHost => {
+            if join_only || lan.device_id.is_some() {
+                return Err(LinkError::config(
+                    "lan host 只接受 host 专用参数，不能使用 join/revoke 参数",
+                ));
+            }
+            if lan.listen.is_some() && lan.port.is_some() {
+                return Err(LinkError::config("--listen 与 --port 互斥"));
+            }
+            if let Some(window) = lan.pair_window {
+                if window > 7 * 24 * 3600 {
+                    return Err(LinkError::config("--pair-window 过大（最多 7 天）"));
+                }
+            }
+            if let Some(max_body) = lan.max_body {
+                if !(1024 * 1024..=1024 * 1024 * 1024).contains(&max_body) {
+                    return Err(LinkError::config("--max-body 必须在 1 MiB..=1 GiB 之间"));
+                }
+            }
+            if let Some(timeout) = lan.timeout {
+                if timeout == 0 || timeout > 600 {
+                    return Err(LinkError::config("--timeout 必须在 1..=600 秒之间"));
+                }
+            }
+        }
+        Command::LanJoin => {
+            if host_only || lan.timeout.is_some() || lan.device_id.is_some() {
+                return Err(LinkError::config(
+                    "lan join 只接受 join 专用参数，不能使用 host/discover/revoke 参数",
+                ));
+            }
+            if lan.uri.is_some() && (lan.addr.is_some() || lan.code.is_some()) {
+                return Err(LinkError::config("--uri 与 --addr/--code 互斥"));
+            }
+            if lan.uri.is_none() && (lan.addr.is_none() || lan.code.is_none()) {
+                return Err(LinkError::config(
+                    "lan join 需要 --uri，或同时提供 --addr 与 --code",
+                ));
+            }
+            if let Some(name) = &lan.name {
+                if name.trim().is_empty()
+                    || name.chars().count() > 64
+                    || name.chars().any(char::is_control)
+                {
+                    return Err(LinkError::config("--name 必须为 1–64 个非控制字符"));
+                }
+            }
+        }
+        Command::LanDiscover => {
+            if host_only || join_only || lan.name.is_some() || lan.device_id.is_some() {
+                return Err(LinkError::config("lan discover 只接受 --timeout 与 --json"));
+            }
+            if let Some(timeout) = lan.timeout {
+                if timeout == 0 || timeout > 60 {
+                    return Err(LinkError::config(
+                        "lan discover 的 --timeout 必须在 1..=60 秒之间",
+                    ));
+                }
+            }
+        }
+        Command::LanDevices => {
+            if lan.touched() {
+                return Err(LinkError::config("lan devices 不接受额外参数"));
+            }
+        }
+        Command::LanRevoke => {
+            if host_only || join_only || lan.name.is_some() || lan.timeout.is_some() {
+                return Err(LinkError::config("lan revoke 只接受 DEVICE_ID 与 --json"));
+            }
+            if lan
+                .device_id
+                .as_deref()
+                .map(|id| id.trim().is_empty())
+                .unwrap_or(true)
+            {
+                return Err(LinkError::config("lan revoke 需要 DEVICE_ID"));
+            }
+        }
+        Command::LanReset => {
+            if host_only
+                || join_only
+                || lan.name.is_some()
+                || lan.timeout.is_some()
+                || lan.device_id.is_some()
+            {
+                return Err(LinkError::config("lan reset 只接受 --force 与 --json"));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn parse(args: &[String]) -> Result<ParsedArgs> {
     let mut iter = args.iter().peekable();
     let Some(first) = iter.next() else {
@@ -1288,6 +1570,26 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
             }
         }
         "resolve" => Command::Resolve,
+        "lan" => {
+            let Some(sub) = iter.next() else {
+                return Err(LinkError::config(
+                    "lan 需要子命令 host/join/discover/devices/revoke/reset",
+                ));
+            };
+            match sub.as_str() {
+                "host" => Command::LanHost,
+                "join" => Command::LanJoin,
+                "discover" => Command::LanDiscover,
+                "devices" => Command::LanDevices,
+                "revoke" => Command::LanRevoke,
+                "reset" => Command::LanReset,
+                other => {
+                    return Err(LinkError::config(format!(
+                        "未知的 lan 子命令 {other:?}（支持 host/join/discover/devices/revoke/reset）"
+                    )));
+                }
+            }
+        }
         "remote" => {
             let Some(sub) = iter.next() else {
                 return Err(LinkError::config("remote 需要子命令 batch"));
@@ -1374,6 +1676,7 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
     let mut core_build: Option<String> = None;
     let mut game: Option<String> = None;
     let mut config_patch = crate::config::ConfigPatch::default();
+    let mut lan = LanArgs::default();
     let mut dry_run = false;
     let mut password_stdin = false;
     let mut secret_key_stdin = false;
@@ -1391,6 +1694,10 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
         if !arg.starts_with('-') {
             if command == Command::ProfileValidate && profile_file.is_none() {
                 profile_file = Some(PathBuf::from(arg));
+                continue;
+            }
+            if command == Command::LanRevoke && lan.device_id.is_none() {
+                lan.device_id = Some(arg.clone());
                 continue;
             }
             return Err(LinkError::config(format!("未知参数 {arg:?}")));
@@ -1481,7 +1788,14 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
             "--path-style" => {
                 config_patch.s3_path_style = Some(take_value(&mut iter, "--path-style")?)
             }
-            "--app" => config_patch.app = Some(take_value(&mut iter, "--app")?),
+            "--app" => {
+                let value = take_value(&mut iter, "--app")?;
+                if command == Command::LanHost {
+                    lan.app = Some(value);
+                } else {
+                    config_patch.app = Some(value);
+                }
+            }
             "--ca-cert" => config_patch.ca_cert = Some(take_value(&mut iter, "--ca-cert")?),
             "--insecure" => config_patch.insecure = Some(true),
             "--active" => config_patch.active = Some(take_value(&mut iter, "--active")?),
@@ -1516,6 +1830,41 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
                     .map_err(|_| LinkError::config(format!("--retries 需要整数，收到 {raw:?}")))?;
                 config_patch.retries = Some(value);
             }
+            "--listen" => lan.listen = Some(take_value(&mut iter, "--listen")?),
+            "--port" => {
+                let raw = take_value(&mut iter, "--port")?;
+                lan.port = Some(raw.parse::<u16>().map_err(|_| {
+                    LinkError::config(format!("--port 需要 0..=65535 的端口号，收到 {raw:?}"))
+                })?);
+            }
+            "--name" => lan.name = Some(take_value(&mut iter, "--name")?),
+            "--pair-window" => {
+                let raw = take_value(&mut iter, "--pair-window")?;
+                lan.pair_window = Some(parse_u64_flag("--pair-window", &raw)?);
+            }
+            "--pair-once" => lan.pair_once = true,
+            "--max-body" => {
+                let raw = take_value(&mut iter, "--max-body")?;
+                lan.max_body = Some(parse_u64_flag("--max-body", &raw)?);
+            }
+            "--no-mdns" => lan.no_mdns = true,
+            "--allow-public-source" => lan.allow_public_source = true,
+            "--no-self-enroll" => lan.no_self_enroll = true,
+            "--idle-exit" => {
+                let raw = take_value(&mut iter, "--idle-exit")?;
+                lan.idle_exit = Some(parse_u64_flag("--idle-exit", &raw)?);
+            }
+            "--uri" => lan.uri = Some(take_value(&mut iter, "--uri")?),
+            "--addr" => lan.addr = Some(take_value(&mut iter, "--addr")?),
+            "--code" => lan.code = Some(take_value(&mut iter, "--code")?),
+            "--storage-id" => lan.storage_id = Some(take_value(&mut iter, "--storage-id")?),
+            "--device-name" => lan.device_name = Some(take_value(&mut iter, "--device-name")?),
+            "--activate" => lan.activate = true,
+            "--replace" => lan.replace = true,
+            "--timeout" => {
+                let raw = take_value(&mut iter, "--timeout")?;
+                lan.timeout = Some(parse_u64_flag("--timeout", &raw)?);
+            }
             "--json" => json = true,
             "--offline" => offline = true,
             "--force" => force = true,
@@ -1547,6 +1896,7 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
                     secret_key_stdin: false,
                     session_token_stdin: false,
                     dry_run: false,
+                    lan: LanArgs::default(),
                     json: false,
                     offline: false,
                     force: false,
@@ -1572,11 +1922,17 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
     if full && !matches!(command, Command::Sync | Command::Push | Command::Pull) {
         return Err(LinkError::config("--full 仅用于 sync/push/pull"));
     }
-    if force && !matches!(command, Command::Push | Command::Pull | Command::ConfigInit) {
+    if force
+        && !matches!(
+            command,
+            Command::Push | Command::Pull | Command::ConfigInit | Command::LanReset
+        )
+    {
         return Err(LinkError::config(
-            "--force 仅用于 push/pull/config init；sync 冲突请用 --resolve upload|download",
+            "--force 仅用于 push/pull/config init/lan reset；sync 冲突请用 --resolve upload|download",
         ));
     }
+    validate_lan_args(command, &lan, force)?;
     if offline && command != Command::Status {
         return Err(LinkError::config("--offline 仅用于 status"));
     }
@@ -1741,6 +2097,7 @@ fn parse(args: &[String]) -> Result<ParsedArgs> {
         secret_key_stdin,
         session_token_stdin,
         dry_run,
+        lan,
         json,
         offline,
         force,
@@ -1852,6 +2209,11 @@ where
         .cloned()
         .filter(|value| !value.is_empty())
         .ok_or_else(|| LinkError::config(format!("{flag} 需要一个值")))
+}
+
+fn parse_u64_flag(flag: &str, raw: &str) -> Result<u64> {
+    raw.parse::<u64>()
+        .map_err(|_| LinkError::config(format!("{flag} 需要非负整数，收到 {raw:?}")))
 }
 
 #[cfg(test)]
@@ -2596,6 +2958,7 @@ mod tests {
             secret_key_stdin: false,
             session_token_stdin: false,
             dry_run: false,
+            lan: LanArgs::default(),
             offline: false,
             force: false,
             full: false,

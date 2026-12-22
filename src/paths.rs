@@ -92,6 +92,13 @@ pub fn log_file(root: &Path) -> PathBuf {
     data_dir(root).join("Logs").join("linksave.log")
 }
 
+/// `<data_dir>/Lan/` — persistent LAN host identity, hub, device registry and
+/// staging. Kept inside the private data directory so changing `--data-dir`
+/// yields an independent host identity and hub.
+pub fn lan_dir(root: &Path) -> PathBuf {
+    data_dir(root).join("Lan")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

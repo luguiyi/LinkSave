@@ -54,7 +54,7 @@
 
 | 字段 | 类型 | 默认值 | 规则 |
 |---|---|---|---|
-| `kind` | string | `""` | `webdav`、`http` 或 `s3`；空值等同 `webdav`。HTTP 只用于自建 `linksave-server`；S3 字段见 §3。 |
+| `kind` | string | `""` | `webdav`、`http`、`s3` 或 `lan`；空值等同 `webdav`。HTTP 只用于自建 `linksave-server`；S3 字段见 §3.1，LAN 字段见 §3.2。 |
 | `url` | string | 无（必填） | 只支持 `http://` / `https://`；不能包含 query、fragment 或 `user:pass@`；base path 末尾的 `/` 会被去掉。默认构建不支持 HTTPS（需要 `tls-rustls`），否则退出码 3。 |
 | `app` | string | `""` | 云端 `layout.json` 的 `app`；空 = 构建默认 `linksave`。linkSlot 部署必须显式写 `app = "linkSlot"`；同一云端的所有前端必须一致。 |
 | `remote_root` | string | `"/linkSlot"` | 拼在 `url` 之后的云端根目录。允许为空（表示服务器根）；归一化成 `/a/b`；不能含 `\`、`?`、`#`、控制字符或 `.`/`..` 路径段。 |
@@ -208,11 +208,11 @@ s3_path_style = "auto"
 |---|---|
 | `id` | 1–32 字符，仅 `a-z` `0-9` `-`，首字符必须是字母或数字；不能重复。 |
 | `name` | 1–64 字符；不能重复。 |
-| `active` | 必须指向存在的条目；支持 `kind = "webdav"`、`kind = "http"` 与 `kind = "s3"`（空值等同 webdav）。 |
-| 条目字段 | `kind`、`app`、`url`、`remote_root`、`username`、`password`、`ca_cert`、`insecure`；HTTP 的 `url` 指向 `linksave-server` API 根（含 `/v1`）；S3 另有 `s3_*` 字段。 |
+| `active` | 必须指向存在的条目；支持 `kind = "webdav"`、`kind = "http"`、`kind = "s3"` 与 `kind = "lan"`（空值等同 webdav）。`lan` 需要 `lan-sync` 构建。 |
+| 条目字段 | `kind`、`app`、`url`、`remote_root`、`username`、`password`、`ca_cert`、`insecure`；HTTP 的 `url` 指向 `linksave-server` API 根（含 `/v1`）；S3 另有 `s3_*` 字段；LAN 另有 `lan_*` 字段（§3.2）。 |
 | 其它条目 | 会出现在 `config show` 的 `storages` 里；同步使用 active，`--storage <id>` 可临时选择；`remote batch` 的 `storage` 字段也可以按 id 选择。 |
 | 缺省 | 没有 `[[storage]]` 也没有旧 sidecar 时，`config show` 只返回一条合成的 `default`（来自 `[webdav]`）。 |
-| 密码环境变量 | `LINKSAVE_WEBDAV_PASSWORD` 只覆盖 active 条目；其它条目的密码保持文件里的值。S3 使用独立的 `LINKSAVE_S3_*` 环境变量（见 §3.1），不会被 WebDAV 密码变量影响。 |
+| 密码环境变量 | `LINKSAVE_WEBDAV_PASSWORD` 只覆盖 active 的非 LAN 条目；其它条目的密码保持文件里的值。S3 使用独立的 `LINKSAVE_S3_*` 环境变量（见 §3.1）；LAN 只使用 `LINKSAVE_LAN_TOKEN`（覆盖所有 `kind="lan"` 条目的 token，见 §3.2），永远不会读取 WebDAV 密码变量。 |
 
 `remote_root` 留空时回落到 `/linkSlot`。
 
@@ -270,6 +270,63 @@ export LINKSAVE_S3_SECRET_KEY='your-secret-access-key'
 linksave sync --storage minio --platform GBA --game "合金弹头" --json
 ```
 
+### 3.2 局域网同步（`kind = "lan"`）
+
+由带 `lan-sync` feature 的 CLI 内置临时 HTTPS host 提供局域网同步。通常不需要手写本节字段：由 `linksave lan join`（guest）和 `linksave lan host` 的 `lan-self` 自动维护；不建议用 `config set` 修改 LAN 凭据（重配用 `lan join --replace`）。
+
+```toml
+[[storage]]
+id = "lan-1a2b3c4d"
+name = "A的掌机"
+kind = "lan"
+app = "linksave"
+url = "https://192.168.1.23:47800/v1"   # 最近一次配对可达地址；IP/端口可变
+remote_root = ""                        # LAN 固定为空
+username = "dev_9b2c8f10a1b2c3d4"       # host 分配的 device_id
+password = ""                           # 可留空，用 LINKSAVE_LAN_TOKEN 注入
+lan_host_id = "lh_3f9a1c2d4e5f6071"
+lan_hub_id = "hub_7c21a9b0c1d2e3f4a5b6c7d8e9f0a1b2"
+lan_spki_sha256 = "<64 位小写 hex>"
+```
+
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| `kind` | 是 | 固定 `lan`；未启用 `lan-sync` 的构建加载到 LAN 条目会以配置错误（退出码 3）拒绝。 |
+| `id` | 是 | 按 §3 规则；`lan join` 缺省为 `lan-<hub_id 后 8 位>`，同 id 已存在需 `--replace`（仅覆盖旧的 LAN 条目）。 |
+| `app` | 是 | 与 hub `layout.json` 的 `app` 一致；由配对响应写入。 |
+| `url` | 是 | 必须形如 `https://<IPv4 字面量>:<端口>/v1`；**禁止** `http://`、主机名、缺省端口、路径不是 `/v1`。IP/端口变化可更新 URL（可用发现/重扫/手动改），`target_id` 不变。 |
+| `remote_root` | 是 | 必须为空字符串；hub 的 `layout.json` 位于服务根。 |
+| `username` | 是 | `dev_...`，用于诊断/展示；真正认证凭据是 token。 |
+| `password` | 二选一 | 每设备 256-bit 随机 token（base64url），或留空由 `LINKSAVE_LAN_TOKEN` 注入。token 明文落盘有与 WebDAV 密码相同的 FAT32 风险，建议前端/用户用环境变量。 |
+| `lan_host_id` | 是 | hub 所属主机身份 `lh_...`；用于校验 `/v1/health`。 |
+| `lan_hub_id` | 是 | hub 实例 id `hub_...`；用于逻辑缓存作用域和 `hub-changed` 检测。 |
+| `lan_spki_sha256` | 是 | 主机公钥 SPKI DER 的 SHA-256（64 位小写 hex）；配对的唯一 TLS 信任锚。 |
+| `insecure` / `ca_cert` | — | LAN 条目必须 `insecure = false` 且 `ca_cert = ""`，否则配置错误。 |
+
+环境变量与凭据：
+
+- `LINKSAVE_LAN_TOKEN` 覆盖所有 `kind = "lan"` 条目的 `password`；LAN 条目不读取 `LINKSAVE_WEBDAV_PASSWORD` / `LINKSLOT_WEBDAV_PASSWORD`，WebDAV/HTTP/S3 行为不变。
+- `config show` 只输出 `password_set`，不输出 token；日志不记录 token、配对码、PAKE 密钥或存档内容。
+- 主机侧 `devices.json` 只存 `SHA-256(token)`；`lan devices` 不输出哈希。
+
+主机数据目录与缓存：
+
+```text
+<data-dir>/Lan/
+  identity.key / identity.json   # 主机长期密钥、host_id、SPKI 指纹
+  hub.json                       # hub_id / app / created_at
+  devices.json                   # 已配对设备白名单（仅 token 哈希）
+  hub/                           # 标准 V2 布局（layout.json + <platform>/<sha>/...）
+  staging/                       # 单元事务暂存、提交日志与崩溃恢复
+  host.lock                      # 单实例锁
+```
+
+- `lan host` 默认自动维护配置里的本机条目 `lan-self`（若 id 被非 LAN 条目占用则 `lan-self-<hub 后 8 位>`），并在 `devices.json` 登记一个 `is_self:true` 的本机设备记录（不占 16 台 guest 名额），通过 `https://127.0.0.1:<端口>/v1` 走完整认证 + 租约；`--no-self-enroll` 关闭。主机自己的存档仍需显式 `sync --storage lan-self`，`lan host` 不扫描/上传本地存档。
+- LAN 缓存与云缓存**相互独立**：LAN 使用 `<data-dir>/Config/cache/targets/<sha256(lan:v1:<host_id>:<hub_id>)>/<sha256(unit key)>.json`，忽略 URL/端口变化；`webdav`/`http`/`s3` 继续使用原路径与匹配逻辑，旧缓存不迁移不丢失。`cache query`/`status --offline` 按当前 `--storage` 选择对应作用域。
+- 云与 LAN 交替同步使用各自基线，不会互相触发 `no-cache` 或覆盖对方缓存。
+- 修改 `--data-dir` 会得到独立主机身份/hub；克隆数据目录后应在副本执行 `lan reset --force`。
+- `lan discover` 为 P2 可选能力，当前实现返回空列表；手动地址/配对 URI 始终可用。mDNS 结果永远不能更新 SPKI pin。
+
 ---
 
 ## 4. 环境变量
@@ -283,6 +340,7 @@ linksave sync --storage minio --platform GBA --game "合金弹头" --json
 | `LINKSAVE_S3_ACCESS_KEY` | 覆盖所有 `kind = "s3"` 条目的 `s3_access_key`（**设置即覆盖**）。 |
 | `LINKSAVE_S3_SECRET_KEY` | 覆盖所有 `kind = "s3"` 条目的 `s3_secret_key`（**设置即覆盖**）；不会回退读取 WebDAV 密码变量。 |
 | `LINKSAVE_S3_SESSION_TOKEN` | 覆盖所有 `kind = "s3"` 条目的 `s3_session_token`。 |
+| `LINKSAVE_LAN_TOKEN` | 覆盖所有 `kind = "lan"` 条目的 `password`（每设备 token）；**不会**被 WebDAV/S3 读取，WebDAV 密码变量也不会发给 LAN 主机。 |
 | `LINKSAVE_LOG_FILE` | 日志文件路径；被 `--log-file` 覆盖。相对路径按 `<root>` 解析；`none` / `off` / `-` 关闭文件日志。 |
 | `LINKSAVE_LOG_LEVEL` | 日志级别（`error`/`warn`/`info`/`debug`）；被 `--log-level` 覆盖。非法值是配置错误（退出码 3）。 |
 | `LINKSAVE_USER_AGENT` | 远端请求的 `User-Agent`（WebDAV/HTTP/S3）；被 `--user-agent` 覆盖。缺省 `linksave/<版本>`。 |
@@ -327,6 +385,7 @@ linksave sync --storage minio --platform GBA --game "合金弹头" --json
 ### `linksave config show [--json]`
 
 只读返回当前生效配置，**永不包含密码或 S3 密钥**（只给 `password_set`、`s3_secret_key_set`、`s3_session_token_set`）：
+LAN 条目另包含 `lan_host_id`/`lan_hub_id`/`lan_spki_sha256`，不会输出 LAN token。
 
 ```json
 {"action":"config","ok":true,"result":"ok","error":"none",
@@ -382,6 +441,8 @@ linksave sync --storage minio --platform GBA --game "合金弹头" --json
 ## 7. 已知限制
 
 - FAT32 卡无法设置 `600` 权限；密码建议只放环境变量，`config show` 也不会输出密码。
-- 默认构建是 HTTP-only；`https://` 需要带 `tls-rustls` 的发行版，否则退出码 3。
+- 默认构建是 HTTP-only；`https://` 需要带 `tls-rustls` 的发行版，否则退出码 3。`kind = "lan"` 与 `lan` 命令需要额外的 `lan-sync` feature（它包含 `tls-rustls`）；只带 `tls-rustls` 的构建仍拒绝 LAN。
+- LAN token 默认写入 `config.toml` 的 `password`（与 `config set --password-stdin` 同级风险，FAT32 尤其注意）；需要更严的机密性时把该字段留空并用 `LINKSAVE_LAN_TOKEN`。
+- `lan discover` 的 mDNS 广播/浏览是 P2 可选能力，当前构建尚未启用；可手动输入 `--addr/--code` 或使用 host 输出的配对 URI。
 - `config.toml` / `storages.toml` 的内部结构不在机器接口的稳定承诺内；字段变化会更新本文档。
 - `config set --url ""` 只把 URL 置空，不会删除其它凭据；重新启用前同步命令会一直报配置错误。

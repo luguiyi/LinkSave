@@ -51,6 +51,10 @@ pub enum ErrorKind {
     /// (`--expect` mismatch). Not an error in the data: the caller must show
     /// the new versions and ask again.
     ChangedSince,
+    /// The LAN host is currently being written by another device/process.
+    RemoteBusy,
+    /// The LAN host's hub identity no longer matches the configured hub.
+    HubChanged,
 }
 
 impl ErrorKind {
@@ -74,6 +78,8 @@ impl ErrorKind {
             ErrorKind::StateFormat => "state-format",
             ErrorKind::Busy => "busy",
             ErrorKind::ChangedSince => "changed-since",
+            ErrorKind::RemoteBusy => "remote-busy",
+            ErrorKind::HubChanged => "hub-changed",
         }
     }
 
@@ -86,7 +92,9 @@ impl ErrorKind {
             | ErrorKind::Cert
             | ErrorKind::Clock
             | ErrorKind::Server
-            | ErrorKind::Timeout => 1,
+            | ErrorKind::Timeout
+            | ErrorKind::RemoteBusy
+            | ErrorKind::HubChanged => 1,
             ErrorKind::NoCache
             | ErrorKind::RemoteNewer
             | ErrorKind::Forked
@@ -144,6 +152,8 @@ impl ErrorKind {
             }
             ErrorKind::Busy => "另一个同步任务正在进行，请稍后再试",
             ErrorKind::ChangedSince => "云端已被其它设备更新，请基于最新版本重新选择方向",
+            ErrorKind::RemoteBusy => "主机正在与另一台设备同步，请稍后重试",
+            ErrorKind::HubChanged => "局域网主机已重置或更换，请重新执行 lan join",
         }
     }
 }
@@ -241,6 +251,8 @@ mod tests {
         assert_eq!(ErrorKind::Fs.exit_code(), 4);
         assert_eq!(ErrorKind::Verify.exit_code(), 4);
         assert_eq!(ErrorKind::Busy.exit_code(), 4);
+        assert_eq!(ErrorKind::RemoteBusy.exit_code(), 1);
+        assert_eq!(ErrorKind::HubChanged.exit_code(), 1);
     }
 
     #[test]
@@ -250,6 +262,8 @@ mod tests {
         assert_eq!(ErrorKind::Forked.as_str(), "forked");
         assert_eq!(ErrorKind::RemoteRollback.as_str(), "remote-rollback");
         assert_eq!(ErrorKind::None.as_str(), "none");
+        assert_eq!(ErrorKind::RemoteBusy.as_str(), "remote-busy");
+        assert_eq!(ErrorKind::HubChanged.as_str(), "hub-changed");
     }
 
     #[test]

@@ -17,6 +17,8 @@ jobs:
         run: cargo check --all-targets
       - name: Test
         run: cargo test --all-targets
+      - name: Test (LAN Sync)
+        run: cargo test --all-targets --features lan-sync
 
   server:
     runs-on: ubuntu-latest

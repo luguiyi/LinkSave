@@ -152,7 +152,7 @@
 
 `none` `net` `auth` `cert` `clock` `server` `config` `fs` `verify` `timeout`
 `no-cache` `remote-newer` `forked` `remote-rollback` `busy` `changed-since`
-`core-required` `state-format`
+`core-required` `state-format` `remote-busy` `hub-changed`
 
 前 10 个是环境/配置类，后 8 个是同步语义类：
 
@@ -166,6 +166,8 @@
 | `changed-since` | `--expect` 的版本与云端不符 | 重新读取状态后再决定 |
 | `core-required` | 状态单元没有任何身份（直接库调用；CLI 会自动分配私有默认 caller） | CLI 调用方通常不会遇到；库调用方需设置共享/私有身份；只同步电池存档可用 `--only sav` |
 | `state-format` | 云端状态属于另一个核心构建/调用方 lane，或来自没有标识的旧路径 | 冲突选择页；用 `--resolve state=upload\|download` 选择方向（先备份） |
+| `remote-busy` | LAN 主机正被另一台设备写入（租约占用/失效/缺少租约）；退出码 1 | 提示“主机正在与另一台设备同步，请稍后重试” |
+| `hub-changed` | LAN 主机的 `hub_id` 与本地条目不一致（hub 被重置/替换）；退出码 1 | 提示重新执行 `lan join`（新 hub 有新基线，不复用旧缓存） |
 
 ---
 
@@ -180,6 +182,8 @@
 ```
 
 HTTP backend 与 S3 兼容对象存储（`kind = "s3"`，新增 `s3-backend` feature）都是可选存储适配器，不改变 CLI 的 `schema`/`protocol`、事件/结果字段、退出码或云端 `layout: 2`。服务端 API 版本独立为 `v1`（见 [server/api/openapi.yaml](../server/api/openapi.yaml)）；不指定 `kind` 时仍为 WebDAV。`version --json` 的 `features` 只做增量追加，客户端应继续用 `features` 判断能力。
+
+启用可选 Cargo feature `lan-sync` 的构建额外声明 `lan-sync`；只启用 `tls-rustls` 的 HTTP/HTTPS 构建不声明它。未启用 `lan-sync` 的构建遇到任何 `lan` 命令或 `kind = "lan"` 配置都会以 `error:"config"`、退出码 3 拒绝。`protocol` 仍为 1，LAN 协议版本独立为 `lan_api: 1`。
 
 **用 `features` 判断能力，不要比较版本号。** 行协议下输出 `linksave <version>`。
 
@@ -311,13 +315,13 @@ HTTP backend 与 S3 兼容对象存储（`kind = "s3"`，新增 `s3-backend` fea
    "sync":{"timeout_secs":20,"retries":2}}}
 ```
 
-`storages` 的顺序与主配置 `[[storage]]`（或旧 `storages.toml`）一致；两者都没有时只有一条合成的 `default`。主配置的 `[[storage]]` 优先于旧 sidecar。`profile.effective` 是本次进程实际生效的 profile（可能来自 `--profile`/环境/`[profile]`）；`identity.user_agent_effective` 是 CLI/env/config 合并后的最终值。
+`storages` 的顺序与主配置 `[[storage]]`（或旧 `storages.toml`）一致；两者都没有时只有一条合成的 `default`。主配置的 `[[storage]]` 优先于旧 sidecar。`profile.effective` 是本次进程实际生效的 profile（可能来自 `--profile`/环境/`[profile]`）；`identity.user_agent_effective` 是 CLI/env/config 合并后的最终值。`kind="lan"` 条目（以及 active 镜像的 `webdav` 对象）额外包含 `lan_host_id`/`lan_hub_id`/`lan_spki_sha256`，仍只以 `password_set` 表示 token 是否存在。
 
 ### `linksave remote batch`
 
 给扩展二进制（例如 `linksave-ext`）的**存档存储层接口**：扩展不应自己实现存储协议，TLS、重试、CA、凭据与编解码都留在这里。
 
-定位：`path` 是**存储内的相对 key**，不是"WebDAV 路径"。内置 WebDAV、可选 HTTP 后端（`kind = "http"`，服务端 API v1 见 [server/README.md](../server/README.md)）与 S3 兼容对象存储（`kind = "s3"`）；本协议**不变**，只换 LinkSave 内部的适配器。不同后端能力可能不同，用 `{"op":"caps"}` 查询后端支持的操作，不支持的操作用 `error:"unsupported"` 表达（`move` 已如此）。S3 的 `caps` 与 WebDAV/HTTP 相同（`rename: true`，内部由 CopyObject + DeleteObject 实现）；`location` 形式为 `s3://<bucket>/<prefix>/<path>`（只出现在冲突/备份说明文字中，不含凭据）。
+定位：`path` 是**存储内的相对 key**，不是"WebDAV 路径"。内置 WebDAV、可选 HTTP 后端（`kind = "http"`，服务端 API v1 见 [server/README.md](../server/README.md)）、S3 兼容对象存储（`kind = "s3"`）以及局域网同步（`kind = "lan"`，`--storage <id>` 选择已配对条目）；本协议**不变**，只换 LinkSave 内部的适配器。不同后端能力可能不同，用 `{"op":"caps"}` 查询后端支持的操作，不支持的操作用 `error:"unsupported"` 表达（`move` 已如此）。S3 的 `caps` 与 WebDAV/HTTP 相同（`rename: true`，内部由 CopyObject + DeleteObject 实现）；`location` 形式为 `s3://<bucket>/<prefix>/<path>`（只出现在冲突/备份说明文字中，不含凭据）。
 
 `list` 的 `path: ""` 表示列出 `remote_root` 本身；其他操作仍要求非空相对路径。`/`、`.`、`..` 和绝对路径始终被拒绝。
 
@@ -389,6 +393,8 @@ HTTP backend 与 S3 兼容对象存储（`kind = "s3"`，新增 `s3-backend` fea
 
 `remote batch` 的 stdout **只有结果行**，不会出现 `LINKSLOT_*` 块。
 
+对 `kind = "lan"` 条目：写操作（`put`/`mkdir`/`move`/`delete`）在批内**第一条写操作前惰性申请** host 写租约，同一批写操作共享并在进程退出时 best-effort 释放；只读批（只含 `get`/`list`/`stat`/`caps`）不申请租约。被其他设备占用时对应结果行给出 `error:"remote-busy"`，不会写 host。
+
 ### `linksave cache query [--json]`
 
 读取 `<root>/linksave/Config/cache/*.json`，给前端渲染库视图用；需要可加载的配置（用于计算 `remote_match`）：
@@ -406,7 +412,7 @@ HTTP backend 与 S3 兼容对象存储（`kind = "s3"`，新增 `s3-backend` fea
 
 | 字段 | 含义 |
 |---|---|
-| `remote_match` | 该缓存的云端目标是否与当前配置一致；`false` 表示这是另一台服务器/另一个 `remote_root` 的旧缓存 |
+| `remote_match` | 该缓存的目标是否与当前配置一致；`false` 表示这是另一台服务器/另一个 `remote_root`/另一个 LAN hub 的旧缓存 |
 | `synced_at` | 最近一次成功同步的时间（ISO 8601） |
 | `version` | 该 unit 的云端版本号 |
 | `kind` / `core` | `state`（带核心作用域）或 `sav`（`core` 为 `null`）；私有模式没有核心时 `core` 为 `null` |
@@ -415,6 +421,8 @@ HTTP backend 与 S3 兼容对象存储（`kind = "s3"`，新增 `s3-backend` fea
 | `core_build` / `caller` | 共享模式的构建标记 / 私有模式的调用方标识（另一项为 `null`） |
 
 损坏/无法解析的缓存文件会被跳过，不会让命令失败；按 `synced_at` 倒序。
+
+云目标（`webdav`/`http`/`s3`）的缓存仍在 `<data-dir>/Config/cache/<sha256(unit key)>.json`；LAN 目标按逻辑身份 `lan:v1:<host_id>:<hub_id>` 隔离到 `<data-dir>/Config/cache/targets/<sha256(target_id)>/<sha256(unit key)>.json`。因此更换主机 IP/端口仍命中同一 LAN 基线，LAN 与云同步也不会互相覆盖缓存。`units[]` 额外带 `target_id` 字段（云目标为空串）。
 
 ### `linksave config set [--url U] [--user U] [--password-stdin] [--remote-root R] [--kind webdav|http|s3] [--bucket B] [--region R] [--access-key K] [--secret-key-stdin] [--session-token-stdin] [--path-style auto|on|off] [--app A] [--ca-cert F] [--insecure] [--active ID] [--timeout-secs N] [--retries N]`
 
@@ -445,6 +453,60 @@ HTTP backend 与 S3 兼容对象存储（`kind = "s3"`，新增 `s3-backend` fea
 | `--config-log-level` | `[log] level`（`error`/`warn`/`info`/`debug` 或空串） |
 
 成功时 `data` 为 `{"changed":["url",…],"config":"…/config.toml"}`。值先校验再落盘（URL 走 `Endpoint::parse`，`remote_root` 走同一归一化函数，`log.level` 走 `LogLevel::parse`），不会写出把配置弄坏的文件。
+
+### 局域网同步命令（`linksave lan …`）
+
+需要带 `lan-sync` 的构建；不需要安装 `linksave-server`。所有事件仍是 `schema:"linksave/v1"`、`protocol:1`。
+
+#### `linksave lan host [选项]`
+
+长驻命令：初始化/加载 `<data-dir>/Lan/` 的主机身份、hub、设备注册表，监听 HTTPS 并提供 LAN 对象服务，直到 Ctrl+C/SIGTERM 或 `--idle-exit` 到期。`--json` 下先输出 `ready`，配对窗口开放时再输出 `pairing`，配对成功时输出 `paired`，退出时最后输出唯一一条 `result`：
+
+```json
+{"schema":"linksave/v1","protocol":1,"event":"lan","type":"ready","action":"lan.host",
+ "data":{"host_id":"lh_3f9a1c2d4e5f6071","hub_id":"hub_7c21a9b0c1d2e3f4a5b6c7d8e9f0a1b2",
+         "hub_name":"A的掌机","app":"linksave","remote_root":"","self_storage_id":"lan-self",
+         "listen":"0.0.0.0:47800","addresses":[{"addr":"192.168.1.23","port":47800,
+         "url":"https://192.168.1.23:47800/v1"}],"spki_sha256":"<64 hex>","lan_api":1}}
+{"schema":"linksave/v1","protocol":1,"event":"lan","type":"pairing",
+ "data":{"expires_at":"2026-12-21T22:30:00Z","max_devices":16,"code":"ABCD-EFGH",
+         "uris":["linksave-lan://v1/pair?addr=192.168.1.23&port=47800&code=ABCD-EFGH"]}}
+{"schema":"linksave/v1","protocol":1,"event":"lan","type":"paired",
+ "data":{"device_id":"dev_9b2c8f10a1b2c3d4","name":"B的掌机","paired_at":"2026-12-21T22:25:10Z"}}
+{"schema":"linksave/v1","protocol":1,"event":"result","action":"lan.host","ok":true,"result":"ok","error":"none",
+ "data":{"reason":"signal"}}
+```
+
+- `pairing` 事件只在配对窗口开启时输出一次；`data.code` 是展示用配对码（带 `-`），`data.uris` 每个可用地址一条。配对码/URI **只出现在 stdout（以及人类模式 stderr），不写日志文件**。
+- `--pair-window 0` 不生成配对码也不输出 `pairing`；`--pair-once` 首个设备成功后立即关闭窗口；默认窗口 300 秒、最多 16 台设备、同一窗口可配多台。5 次错误/确认失败立即关闭窗口。
+- `--no-self-enroll` 时 `self_storage_id` 为 `null`，不创建 `lan-self` 条目/本机设备记录。默认会登记本机 self 设备并维护 `lan-self` 或冲突时的 `lan-self-<hub 后 8 位>`，`url = https://127.0.0.1:<实际端口>/v1`。
+- `result.data.reason` 为 `"signal"` 或 `"idle"`；正常停止 `result:"ok"`、退出码 0。已有 host 运行时 `host.lock` 被占用，返回 `error:"busy"`、退出码 4。
+- 其他选项：`--listen IP:PORT` / `--port PORT`（互斥，仅 IPv4 字面量，允许 `--port 0` 自动分配并在 `ready.listen`/`addresses[].port` 报告实际端口）、`--name`、`--app`、`--max-body BYTES`（1 MiB..=1 GiB）、`--timeout SECS`（单连接空闲超时）、`--no-mdns`、`--allow-public-source`、`--idle-exit SECS`。默认只监听 `0.0.0.0:47800` 并拒绝非回环/非 RFC1918/非链路本地来源。
+- 只有 CLI 与 host 都支持 `lan-sync` 时才有上述协议；`linksave-server` 不参与，也没有 `/v1/web/*`、多用户、多库端点。
+
+#### `linksave lan join`
+
+`--uri <linksave-lan://v1/pair?addr=…&port=…&code=…>`，或 `--addr IPv4:PORT --code CODE`（两者互斥）。可选 `--storage-id ID`（缺省 `lan-<hub_id 后 8 位>`）、`--name NAME`、`--device-name NAME`、`--activate`、`--replace`、`--json`。
+
+两轮 SPAKE2 配对（`POST /v1/lan/pair` 的 `hello` → `challenge`、`confirm` → `paired`，配对码不落盘、不写日志）；成功后用本次 TLS 连接的叶证书 SPKI SHA-256 固定主机公钥，并原子写 `config.toml`。失败不写配置；`id` 已存在时退出码 3，`--replace` 只允许覆盖旧的 `kind="lan"` 条目；`--activate` 才会改顶层 `active`。成功 `result.action:"lan.join"`，`data`：
+
+```json
+{"storage_id":"lan-1a2b3c4d","name":"A的掌机","kind":"lan","host_id":"lh_…","hub_id":"hub_…",
+ "url":"https://192.168.1.23:47800/v1","app":"linksave","remote_root":"","active_changed":false}
+```
+
+不返回 token。
+
+#### 管理与发现命令
+
+- `linksave lan discover [--timeout N] [--json]`：P2 可选能力。当前实现返回 `action:"lan.discover"` 与 `data.hosts: []`（不虚构地址、不建立信任）；mDNS 广播/浏览留待 P2，手动地址 + 配对码始终是主路径。
+- `linksave lan devices [--json]`：列出本机数据目录的已配对设备（`device_id`/`name`/`created_at`/`last_seen_at`/`revoked`/`is_self`），不包含 `token_sha256` 或 token。`is_self:true` 是 host 自动登记的本机回环客户端（`lan-self`），不占用 16 台 guest 配对名额。
+- `linksave lan revoke <DEVICE_ID> [--json]`：原子更新 `devices.json` 将该设备标记为 `revoked:true`；运行中的 host 在下一次鉴权时按文件 mtime/长度重载，无需重启。未知 id 退出码 3。
+- `linksave lan reset --force [--json]`：要求显式 `--force`；host 运行中（`host.lock` 被占）返回 `error:"busy"`、退出码 4；停止后清空 `<data-dir>/Lan/`（身份、hub、设备记录）。成功 `data` 含 `removed` 与 `lan_dir`。
+
+#### LAN 错误映射
+
+配对码错误/过期/窗口关闭/未认证/设备被撤销 → `auth`（退出码 1）；SPKI pin 不匹配或 TLS 握手失败 → `cert`（1，未发送 token）；不可达/超时 → `net`/`timeout`（1）；host 正忙/租约无效 → `remote-busy`（1）；hub 不一致 → `hub-changed`（1）；缺字段、`http://`、`remote_root` 非空、`insecure`/`ca_cert` 非法、无 `lan-sync` 构建 → `config`（3）；本地文件/写配置失败 → `fs`（4）；与云同步完全相同的版本/内容冲突仍走既有冲突错误值和退出码 2。客户端不会因 `cert` 自动跳过证书校验；`LINKSAVE_LAN_TOKEN` 独立于 WebDAV 密码环境变量。
 
 ### `linksave profile show|validate [文件] [--json]`
 
