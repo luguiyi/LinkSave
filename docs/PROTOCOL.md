@@ -177,7 +177,7 @@
 
 ```json
 {"action":"version","ok":true,"result":"ok","error":"none",
- "version":"0.0.10",
+ "version":"0.0.11",
  "features":["sync","status","resolve","state","sav","conflict-resolve","remote-batch","custom-models","custom-layout","data-dir","log-control","user-agent","profile","storage-trait","config-owned","rom-sha256","hash-cache","http-backend","s3-backend","state-format"]}
 ```
 
@@ -291,6 +291,7 @@ HTTP backend 与 S3 兼容对象存储（`kind = "s3"`，新增 `s3-backend` fea
 - `--core-build` 与 `--caller` 互斥；都不传 = 默认私有 caller，**即时存档仍然会同步**，只是进自己的 lane。
 - 不同身份之间的 `state-format` 冲突不是错误数据：`--resolve state=upload|download` 会先备份再按选择方向处理。旧版 `state/<core>/`（无身份）同样按冲突处理，必须显式导入。
 - 冲突且未给 `--resolve` 时：**退出码 2，本地与云端都不写入任何字节。**
+- 拉取即时存档（`pull`、`pull --force/--full`、`sync` 的 download 方向，含 `--resolve download` 覆盖本地）时，候选环是云端 `meta.json` 中的时间戳档与本机独有档（本机存在、但云端 `meta.json` 和上次同步缓存都不认识的合法 `<stamp>.state`）的并集，按时间戳从新到旧合计最多保留 10 条。进入该窗口的本机独有档及其配对 `<stamp>.png` 会保留在活动环中，被挤出的云端条目只从本地环移除，云端暂不动；窗口之外的本机独有档不会进入活动环（本机因有未同步改动仍会先按既有规则生成冲突副本）。下次同步会把合并后的环上传为新版本；缓存里见过、云端已删除的档仍按云端镜像删除。
 
 ### `linksave config init [--force] [--json]`
 

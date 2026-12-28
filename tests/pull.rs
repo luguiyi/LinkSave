@@ -283,18 +283,21 @@ fn pull_verification_failure_leaves_local_untouched() {
 }
 
 #[test]
-fn pull_removes_extra_ring_files_but_keeps_unknown_files() {
+fn pull_merges_local_only_ring_files_and_keeps_unknown_files() {
     let harness = Harness::new("pull-cleanup");
     let unit = harness.unit();
-    let stale_state = "2026-10-18_08-00-00.state";
-    let stale_png = "2026-10-18_08-00-00.png";
+    // Never synced before (no cache) and not in the cloud: local-only new states
+    // created on this card. A pull must merge them into the ring instead of
+    // discarding them with the backup.
+    let new_state = "2026-10-18_08-00-00.state";
+    let new_png = "2026-10-18_08-00-00.png";
     let refused = "resume-refused-2026-10-19_09-00-00.state";
     harness.seed_local(
         &unit,
         &[
             ("resume.state", LOCAL_RESUME),
-            (stale_state, b"stale-state".as_slice()),
-            (stale_png, b"stale-png".as_slice()),
+            (new_state, b"new-state".as_slice()),
+            (new_png, b"new-png".as_slice()),
             (refused, b"refused".as_slice()),
             ("notes.txt", b"keep-me".as_slice()),
         ],
@@ -312,10 +315,17 @@ fn pull_removes_extra_ring_files_but_keeps_unknown_files() {
         harness.local_file(&unit, "resume.state").unwrap(),
         b"remote-only"
     );
-    assert!(harness.local_file(&unit, stale_state).is_none());
-    assert!(harness.local_file(&unit, stale_png).is_none());
+    assert_eq!(harness.local_file(&unit, new_state).unwrap(), b"new-state");
+    assert_eq!(harness.local_file(&unit, new_png).unwrap(), b"new-png");
     assert_eq!(harness.local_file(&unit, refused).unwrap(), b"refused");
     assert_eq!(harness.local_file(&unit, "notes.txt").unwrap(), b"keep-me");
+    // The pre-pull local side still gets its conflict copy next to the unit.
+    let dirs = harness.conflict_dirs(&unit);
+    assert_eq!(dirs.len(), 1, "conflict copies: {dirs:?}");
+    assert_eq!(
+        std::fs::read(dirs[0].join(new_state)).unwrap(),
+        b"new-state"
+    );
 }
 
 #[test]
@@ -606,17 +616,17 @@ fn pull_recovers_partially_committed_diff_pull() {
 }
 
 #[test]
-fn pull_removes_local_extras_without_fetching_unchanged_files() {
+fn pull_merges_local_only_extras_without_fetching_unchanged_files() {
     let harness = Harness::new("pull-extras");
     let unit = harness.unit();
-    let stale_state = "2026-10-18_08-00-00.state";
-    let stale_png = "2026-10-18_08-00-00.png";
+    let new_state = "2026-10-18_08-00-00.state";
+    let new_png = "2026-10-18_08-00-00.png";
     harness.seed_local(
         &unit,
         &[
             ("resume.state", b"same".as_slice()),
-            (stale_state, b"stale".as_slice()),
-            (stale_png, b"stale-png".as_slice()),
+            (new_state, b"new".as_slice()),
+            (new_png, b"new-png".as_slice()),
         ],
     );
     harness.seed_remote(
@@ -646,8 +656,8 @@ fn pull_removes_local_extras_without_fetching_unchanged_files() {
     assert!(gets[0].ends_with("/meta.json"));
     assert!(gets[1].ends_with("/layout.json"));
     assert_eq!(harness.local_file(&unit, "resume.state").unwrap(), b"same");
-    assert!(harness.local_file(&unit, stale_state).is_none());
-    assert!(harness.local_file(&unit, stale_png).is_none());
+    assert_eq!(harness.local_file(&unit, new_state).unwrap(), b"new");
+    assert_eq!(harness.local_file(&unit, new_png).unwrap(), b"new-png");
     assert!(
         result.stderr.contains("已校验 0 个文件"),
         "stderr: {}",
@@ -750,4 +760,186 @@ fn pull_rejects_a_layout_from_another_app() {
     assert_eq!(result.outcome.result(), ResultKind::Error);
     assert_eq!(result.outcome.error_kind(), linksave::ErrorKind::Verify);
     assert!(harness.local_file(&unit, "resume.state").is_none());
+}
+
+#[test]
+fn pull_drops_ring_files_the_cloud_removed_after_a_sync() {
+    let harness = Harness::new("pull-cloud-drop");
+    let unit = harness.unit();
+    seed_remote_unit(&harness, &unit);
+    let first = harness.pull(PullOptions::default());
+    assert_eq!(first.outcome.result(), ResultKind::Ok, "{}", first.stderr);
+    let stamp_state = format!("{STAMP1}.state");
+    let stamp_png = format!("{STAMP1}.png");
+    assert!(harness.local_file(&unit, &stamp_state).is_some());
+
+    // The cloud (another device / eviction) dropped the ring state the cache
+    // already knows about: pull must mirror the deletion, not merge it back.
+    harness.seed_remote(
+        &unit,
+        &[("resume.state", b"remote-v4".as_slice())],
+        4,
+        "rg34xx-other",
+    );
+    let result = harness.pull(PullOptions::default());
+    assert_eq!(result.outcome.result(), ResultKind::Ok, "{}", result.stderr);
+    assert_eq!(result.outcome.version(), Some(4));
+    assert_eq!(
+        harness.local_file(&unit, "resume.state").unwrap(),
+        b"remote-v4"
+    );
+    assert!(harness.local_file(&unit, &stamp_state).is_none());
+    assert!(harness.local_file(&unit, &stamp_png).is_none());
+}
+
+#[test]
+fn pull_merges_a_new_local_state_into_a_full_ring_and_the_next_sync_pushes_it() {
+    let harness = Harness::new("pull-merge-full-ring");
+    let unit = harness.unit();
+    let cloud_names: Vec<String> = (0..10)
+        .map(|i| format!("2026-10-20_10-00-{i:02}.state"))
+        .collect();
+    let mut files: Vec<(&str, &[u8])> = vec![("resume.state", b"remote-v3".as_slice())];
+    for name in &cloud_names {
+        files.push((name.as_str(), b"cloud-state".as_slice()));
+    }
+    let meta = harness.seed_remote(&unit, &files, 3, "rg34xx-other");
+    assert_eq!(meta.version, 3);
+    let first = harness.pull(PullOptions::default());
+    assert_eq!(first.outcome.result(), ResultKind::Ok, "{}", first.stderr);
+    for name in &cloud_names {
+        assert_eq!(
+            harness.local_file(&unit, name).unwrap(),
+            b"cloud-state",
+            "{name} was not pulled"
+        );
+    }
+
+    // Local side: a new state saved after the last sync (newer than every cloud
+    // entry), plus a stale local-only state older than all of them.
+    let new_state = "2026-12-28_10-00-00.state";
+    let new_png = "2026-12-28_10-00-00.png";
+    let old_state = "2026-01-01_00-00-00.state";
+    harness.seed_local(
+        &unit,
+        &[
+            ("resume.state", b"local-dirty".as_slice()),
+            (new_state, b"local-new-state".as_slice()),
+            (new_png, b"local-new-png".as_slice()),
+            (old_state, b"local-old-state".as_slice()),
+        ],
+    );
+    // Cloud moves on from another device: only resume.state changes.
+    let mut files4 = files.clone();
+    files4[0] = ("resume.state", b"remote-v4".as_slice());
+    harness.seed_remote(&unit, &files4, 4, "rg34xx-other");
+
+    let result = harness.pull(PullOptions::default());
+    assert_eq!(result.outcome.result(), ResultKind::Ok, "{}", result.stderr);
+    assert_eq!(result.outcome.version(), Some(4));
+    assert_eq!(
+        harness.local_file(&unit, "resume.state").unwrap(),
+        b"remote-v4"
+    );
+    // The new local state survives and takes the slot of the oldest cloud state.
+    assert_eq!(
+        harness.local_file(&unit, new_state).unwrap(),
+        b"local-new-state"
+    );
+    assert_eq!(
+        harness.local_file(&unit, new_png).unwrap(),
+        b"local-new-png"
+    );
+    assert!(harness.local_file(&unit, &cloud_names[0]).is_none());
+    assert_eq!(
+        harness.local_file(&unit, &cloud_names[1]).unwrap(),
+        b"cloud-state"
+    );
+    // A local-only state outside the newest 10 is not kept.
+    assert!(harness.local_file(&unit, old_state).is_none());
+    // The pull itself never deletes anything in the cloud.
+    assert!(harness
+        .dav
+        .has_file(&harness.remote_path(&unit, &cloud_names[0])));
+    assert_eq!(harness.load_cache(&unit).cache.unwrap().version, 4);
+
+    // The next sync sees local dirty + cloud unchanged and pushes the merged
+    // ring: the new state goes up, the evicted cloud state goes away.
+    let synced = harness.sync(linksave::sync::SyncOptions::default());
+    assert_eq!(synced.outcome.result(), ResultKind::Ok, "{}", synced.stderr);
+    assert_eq!(
+        synced.outcome.direction(),
+        Some(linksave::output::Direction::Upload)
+    );
+    assert!(harness.dav.has_file(&harness.remote_path(&unit, new_state)));
+    assert!(!harness
+        .dav
+        .has_file(&harness.remote_path(&unit, &cloud_names[0])));
+    for name in &cloud_names[1..] {
+        assert!(harness.dav.has_file(&harness.remote_path(&unit, name)));
+    }
+    assert_eq!(harness.load_cache(&unit).cache.unwrap().version, 5);
+}
+
+#[test]
+fn forced_pull_keeps_local_only_state_with_conflict_copy() {
+    let harness = Harness::new("pull-force-ring-merge");
+    let unit = harness.unit();
+    seed_remote_unit(&harness, &unit);
+    let first = harness.pull(PullOptions::default());
+    assert_eq!(first.outcome.result(), ResultKind::Ok, "{}", first.stderr);
+
+    let new_state = "2026-12-28_11-00-00.state";
+    let new_png = "2026-12-28_11-00-00.png";
+    harness.seed_local(
+        &unit,
+        &[
+            (new_state, b"local-new-state".as_slice()),
+            (new_png, b"local-new-png".as_slice()),
+        ],
+    );
+
+    let result = harness.pull(PullOptions {
+        force: true,
+        ..PullOptions::default()
+    });
+    assert_eq!(result.outcome.result(), ResultKind::Ok, "{}", result.stderr);
+    assert_eq!(result.outcome.version(), Some(3));
+    let stamp_state = format!("{STAMP1}.state");
+    assert_eq!(
+        harness.local_file(&unit, "resume.state").unwrap(),
+        REMOTE_RESUME
+    );
+    assert_eq!(
+        harness.local_file(&unit, &stamp_state).unwrap(),
+        REMOTE_STATE
+    );
+    assert_eq!(
+        harness.local_file(&unit, new_state).unwrap(),
+        b"local-new-state"
+    );
+    assert_eq!(
+        harness.local_file(&unit, new_png).unwrap(),
+        b"local-new-png"
+    );
+
+    let dirs = harness.conflict_dirs(&unit);
+    assert_eq!(dirs.len(), 1, "conflict copies: {dirs:?}");
+    assert_eq!(
+        std::fs::read(dirs[0].join(new_state)).unwrap(),
+        b"local-new-state"
+    );
+    assert_eq!(
+        std::fs::read(dirs[0].join(new_png)).unwrap(),
+        b"local-new-png"
+    );
+
+    // Force keeps the local-only ring state for the next upload; the pull
+    // itself does not write or delete anything in the cloud.
+    assert!(harness
+        .dav
+        .has_file(&harness.remote_path(&unit, &stamp_state)));
+    assert!(!harness.dav.has_file(&harness.remote_path(&unit, new_state)));
+    assert!(!harness.dav.has_file(&harness.remote_path(&unit, new_png)));
+    assert_eq!(harness.load_cache(&unit).cache.unwrap().version, 3);
 }

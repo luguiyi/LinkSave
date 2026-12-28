@@ -17,8 +17,10 @@
 //! (when needed / always for a forced overwrite) -> move the whole local
 //! whitelist into `.linksave-backup-*` -> journal the new names -> move verified
 //! files into place -> move unchanged files straight back from the backup ->
-//! drop backup -> cache update. Any failure before the final rename leaves the
-//! local whitelist byte-identical. `--full` re-fetches every cloud file and also
+//! merge back local-only new ring states (states unknown to the cloud meta and
+//! the last sync cache) as the newest `RING_MAX` entries -> drop backup ->
+//! cache update. Any failure before the final rename leaves the local
+//! whitelist byte-identical. `--full` re-fetches every cloud file and also
 //! skips the "already up to date" short-circuit.
 //!
 //! Sync combines both: one network round of meta GET, the v0.7 §5.1 decision,
@@ -1091,6 +1093,90 @@ fn execute_upload(
     Ok(Outcome::ok(action, Some(new_version), "推送成功").with_conflict(conflict_path))
 }
 
+/// 下载覆盖本地时，环形即时存档要额外保留的"本地独有新档"。
+///
+/// 旧行为把所有云端 `meta.files` 之外的本地文档都随备份丢掉（只剩冲突备份
+/// 目录里的隐藏副本）。本地离线期间新存的即时档如果碰上「云端覆盖本地」的
+/// 冲突选择，就会从相册里消失。现在这些新档并进环里保留下来，下次同步再推
+/// 上云端；云端已淘汰/删除的旧档不在此列（照旧镜像云端）。
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RingMerge {
+    /// 从备份搬回本地目录的本地独有文件（`<stamp>.state` 及配对的 `.png`）。
+    keep: HashSet<String>,
+    /// 被更新的本地新档挤出环的云端条目：不落地、不从备份搬回，本地仍保持
+    /// `RING_MAX` 条。云端那份不动，下次推送会把环同步成合并后的结果。
+    drop: HashSet<String>,
+}
+
+/// 计算一次下载的环形合并方案；非默认多文件 `state` 单元返回空方案。
+fn plan_ring_merge(
+    spec: &UnitSpec,
+    scan: &Scan,
+    cloud_meta: &Meta,
+    cache: Option<&Cache>,
+) -> RingMerge {
+    let mut merge = RingMerge::default();
+    if spec.kind != Kind::State || spec.transfer != unit::Transfer::MultiFileJournal {
+        return merge;
+    }
+    // Cloud ring states: (stamp, state file name).
+    let cloud_states: Vec<(String, String)> = cloud_meta
+        .files
+        .keys()
+        .filter_map(|name| unit::state_stamp(name).map(|stamp| (stamp.to_string(), name.clone())))
+        .collect();
+    // Local-only states: on the card, not in the cloud meta and never seen by
+    // the last sync cache. A state the cache knows but the cloud dropped is a
+    // mirrored deletion and stays dropped.
+    let local_only: Vec<(String, String)> = scan
+        .files
+        .iter()
+        .filter_map(|file| {
+            let stamp = unit::state_stamp(&file.name)?;
+            if cloud_meta.files.contains_key(&file.name)
+                || cache.is_some_and(|cache| cache.files.contains_key(&file.name))
+            {
+                return None;
+            }
+            Some((stamp.to_string(), file.name.clone()))
+        })
+        .collect();
+    if local_only.is_empty() {
+        return merge;
+    }
+
+    // Cloud ring + local-only states, newest first (stamp order == time order),
+    // capped at RING_MAX.
+    let mut stamps: Vec<&str> = cloud_states
+        .iter()
+        .map(|(stamp, _)| stamp.as_str())
+        .chain(local_only.iter().map(|(stamp, _)| stamp.as_str()))
+        .collect();
+    stamps.sort_unstable_by(|a, b| b.cmp(a));
+    stamps.truncate(unit::RING_MAX);
+    let kept: HashSet<&str> = stamps.into_iter().collect();
+
+    for (stamp, name) in &cloud_states {
+        if !kept.contains(stamp.as_str()) {
+            merge.drop.insert(name.clone());
+            merge.drop.insert(format!("{stamp}.png"));
+        }
+    }
+    for (stamp, name) in &local_only {
+        if !kept.contains(stamp.as_str()) {
+            continue;
+        }
+        merge.keep.insert(name.clone());
+        let thumb = format!("{stamp}.png");
+        if !cloud_meta.files.contains_key(&thumb)
+            && scan.files.iter().any(|file| file.name == thumb)
+        {
+            merge.keep.insert(thumb);
+        }
+    }
+    merge
+}
+
 /// Download + verify the cloud unit, back up the local side when required,
 /// then replace the local whitelist crash-safely.
 ///
@@ -1112,6 +1198,7 @@ fn execute_download(
     cloud_meta: &Meta,
     cloud_env: Option<&UnitEnv>,
     scan: &Scan,
+    cache: Option<&Cache>,
     hashed: &[(String, u64, String)],
     local_dirty: bool,
     conflict_copy_always: bool,
@@ -1121,6 +1208,7 @@ fn execute_download(
 ) -> Result<Outcome> {
     let unit_path = cloud_env.unwrap_or(env).unit_path();
     let plan = plan_download(hashed, cloud_meta, full);
+    let ring_merge = plan_ring_merge(&env.spec, scan, cloud_meta, cache);
 
     // Download to a same-volume temp directory first.
     std::fs::create_dir_all(&env.unit_dir)
@@ -1197,8 +1285,26 @@ fn execute_download(
         store::move_file(&temp.path().join(name), &env.unit_dir.join(name))?;
     }
     for (name, _path) in unit::local_replaceable_files_for(backup.path(), &env.spec.kind)? {
+        if ring_merge.drop.contains(&name) {
+            continue;
+        }
         if cloud_meta.files.contains_key(&name) && !changed.contains(name.as_str()) {
             store::move_file(&backup.path().join(&name), &env.unit_dir.join(name))?;
+        }
+    }
+    // 本地独有、云端还不知道的新档：从备份搬回本地并入环（下一轮同步会推上去）。
+    for name in &ring_merge.keep {
+        let from = backup.path().join(name);
+        if from.exists() {
+            store::move_file(&from, &env.unit_dir.join(name))?;
+        }
+    }
+    // 被更新的本地新档挤出环的云端条目：已经落地的删掉，保持本地环不超过 RING_MAX。
+    for name in &ring_merge.drop {
+        let path = env.unit_dir.join(name);
+        if path.exists() {
+            std::fs::remove_file(&path)
+                .map_err(|err| fs_error(format!("无法删除 {}", path.display()), err))?;
         }
     }
     backup.commit()?;
@@ -2537,6 +2643,7 @@ fn run_pull(
         &cloud_meta,
         cloud_env.as_ref(),
         &scan,
+        cache.as_ref(),
         &hashed,
         local_dirty,
         options.force,
@@ -2702,6 +2809,7 @@ fn run_pull_multi(
         &cloud_meta,
         None,
         &scan,
+        cache.as_ref(),
         &hashed,
         local_dirty,
         options.force,
@@ -3406,6 +3514,7 @@ fn execute_unit(
                 cloud,
                 snap.cloud_env.as_ref(),
                 snap.scan.as_ref().expect("state scan"),
+                snap.cache.as_ref(),
                 &snap.hashed,
                 snap.local_dirty(),
                 forced,

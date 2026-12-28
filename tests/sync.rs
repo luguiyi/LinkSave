@@ -1021,6 +1021,78 @@ fn sync_resolve_download_replaces_dirty_local_and_keeps_copy() {
     );
 }
 
+#[test]
+fn sync_resolve_download_keeps_local_only_ring_state_for_next_upload() {
+    let harness = Harness::new("sync-resolve-down-ring");
+    let unit = harness.unit();
+    let new_state = "2026-12-28_12-00-00.state";
+    let new_png = "2026-12-28_12-00-00.png";
+    harness.seed_local(
+        &unit,
+        &[
+            ("resume.state", b"local-dirty".as_slice()),
+            (new_state, b"local-new-state".as_slice()),
+            (new_png, b"local-new-png".as_slice()),
+        ],
+    );
+    harness.seed_cache(&unit, &local_meta(&unit, b"base", 1));
+    harness.seed_remote(
+        &unit,
+        &[("resume.state", b"cloud-v2".as_slice())],
+        2,
+        "other-dev",
+    );
+
+    let before = harness.sync(sync_default());
+    assert_eq!(
+        before.outcome.error_kind(),
+        linksave::ErrorKind::RemoteNewer
+    );
+
+    let result = harness.sync(sync_resolve(Direction::Download));
+    assert_eq!(result.outcome.result(), ResultKind::Ok, "{}", result.stderr);
+    assert_eq!(result.outcome.version(), Some(2));
+    assert_eq!(result.outcome.direction(), Some(Direction::Download));
+    assert_eq!(
+        harness.local_file(&unit, "resume.state").unwrap(),
+        b"cloud-v2"
+    );
+    assert_eq!(
+        harness.local_file(&unit, new_state).unwrap(),
+        b"local-new-state"
+    );
+    assert_eq!(
+        harness.local_file(&unit, new_png).unwrap(),
+        b"local-new-png"
+    );
+    let dirs = harness.conflict_dirs(&unit);
+    assert_eq!(dirs.len(), 1, "conflict copies: {dirs:?}");
+    assert_eq!(
+        std::fs::read(dirs[0].join(new_state)).unwrap(),
+        b"local-new-state"
+    );
+    assert!(!harness.dav.has_file(&harness.remote_path(&unit, new_state)));
+    assert!(!harness.dav.has_file(&harness.remote_path(&unit, new_png)));
+    assert_eq!(harness.load_cache(&unit).cache.unwrap().version, 2);
+
+    // The merged local ring is now ahead of the untouched cloud copy; the next
+    // ordinary sync uploads both new files as the next cloud version.
+    let synced = harness.sync(sync_default());
+    assert_eq!(synced.outcome.result(), ResultKind::Ok, "{}", synced.stderr);
+    assert_eq!(synced.outcome.direction(), Some(Direction::Upload));
+    assert_eq!(synced.outcome.version(), Some(3));
+    assert_eq!(
+        harness
+            .dav
+            .file(&harness.remote_path(&unit, "resume.state"))
+            .unwrap(),
+        b"cloud-v2"
+    );
+    assert!(harness.dav.has_file(&harness.remote_path(&unit, new_state)));
+    assert!(harness.dav.has_file(&harness.remote_path(&unit, new_png)));
+    assert_eq!(harness.load_cache(&unit).cache.unwrap().version, 3);
+}
+
 // ---------------------------------------------------------------------------
 // CLI wiring
 // ---------------------------------------------------------------------------
