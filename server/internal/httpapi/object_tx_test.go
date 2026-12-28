@@ -335,3 +335,119 @@ func TestObjectAPIMoveCommitPreservesForceBackupDirectory(t *testing.T) {
 		t.Fatalf("force backup was not preserved in active unit: %q err=%v", backup, getErr)
 	}
 }
+
+func objectTestStateMeta(version uint64, device string, files map[string][]byte) []byte {
+	metaFiles := make(map[string]catalog.MetaFile, len(files))
+	ringCount := 0
+	for name, payload := range files {
+		metaFiles[name] = catalog.MetaFile{SHA256: sha256Hex(payload), Size: int64(len(payload))}
+		if name != "resume.state" {
+			ringCount++
+		}
+	}
+	raw, _ := json.Marshal(map[string]any{
+		"schema": 2, "kind": "state", "core": "mgba",
+		"unit":    map[string]any{"platform": "GBA", "rom_sha256": testSHA, "game": "Demo"},
+		"version": version, "device_id": device, "updated_at": "2026-12-28T10:00:00Z",
+		"files": metaFiles, "ring": map[string]any{"count": ringCount, "max": 10},
+		"aggregate_hash": aggregateManifest(metaFiles),
+	})
+	return raw
+}
+
+func objectTestStageAndMove(t *testing.T, base, unit, name, token string, payload []byte) {
+	t.Helper()
+	temp := unit + "/" + name + ".linksave-tmp." + token
+	if resp := objectTestPut(t, base, temp, string(payload)); resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("temp PUT %s status=%d", name, resp.StatusCode)
+	}
+	if resp, value := objectTestMove(t, base, temp, unit+"/"+name); resp.StatusCode != http.StatusOK {
+		t.Fatalf("data MOVE %s status=%d value=%+v", name, resp.StatusCode, value)
+	}
+}
+
+func TestObjectAPIIncrementalMoveReusesUnchangedActiveFiles(t *testing.T) {
+	store, err := storage.New(t.TempDir(), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(New(Config{Store: store}))
+	defer server.Close()
+	unit := "GBA/" + testSHA + "/state/mgba"
+	resumeV1 := []byte("resume-v1")
+	ring0Name := "2026-10-20_10-00-00.state"
+	ring1Name := "2026-10-20_10-00-01.state"
+	ring0 := []byte("ring-00-old")
+	ring1 := []byte("ring-01-old")
+	full := map[string][]byte{
+		"resume.state": resumeV1,
+		ring0Name:      ring0,
+		ring1Name:      ring1,
+	}
+
+	// Initial full upload of a multi-file state unit.
+	fullToken := "full1"
+	for _, name := range []string{"resume.state", ring0Name, ring1Name} {
+		objectTestStageAndMove(t, server.URL, unit, name, fullToken, full[name])
+	}
+	metaTemp := unit + "/meta.json.linksave-tmp." + fullToken
+	if resp := objectTestPut(t, server.URL, metaTemp, string(objectTestStateMeta(1, "dev-a", full))); resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("meta temp PUT status=%d", resp.StatusCode)
+	}
+	if resp, value := objectTestMove(t, server.URL, metaTemp, unit+"/meta.json"); resp.StatusCode != http.StatusOK {
+		t.Fatalf("initial meta MOVE status=%d value=%+v", resp.StatusCode, value)
+	}
+
+	// Incremental push: only resume.state changed; ring files stay in the active unit.
+	resumeV2 := []byte("resume-v2")
+	v2 := map[string][]byte{"resume.state": resumeV2, ring0Name: ring0, ring1Name: ring1}
+	incToken := "inc2"
+	objectTestStageAndMove(t, server.URL, unit, "resume.state", incToken, resumeV2)
+	metaTemp = unit + "/meta.json.linksave-tmp." + incToken
+	if resp := objectTestPut(t, server.URL, metaTemp, string(objectTestStateMeta(2, "dev-a", v2))); resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("incremental meta temp PUT status=%d", resp.StatusCode)
+	}
+	resp, value := objectTestMove(t, server.URL, metaTemp, unit+"/meta.json")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("incremental meta MOVE status=%d value=%+v", resp.StatusCode, value)
+	}
+	active, verifyErr := readVerifiedUnit(store, unit)
+	if verifyErr != nil {
+		t.Fatalf("active unit after incremental commit: %v", verifyErr)
+	}
+	if active.doc.Version != 2 {
+		t.Fatalf("active version=%d, want 2", active.doc.Version)
+	}
+	for name, want := range v2 {
+		if got, ok := active.files[name]; !ok || !bytes.Equal(got, want) {
+			t.Fatalf("active %s=%q, want %q", name, got, want)
+		}
+	}
+
+	// A later incremental push that only changes one ring state must also keep
+	// the other unchanged active files intact.
+	ring1V3 := []byte("ring-01-new")
+	v3 := map[string][]byte{"resume.state": resumeV2, ring0Name: ring0, ring1Name: ring1V3}
+	incToken = "inc3"
+	objectTestStageAndMove(t, server.URL, unit, ring1Name, incToken, ring1V3)
+	metaTemp = unit + "/meta.json.linksave-tmp." + incToken
+	if resp := objectTestPut(t, server.URL, metaTemp, string(objectTestStateMeta(3, "dev-a", v3))); resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("ring incremental meta temp PUT status=%d", resp.StatusCode)
+	}
+	resp, value = objectTestMove(t, server.URL, metaTemp, unit+"/meta.json")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("ring incremental meta MOVE status=%d value=%+v", resp.StatusCode, value)
+	}
+	active, verifyErr = readVerifiedUnit(store, unit)
+	if verifyErr != nil {
+		t.Fatalf("active unit after ring incremental commit: %v", verifyErr)
+	}
+	if active.doc.Version != 3 {
+		t.Fatalf("active version=%d, want 3", active.doc.Version)
+	}
+	for name, want := range v3 {
+		if got, ok := active.files[name]; !ok || !bytes.Equal(got, want) {
+			t.Fatalf("active %s=%q, want %q", name, got, want)
+		}
+	}
+}

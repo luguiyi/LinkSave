@@ -140,10 +140,11 @@ func (s *Server) objectTxFiles(key, name string) ([]byte, bool, *storage.Error) 
 	_, exists := tx.Files[name]
 	stageDir := tx.StageDir
 	backend := tx.Backend
-	hasFiles := len(tx.Files) > 0
 	s.objectTxMu.Unlock()
 	if !exists {
-		return nil, hasFiles, nil
+		// This transaction did not upload name (an incremental push skips
+		// unchanged files). Report no bytes so the caller reuses oldFiles[name].
+		return nil, false, nil
 	}
 	data, err := backend.Get(path.Join(stageDir, "files", name))
 	if err != nil {
